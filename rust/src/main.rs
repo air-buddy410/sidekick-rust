@@ -27,6 +27,7 @@ mod update;
 mod usage;
 mod watch;
 mod web;
+mod websrv;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -40,6 +41,8 @@ fn main() {
         "config" => exit(config::config(&args[1..])),
         "ssh-test" => exit(doctor::ssh_test(&args[1..])),
         "mcp" => exit(mcp::mcp(&args[1..])),
+        // web-serve: internal login page server child of `watch` (runs before the config is read).
+        "web-serve" => exit(websrv::serve(&args[1..])),
         // switch-notify: internal, the detached half of `switch <w> off` (see cmds::switch).
         // board-adaptor: internal, one board source run as a child so it can be timed out.
         "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" | "tools"

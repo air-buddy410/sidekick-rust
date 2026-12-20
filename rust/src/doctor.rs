@@ -236,15 +236,12 @@ pub fn doctor(args: &[String]) -> i32 {
                     format!("(user) tailscale serve --bg --https={port} http://127.0.0.1:{port}"),
                 ));
                 if ctx.conf.get("web.login").as_deref() == Some("true") {
-                    use std::os::unix::fs::PermissionsExt;
-                    let ruby = fs::metadata("/usr/bin/ruby")
-                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0);
-                    let ok = ruby && curl_code(&format!(":{port}/session")) == "200";
+                    let ok = curl_code(&format!(":{port}/session")) == "200";
                     rows.push(Row::new(
                         if ok { 0 } else { 1 },
                         "host",
                         "web login".into(),
-                        "sidekick watch install; ruby comes with macOS".into(),
+                        "sidekick watch install".into(),
                     ));
                 }
             }
