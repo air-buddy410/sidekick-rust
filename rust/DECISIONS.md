@@ -133,7 +133,10 @@ The five data/operations commands of bash 1.4.5 are ported with the same output,
   `sendMessage` through `curl -K -` with the token only on stdin, private-chat selection, `telegram.lang` test
   text and one temp file removed afterwards. `telegram set` and `quota set openrouter` read one line without
   echo on a tty (termios ECHO off, restored on EOF, error and INT/TERM/HUP by a Drop guard), stop at the
-  newline instead of waiting for EOF, and keep piped stdin working (SATURN C1 #1).
+  newline instead of waiting for EOF, and keep piped stdin working (SATURN C1 #1). A signal after ECHO is
+  off ends the prompt write and the 50 ms poll loop (not EINTR) even before or outside `read`, so the guard
+  restores ECHO, the old handlers are back before the signal is re-raised, and the exit status is the
+  signal.
 - `status` carries the v1.4 U113 board copy (`bput`): when `state/board-worker.json` changed (cksum) it is
   written to the worker as `~/.sidekick/board.json` (mode 600, folder 700) in the metrics ssh and
   `state/board-sent/<worker>` marks the acknowledgement; `board.toWorkers: false` removes the worker copy

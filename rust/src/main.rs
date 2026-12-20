@@ -380,17 +380,6 @@ impl QuietTty {
         let mut old = Vec::new();
         if tty {
             GOT_SIG.store(0, Ordering::SeqCst);
-            // SAFETY: zeroed termios is a valid POD value for tcgetattr.
-            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-            // SAFETY: orig is a valid out pointer for tcgetattr on fd 0.
-            if unsafe { libc::tcgetattr(0, &mut orig) } == 0 {
-                let mut quiet = orig;
-                quiet.c_lflag &= !libc::ECHO;
-                // SAFETY: quiet is an initialized termios for fd 0.
-                if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } == 0 {
-                    restore = Some(orig);
-                }
-            }
             for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 // SAFETY: zeroed sigaction plus the handler/mask fields is valid; sigaction fills prev.
                 unsafe {
@@ -402,6 +391,17 @@ impl QuietTty {
                     if libc::sigaction(sig, &act, &mut prev) == 0 {
                         old.push((sig, prev));
                     }
+                }
+            }
+            // SAFETY: zeroed termios is a valid POD value for tcgetattr.
+            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: orig is a valid out pointer for tcgetattr on fd 0.
+            if unsafe { libc::tcgetattr(0, &mut orig) } == 0 {
+                let mut quiet = orig;
+                quiet.c_lflag &= !libc::ECHO;
+                // SAFETY: quiet is an initialized termios for fd 0.
+                if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } == 0 {
+                    restore = Some(orig);
                 }
             }
         }
@@ -426,19 +426,79 @@ impl Drop for QuietTty {
     }
 }
 
+/// Write `buf` to `fd`, polling for writability so a pending signal (GOT_SIG) ends the wait.
+fn write_signal_aware(fd: libc::c_int, mut buf: &[u8]) {
+    while !buf.is_empty() && GOT_SIG.load(Ordering::SeqCst) == 0 {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; the 50 ms timeout keeps a pending signal responsive.
+        let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if r == 0 {
+            continue;
+        }
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        // SAFETY: buf is a valid slice and fd is the polled descriptor.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n > 0 {
+            buf = &buf[n as usize..];
+            continue;
+        }
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+        }
+        return;
+    }
+}
+
 /// One line from stdin, without echo on a terminal, restored on EOF, error or SIGINT/TERM/HUP.
 pub fn read_secret_line(prompt: &str) -> String {
-    use std::io::Write;
     // SAFETY: isatty only reads the descriptor's terminal flag.
     let tty = unsafe { libc::isatty(0) } == 1;
     let guard = QuietTty::new(tty);
     if tty {
-        eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
+        write_signal_aware(2, prompt.as_bytes());
     }
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {
+        if tty {
+            if GOT_SIG.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd on fd 0; the 50 ms timeout wakes the loop to check GOT_SIG.
+            let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if GOT_SIG.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            if r == 0 {
+                continue;
+            }
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
         // SAFETY: reads one byte into a valid buffer from fd 0.
         let n = unsafe { libc::read(0, b.as_mut_ptr().cast(), 1) };
         if n == 0 {
@@ -459,10 +519,25 @@ pub fn read_secret_line(prompt: &str) -> String {
         }
         line.push(b[0]);
     }
-    let sig = GOT_SIG.swap(0, Ordering::SeqCst);
     drop(guard);
+    let sig = GOT_SIG.swap(0, Ordering::SeqCst);
     if tty {
-        eprintln!();
+        if sig == 0 {
+            eprintln!();
+        } else {
+            let mut pfd = libc::pollfd {
+                fd: 2,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd with a zero timeout: a full stderr must not delay the re-raise.
+            if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+                // SAFETY: writes the newline to fd 2.
+                unsafe {
+                    libc::write(2, b"\n".as_ptr().cast(), 1);
+                }
+            }
+        }
     }
     if sig != 0 {
         // SAFETY: Drop restored the previous disposition; raising it ends the process as the shell expects.

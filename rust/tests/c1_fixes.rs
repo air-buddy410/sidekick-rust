@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -249,6 +250,131 @@ fn quota_set_openrouter_hides_key_on_tty_and_stops_after_one_line() {
     assert!(out.contains("saved. OpenRouter shows up"), "{out:?}");
     let kc = fs::read_to_string(h.0.join("tg/kc/io.github.sidekick.openrouter-api-key")).unwrap();
     assert_eq!(kc, key);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1b. Secret reader: a signal after ECHO is off but before read ends promptly and restores ECHO.
+
+fn full_pipe() -> (fs::File, fs::File) {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: fds is a valid two-element array for pipe.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: fds[0] is a fresh descriptor owned by this File.
+    let read = unsafe { fs::File::from_raw_fd(fds[0]) };
+    // SAFETY: fds[1] is a fresh descriptor owned by this File.
+    let write = unsafe { fs::File::from_raw_fd(fds[1]) };
+    let wfd = write.as_raw_fd();
+    // SAFETY: fcntl reads the flags of a valid descriptor.
+    let flags = unsafe { libc::fcntl(wfd, libc::F_GETFL) };
+    assert!(flags >= 0);
+    // SAFETY: fcntl sets O_NONBLOCK on a valid descriptor; flags are restored at the end.
+    let rc = unsafe { libc::fcntl(wfd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    assert_eq!(rc, 0);
+    let chunk = [b'x'; 4096];
+    loop {
+        // SAFETY: writes a valid buffer to the pipe until it is full.
+        let n = unsafe { libc::write(wfd, chunk.as_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+    // SAFETY: restore blocking mode so the child blocks writing its prompt to the full pipe.
+    assert_eq!(unsafe { libc::fcntl(wfd, libc::F_SETFL, flags) }, 0);
+    (read, write)
+}
+
+struct SecretTty {
+    _master: fs::File,
+    slave: fs::File,
+    child: Child,
+}
+
+impl SecretTty {
+    fn spawn(h: &Home, args: &[&str], stderr: Stdio) -> SecretTty {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        // SAFETY: openpty fills both descriptors; null name/termp/winp are allowed.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: dup a valid slave descriptor for the child's stdin.
+        let stdin = unsafe { libc::dup(slave) };
+        assert!(stdin >= 0);
+        let mut c = h.sk(args);
+        // SAFETY: stdin is a fresh duplicate owned by this Stdio.
+        c.stdin(unsafe { Stdio::from_raw_fd(stdin) })
+            .stdout(Stdio::null())
+            .stderr(stderr);
+        let child = c.spawn().unwrap();
+        SecretTty {
+            // SAFETY: master came from openpty and is owned by this File.
+            _master: unsafe { fs::File::from_raw_fd(master) },
+            // SAFETY: slave came from openpty and is owned by this File.
+            slave: unsafe { fs::File::from_raw_fd(slave) },
+            child,
+        }
+    }
+
+    fn echo_on(&self) -> bool {
+        // SAFETY: zeroed termios is a valid POD value for tcgetattr.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: t is a valid out pointer for tcgetattr on the slave tty.
+        let rc = unsafe { libc::tcgetattr(self.slave.as_raw_fd(), &mut t) };
+        rc == 0 && (t.c_lflag & libc::ECHO) != 0
+    }
+
+    fn wait_echo_off(&self, d: Duration) {
+        let end = Instant::now() + d;
+        loop {
+            if !self.echo_on() {
+                return;
+            }
+            if Instant::now() >= end {
+                panic!("ECHO never turned off");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn secret_signal(sig: libc::c_int, tag: &str) {
+    let h = Home::new(tag);
+    let (stderr_read, stderr_write) = full_pipe();
+    let mut tty = SecretTty::spawn(&h, &["telegram", "set"], Stdio::from(stderr_write));
+    tty.wait_echo_off(Duration::from_secs(5));
+    let sent = Instant::now();
+    // SAFETY: signals the child process we spawned; no memory is touched.
+    assert_eq!(unsafe { libc::kill(tty.child.id() as libc::pid_t, sig) }, 0);
+    let st = wait_timeout(
+        &mut tty.child,
+        "secret reader signal",
+        Duration::from_secs(1),
+    );
+    assert_eq!(st.signal(), Some(sig), "status {st:?}");
+    assert!(
+        sent.elapsed() <= Duration::from_secs(1),
+        "took {:?}",
+        sent.elapsed()
+    );
+    assert!(tty.echo_on(), "ECHO still off after signal {sig}");
+    drop(stderr_read);
+}
+
+#[test]
+fn secret_reader_sigterm_before_read_exits_and_restores_echo() {
+    secret_signal(libc::SIGTERM, "sigterm-secret");
+}
+
+#[test]
+fn secret_reader_sigint_before_read_exits_and_restores_echo() {
+    secret_signal(libc::SIGINT, "sigint-secret");
 }
 
 // ---------------------------------------------------------------------------------------------
