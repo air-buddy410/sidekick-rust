@@ -6,10 +6,8 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
 
 ## Scope
 
-1. **Not ported commands** (`tools files board usage quota health clean watch telegram update awake stats mcp
-   doctor ssh-test find-cable find-vpn remount config app`): `sidekick: <cmd> is not ported to Rust yet (v1)`
-   on stderr, exit 2, before the config is read. `auto` and `web` (new in 1.4) are not ported either; they get
-   the usage text, exit 2, as before (adding them to the list would change the usage text the spec pins).
+1. **Not ported commands** (`board usage quota clean watch telegram update mcp auto web`): `sidekick: <cmd> is
+   not ported to Rust yet (v1)` on stderr, exit 2, before the config is read.
 2. **Worker role**: the bash role gate as is. `status` (metrics, `awake.json`, the host's
    `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`) and `run` (runs locally, `pick: "local"`,
    no fallback) work on a worker; every other command exits 2 with `'<cmd>' needs role host`. Rejecting `run`
@@ -63,6 +61,55 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
 - `md5` is the macOS `md5 -q -s` command, as in bash (one call per run; not worth a crate).
 - `heavy.exclude` names: "no control character" is `char::is_control` (Unicode Cc), which is what jq 1.8's
   `[:cntrl:]` matched on this Mac.
+
+## Wave B: the system commands
+
+The twelve system commands of bash 1.4.5 are ported with the same output, state files and exit codes:
+
+- `tools [sync] [--json] [<worker>]` and `files [sync] [--json] [<worker>]`: the host/worker inventories are the
+  same bash scripts (`INVENTORY`) run with `bash -c`, so exported functions and PATH behave as in bash.
+  `files` validates every `~/<path>` entry before any worker is read, sends content over ssh stdin and keeps
+  the old copy as `<file>.sidekick-bak` (mode 600, new file mode 600). `tools sync` reports what is left the
+  same way and exits 1.
+- `doctor [--json]` and `ssh-test <alias>`: the same check rows in the same order, `ok`/`warn`/`FAIL` text and
+  one-line JSON, and the same `sshfix` texts (including the host's Tailscale address on the vpn path and
+  `find-vpn <worker>` when a Host whose HostName does not resolve). `doctor` and `ssh-test` run before the
+  config and role gate, as in bash.
+- `find-cable <worker>`, `find-vpn <worker> [<ip|name>]`, `remount <worker>`: the same aliases, files
+  (`state/cable/<worker>`, `~/.ssh/config` with a `.bak-sidekick` backup) and config update. Bash 1.4.5 has no
+  `app push --all`; it is not added.
+- `config set`: validates with the same `load_conf` checks, writes `config.json.baru`, backs the old file up to
+  `config.json.bak`, then renames. It runs before the config and role gate.
+- `awake [--json] | awake off | awake rule`: same rule line, `reason` values, push mark handling, two-cycle
+  battery release, lid-closed `pmset sleepnow`, and the same two `sudo -n /usr/bin/pmset -a disablesleep 0|1`
+  argv. `awake rule` works on a host; every other `awake` needs role worker.
+- `health [<worker>...] [--json] | health updates <worker> | health settings <worker>`: the same HREAD over
+  ssh (one round trip, no setting changed), the same BSD 9.4 document fields/warn list, text line and JSON
+  shape. The reader runs sequentially per worker rather than in background jobs; output and state files are
+  the same. Like bash, `health` and `stats` still check for `jq` on PATH before running.
+- `stats [<worker>] [--json]`: same worker/day totals and the same U117 week (jobs paired by id, clipped to the
+  last 7 days, live pid from `state/running`, heavy intervals merged and active groups counted to
+  `lastHigh`), same key order, `SIDEKICK_STATS_NOW`, and English/Indonesian text.
+- `app push <worker>`: copies `$SIDEKICK_APP` (default `/Applications/Sidekick.app`) with rsync, takes every
+  slot through `claim --exclusive`, swaps the bundle keeping `Sidekick.app.old`, waits for the old app (15 s)
+  and the new one (10 s), uses the `~/.sidekick/push` mark so the quit hook keeps `disablesleep`, releases the
+  claim and refreshes `health <worker>`.
+
+Deliberate small differences: JSON from `stats --json` is pretty-printed by serde_json (same keys and values
+as jq); `health`/`stats`/`doctor` call `bash -c` for commands tests can replace with exported functions
+(`pmset`, `defaults`, `tailscale`, `nc`, `ps`, …) so the v1.4.5 harness fakes keep working; `doctor`'s "config
+files" row reuses the reachable connection instead of spawning `files --json` again; `config set` copies the
+backup with `fs::copy` (permissions kept, backup mtime is the copy time).
+
+Version compare (`vcmp`) ports macOS `sort -V` (FreeBSD sort `vsort.c` vcmp): digit runs numerically, non-digit
+runs by its `cmp_chars` order, byte order on ties. `tools sync` streams the ssh fixes like bash, and `stats`
+`longest` takes the last job on equal durations (jq `max_by`).
+
+`doctor` "port N" (SATURN N1, approved by Rex 2026-12-20): bash 1.4.5 tests `[ kv port$p = 1 ]` and then checks
+`$?` of the `if`, so over cable/LAN the row is always `ok` and over vpn (no Tailscale address) always FAIL. Rust
+reports the real `nc` result from the worker (`port$p=1`), so a closed forwarded port shows as FAIL on cable and
+LAN too. Kept on purpose: a diagnostic that is right beats one that copies a `$?` bug; exit code differs from
+bash only when the two disagree.
 
 ## Known gaps (from bash, kept)
 

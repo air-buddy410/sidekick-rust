@@ -1,0 +1,1 @@
+sidekick: files[0]: path and from must be ~/<path> without . or .. parts

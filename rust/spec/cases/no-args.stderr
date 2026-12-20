@@ -6,5 +6,5 @@ sidekick — run heavy jobs on a worker Mac; when every slot is taken they wait 
   sidekick check [<worker>]                                  one line per worker
   sidekick status [--json]                                   full status as JSON
   sidekick version                                           this CLI's version
-Not ported to Rust yet (v1): tools files board usage quota health clean watch telegram update awake stats mcp doctor ssh-test find-cable find-vpn remount config app.
+Not ported to Rust yet (v1): board usage quota clean watch telegram update mcp auto web.
 Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sidekick).

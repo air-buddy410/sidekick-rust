@@ -171,7 +171,7 @@ fn vsize(ctx: &Ctx, src: &str, ex: &[String]) -> Option<u64> {
 }
 
 /// `cap <secs> <prog>`: /usr/bin/timeout (or $SIDEKICK_TIMEOUT); without it perl's alarm (exit 142 instead of 124).
-pub fn cap(secs: Option<u32>, prog: &str) -> Command {
+pub(crate) fn cap(secs: Option<u32>, prog: &str) -> Command {
     let Some(secs) = secs else {
         return Command::new(prog);
     };

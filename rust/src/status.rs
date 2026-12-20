@@ -26,7 +26,7 @@ fn ports(ctx: &Ctx) -> Vec<String> {
         .collect()
 }
 
-fn metrics_cmd(ctx: &Ctx) -> String {
+pub(crate) fn metrics_cmd(ctx: &Ctx) -> String {
     let mut s = String::new();
     if ctx.conf.get("share.url").is_some() {
         s += &format!(
@@ -42,7 +42,7 @@ fn metrics_cmd(ctx: &Ctx) -> String {
     format!("{s}\n{METRICS}")
 }
 
-fn kv<'a>(k: &str, out: &'a str) -> &'a str {
+pub(crate) fn kv<'a>(k: &str, out: &'a str) -> &'a str {
     out.lines()
         .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
         .unwrap_or("")

@@ -1,0 +1,1 @@
+{"checks":[{"target":"host","check":"rsync","ok":true,"fix":null},{"target":"host","check":"jq","ok":true,"fix":null},{"target":"host","check":"config: no config at home/config.json (see config.example.json)","ok":false,"fix":"cp cli/config.example.json home/config.json  # then edit it"}],"ok":false}

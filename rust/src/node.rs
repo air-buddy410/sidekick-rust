@@ -113,24 +113,30 @@ pub struct Ctx {
     pub cmd: String,
 }
 
+/// $SIDEKICK_HOME (or the default app folder) and the config path ($SIDEKICK_CONFIG).
+pub fn conf_paths() -> (PathBuf, PathBuf) {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let home = env("SIDEKICK_HOME").map_or_else(
+        || {
+            PathBuf::from(env("HOME").unwrap_or_default())
+                .join("Library/Application Support/Sidekick")
+        },
+        PathBuf::from,
+    );
+    let path = env("SIDEKICK_CONFIG").map_or_else(|| home.join("config.json"), PathBuf::from);
+    (home, path)
+}
+
 impl Ctx {
-    pub fn load(cmd: &str) -> Ctx {
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let home = env("SIDEKICK_HOME").map_or_else(
-            || {
-                PathBuf::from(env("HOME").unwrap_or_default())
-                    .join("Library/Application Support/Sidekick")
-            },
-            PathBuf::from,
-        );
-        let path = env("SIDEKICK_CONFIG").map_or_else(|| home.join("config.json"), PathBuf::from);
+    pub fn try_load(cmd: &str) -> Result<Ctx, String> {
+        let (home, path) = conf_paths();
         if !path.is_file() {
-            die(
-                2,
-                &format!("no config at {} (see config.example.json)", path.display()),
-            );
+            return Err(format!(
+                "no config at {} (see config.example.json)",
+                path.display()
+            ));
         }
-        let conf = Conf::parse(&read(&path)).unwrap_or_else(|e| die(2, &e));
+        let conf = Conf::parse(&read(&path))?;
         let st = home.join("state");
         for d in [
             "switch",
@@ -147,11 +153,15 @@ impl Ctx {
         ] {
             let _ = fs::create_dir_all(st.join(d));
         }
-        Ctx {
+        Ok(Ctx {
             conf,
             st,
             cmd: cmd.into(),
-        }
+        })
+    }
+
+    pub fn load(cmd: &str) -> Ctx {
+        Ctx::try_load(cmd).unwrap_or_else(|e| die(2, &e))
     }
 
     pub fn name(&self, i: usize) -> &str {
@@ -270,7 +280,7 @@ impl Ctx {
             return Err(e + "\n");
         }
         if p == "lan" {
-            self.recable(i, &mut conn);
+            let _ = self.recable(i, &mut conn);
         }
         let _ = fs::write(
             self.st.join("path").join(self.name(i)),
@@ -280,9 +290,9 @@ impl Ctx {
     }
 
     /// Thunderbolt Bridge addresses are link-local and change on every replug or reboot (R14).
-    fn recable(&self, i: usize, conn: &mut Conn) {
+    pub(crate) fn recable(&self, i: usize, conn: &mut Conn) -> bool {
         let Some(a) = self.conf.w(i, "cable") else {
-            return;
+            return false;
         };
         let f = self.st.join("cable").join(self.name(i));
         let ip = conn
@@ -290,7 +300,7 @@ impl Ctx {
             .trim()
             .to_string();
         if ip.is_empty() || ip == read(&f).trim_end() {
-            return;
+            return false;
         }
         let c = Conn {
             path: "cable".into(),
@@ -300,6 +310,9 @@ impl Ctx {
         if c.ok("true") {
             let _ = fs::write(&f, format!("{ip}\n"));
             *conn = c;
+            true
+        } else {
+            false
         }
     }
 
