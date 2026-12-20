@@ -62,20 +62,20 @@
       "at": "2026-12-20T08:05:17Z"
     },
     "no-args": {
-      "hash": "9ab6d9655a2a739aa431f6a9ee52f7b7307490b2604f788adde3f95ab5e46d87",
-      "at": "2026-12-20T08:05:17Z"
+      "hash": "003ffc35a692fb15c9ff63d40aa4d79ce422148a13ae190fd0dba56af4e995eb",
+      "at": "2026-12-20T09:31:23Z"
     },
     "no-config": {
       "hash": "70e86c6b0fcf8bfcc44703d6850421384c830ff62b4f97067b3466b65df84493",
       "at": "2026-12-20T08:05:17Z"
     },
     "not-ported": {
-      "hash": "8ad7a6b7b319b4b394cd6eafd20919fba4b86dc60f63c931ca85eb0fcd354c22",
-      "at": "2026-12-20T08:05:17Z"
+      "hash": "f5a0635644210aa87b88b21410760162051812974fc5ad7acd5ce61848652231",
+      "at": "2026-12-20T09:31:23Z"
     },
     "not-ported-config-set": {
-      "hash": "03a967dd9370ab53072d8ecc99f1dff3043928ea5b27cdbbd4e069d6ab288053",
-      "at": "2026-12-20T08:05:17Z"
+      "hash": "b5d0b87859be3f06c1af9a7c661be96f88adb29f203f9ecc3c745b5d2d3000cb",
+      "at": "2026-12-20T09:31:23Z"
     },
     "release-path-as-id": {
       "hash": "d63459920c3059cc24e888f129e5a6f4ed403c7a65f1a0e5f2878a70d6c2c7cc",
@@ -138,12 +138,76 @@
       "at": "2026-12-20T08:05:17Z"
     },
     "unknown-command": {
-      "hash": "2ac1cd339e1c7d11cdb3f7fece9e69f229d7e6f60cb218804f872f992295824b",
-      "at": "2026-12-20T08:05:17Z"
+      "hash": "a56cf51a9fa15d715380219098b02e94552b45d0f06c6c8b9f577620dd8f31b3",
+      "at": "2026-12-20T09:31:23Z"
     },
     "version": {
       "hash": "96c61117b473f7c66db45656422c8d18c6946d3c1e3109b6c70eaad509beddb0",
       "at": "2026-12-20T08:05:17Z"
+    },
+    "waveb-app-unknown-worker": {
+      "hash": "895cfc83e9bd9a30126a07b4e8f74ed55a25fd87898e0f02e0ad971cd50b5a38",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-awake-host-refused": {
+      "hash": "9b54e928c374d4cfff6479fcdc0732779e485925fa1b5bc4d97f3bd15448434b",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-awake-rule": {
+      "hash": "843b603875e234f9e57c8b290b8cbaac6b29e61f719212467026b2719849ff4b",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-board-still-not-ported": {
+      "hash": "af744a9e57fa7b8259b6280bd3a0b80caf809bf42379c7305c01260267380cd8",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-config-set-invalid": {
+      "hash": "968f65b39ff3609ad88f5a540628b39a319e648ee29faafc4a3da17920075ff7",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-config-set-save": {
+      "hash": "29b24b513bdf1756e73341c4503854cdfbe084067fac5f8ddec96baaa8be7eab",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-doctor-no-config": {
+      "hash": "61ea862fbefa2e5c110679fde0dcd8483f1524373aaac9555958b7f4b8480027",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-files-bad-path": {
+      "hash": "8d0e2868148776abe05dbde033a11785ca6dc51c3d6dbdad548707c1636ca5ac",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-files-off-worker": {
+      "hash": "57d0d0a5614890ae2adfe99e0057cb807f5c9b04b44aaba6a7f487cc53f31e6a",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-find-cable-no-alias": {
+      "hash": "4aa8c88e16997815adff9eee1d2e33cf17dd125ad619d292e53dccdefa44958e",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-find-vpn-unknown-worker": {
+      "hash": "ad0ec3e7e3744570e6dfd29975e6dad8e5aed2f3ba37f3504a4bcd7814bbe786",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-health-unknown-worker": {
+      "hash": "272bdcf5c3f634647f0e2513bc1242f96e50f49b4e2d1018652bda9046fef6d7",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-remount-no-url": {
+      "hash": "e814cf249cb3631ee8ec51f837f57e611ebf2ff8a329f440147058a2b14202dc",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-ssh-test-usage": {
+      "hash": "46a416118aad69acc702cbce243d0e7aac89ff8c96fea0c1a89bef18c3569de0",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-stats-unknown-worker": {
+      "hash": "e618a451ceab5dc7e8e7eab1ecf981620b5bdfbf99152627a6a66e7a7d9bbc3b",
+      "at": "2026-12-20T09:31:23Z"
+    },
+    "waveb-tools-off-worker-json": {
+      "hash": "b98c570376e4a120ff64b1327a773c38493225ef6b1b9e8d323f5527bc993df4",
+      "at": "2026-12-20T09:31:23Z"
     },
     "worker-role-check": {
       "hash": "49cded96796e3ab51b03c5b7089536ceb328adefa82d46ce5f4f07537d62ff1e",
