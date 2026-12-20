@@ -45,6 +45,10 @@
       "hash": "7673bfc03d34ece83237d11ab4e73342d043c73bb62bf6e32bebc58e24817715",
       "at": "2026-12-20T14:48:52Z"
     },
+    "c2a-mcp-invalid-utf8": {
+      "hash": "46a2f4c2f23448c1ebcfde20d9c786aeafb744ff743db92400d44dd4ad34bb45",
+      "at": "2026-12-20T15:28:30Z"
+    },
     "c2a-mcp-tools-call-bad": {
       "hash": "73cb52fc2d1b8b3c3c743b734645cb627f3506ced578c870069ff86dea993389",
       "at": "2026-12-20T14:48:52Z"
@@ -60,6 +64,14 @@
     "c2a-update-check-bad-api": {
       "hash": "a88eedf3b656aae48969a29f39896dd287d03797a4094ecb5c34e73716064c8f",
       "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-update-check-noapp-current": {
+      "hash": "cc168ba837af53bc3b330978c9d70a000642600f569eadc0dd5cfabc6d23a667",
+      "at": "2026-12-20T15:28:30Z"
+    },
+    "c2a-update-check-noapp-newer": {
+      "hash": "44121990cf701f474ded2ac76d3658d7199b3e0c5f39863dc42d9951149da10a",
+      "at": "2026-12-20T15:28:30Z"
     },
     "c2a-update-sync-worker": {
       "hash": "20ff84ac1f1aede27f85b1fcfa515896037e96be8c7c6aebbc9febc279105b7e",
