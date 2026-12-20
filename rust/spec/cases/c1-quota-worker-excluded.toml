@@ -1,0 +1,7 @@
+bin.name = "sidekick"
+args = ["quota", "--json"]
+status.code = 0
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
+env.add.SIDEKICK_CLOCK = "2026-01-01 00:00"
+env.add.TZ = "UTC"

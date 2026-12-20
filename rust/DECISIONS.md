@@ -6,12 +6,13 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
 
 ## Scope
 
-1. **Not ported commands** (`board usage quota clean watch telegram update mcp auto web`): `sidekick: <cmd> is
-   not ported to Rust yet (v1)` on stderr, exit 2, before the config is read.
+1. **Not ported commands** (`watch update mcp auto web`): `sidekick: <cmd> is not ported to Rust yet (v1)` on
+   stderr, exit 2, before the config is read. Wave C1 moved `board usage quota clean telegram` to Rust.
 2. **Worker role**: the bash role gate as is. `status` (metrics, `awake.json`, the host's
-   `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`) and `run` (runs locally, `pick: "local"`,
-   no fallback) work on a worker; every other command exits 2 with `'<cmd>' needs role host`. Rejecting `run`
-   would be new behavior with no gain: it is the same host-side code path.
+   `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`), `run` (runs locally, `pick: "local"`,
+   no fallback), `board`, `usage` and `quota` work on a worker; `clean` and `telegram` exit 2 with `'<cmd>'
+   needs role host`, and board actions (`answer|resume|close`) exit 2 with `board <a> runs on the host only`.
+   Rejecting `run` would be new behavior with no gain: it is the same host-side code path.
 3. **`run.vpnMaxMB` is ported**, not skipped: the size check (`rsync --dry-run --stats`, measured once), the
    pick-again for a vpn worker (U106, Q64), the no-queue rule for full vpn candidates (U97) and the 120 s send
    cap over vpn (`SIDEKICK_TIMEOUT`, else perl alarm). The harness has 15 checks on it and `run` is in scope.
@@ -101,6 +102,47 @@ as jq); `health`/`stats`/`doctor` call `bash -c` for commands tests can replace 
 files" row reuses the reachable connection instead of spawning `files --json` again; `config set` copies the
 backup with `fs::copy` (permissions kept, backup mtime is the copy time).
 
+## Wave C1: board, usage, quota, clean, telegram
+
+The five data/operations commands of bash 1.4.5 are ported with the same output, state files, argv and exit codes:
+
+- `board [--json]` and `board answer|resume|close <id> [--json]`: the nine sources (sidekick, hermes-kanban,
+  orca, hermes-chat, claude-code, omp, codex, opencode, antigravity) run as hidden `sidekick board-adaptor
+  <source>` children in their own process group with one shared timeout (`SIDEKICK_BOARD_TIMEOUT`, default 5 s;
+  a hung source gets SIGTERM, then after 200 ms SIGKILL to its whole group and is reaped, reported
+  `timed out after <n> s`). Its temp folder is unique mode 0700 and adaptor output files are 0600 from creation
+  (SATURN C1 #2/#3). SQLite is read with `sqlite3 -json` and the
+  same `mode=ro` / 0.2 s retry / `immutable=1` fallback as bash `sq`. JSON filtering, dedup, silence check,
+  exclusions, sorting, machine summary from `status --json`, host `sessions` hints, actions (`hermes kanban`
+  argv, `actions.jsonl` mode 600) and `board.bots` chat links follow the bash jq program. Board needs no `jq`
+  binary (bash died without it); JSON key order is kept as bash produced it.
+- `usage [--json]`: the same 9router query (read-only), JSON `{since, rows[{provider, model, requests, input,
+  cached, output}]}` and text table (k/M format, `total` row, rendered with `column -t -s "\t"`).
+- `quota [--json] [--keychain]` and `quota set openrouter`: same four sources, allow-listed fields, cache
+  (`state/quota.json` on the host, `~/.sidekick/quota.json` on a worker, mode 600), `quota.minutes`,
+  `quota.exclude`, `quota.lowPct`, `quota.keychain`, `quota.claudeConfigDir` hash and 429 `retryAt`. Tokens
+  stay in memory and go to `curl -K -` / `security -i` on stdin only. Sources are read sequentially (bash
+  started them in parallel); order, cache and output are the same. `--keychain` writes
+  `quota.keychain=true` through the same validated `config set` path. No `jq` binary is required.
+- `clean check|run [host|<worker>] [--json]` (and the internal `--auto`): the machine-side work is still the
+  bash 1.4.5 `CLEAN_SH` script, embedded verbatim and run with `bash -s --` locally or over ssh (so the fake
+  `mo`, `git`, `taskpolicy` and `sudo` harness behave as in bash); the driver, lock (`state/lock/clean`),
+  claim/release for `run`, `state/clean/<machine>.json`, `--json` document, text row and outbox notice are
+  Rust. Host busy and the `--auto` load check use `bash -c` for `sysctl` so exported test functions work.
+- `telegram set|link|test`: token/chat from stdin to `security -i` and `config set`, `getMe`/`getUpdates`/
+  `sendMessage` through `curl -K -` with the token only on stdin, private-chat selection, `telegram.lang` test
+  text and one temp file removed afterwards. `telegram set` and `quota set openrouter` read one line without
+  echo on a tty (termios ECHO off, restored on EOF, error and INT/TERM/HUP by a Drop guard), stop at the
+  newline instead of waiting for EOF, and keep piped stdin working (SATURN C1 #1). A signal after ECHO is
+  off ends the prompt write and the 50 ms poll loop (not EINTR) even before or outside `read`, so the guard
+  restores ECHO, the old handlers are back before the signal is re-raised, and the exit status is the
+  signal.
+- `status` carries the v1.4 U113 board copy (`bput`): when `state/board-worker.json` changed (cksum) it is
+  written to the worker as `~/.sidekick/board.json` (mode 600, folder 700) in the metrics ssh and
+  `state/board-sent/<worker>` marks the acknowledgement; `board.toWorkers: false` removes the worker copy
+  and its local sent mark (SATURN C1 #4), so turning it back on resends.
+  The allow-list builder of `state/board-worker.json` lives in bash `watch`, which stays out of Rust v1.
+
 Version compare (`vcmp`) ports macOS `sort -V` (FreeBSD sort `vsort.c` vcmp): digit runs numerically, non-digit
 runs by its `cmp_chars` order, byte order on ties. `tools sync` streams the ssh fixes like bash, and `stats`
 `longest` takes the last job on equal durations (jq `max_by`).
@@ -117,3 +159,7 @@ bash only when the two disagree.
 - A job's grandchildren on the worker are not stopped on interrupt (no process groups via ssh on macOS).
 - ssh exit 255 is logged as `interrupted` even when the command itself exited 255.
 - `dataFreeBytes` is `null` when dataRoot is on the root volume (`/` never prefixes `<dataRoot>/` as `//`).
+- `watch` is not ported, so the filtered `state/board-worker.json` writer and the watch-driven parts of
+  `usage`/`quota`/`clean` (`board.json` snapshots, automatic quota/clean runs, Telegram notices) stay with
+  the bash CLI until watch lands. SATURN C1 risks #5-#7 (Mole/symlink fail-closed, clean `--auto` cooldown
+  in watch, board-worker allow-list/cap in watch) remain before cutover.

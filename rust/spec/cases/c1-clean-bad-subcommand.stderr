@@ -1,0 +1,1 @@
+sidekick: usage: sidekick clean check|run [host|<worker>] [--json]

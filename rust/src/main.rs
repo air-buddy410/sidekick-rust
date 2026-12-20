@@ -2,26 +2,29 @@
 //! Behavior follows the bash original (`cli/sidekick`); see DECISIONS.md for where it differs.
 use std::process::exit;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod app;
 mod awake;
+mod board;
+mod clean;
 mod cmds;
 mod conf;
 mod config;
 mod doctor;
 mod health;
 mod node;
+mod quota;
 mod run;
 mod stats;
 mod status;
+mod telegram;
 mod tools;
+mod usage;
 
 /// Commands of the bash CLI that v1 does not have yet.
-const NOT_PORTED: &[&str] = &[
-    "board", "usage", "quota", "clean", "watch", "telegram", "update", "mcp", "auto", "web",
-];
+const NOT_PORTED: &[&str] = &["watch", "update", "mcp", "auto", "web"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,9 +38,10 @@ fn main() {
         "config" => exit(config::config(&args[1..])),
         "ssh-test" => exit(doctor::ssh_test(&args[1..])),
         // switch-notify: internal, the detached half of `switch <w> off` (see cmds::switch).
+        // board-adaptor: internal, one board source run as a child so it can be timed out.
         "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" | "tools"
         | "files" | "find-cable" | "find-vpn" | "remount" | "awake" | "health" | "stats"
-        | "app" => {}
+        | "app" | "board" | "usage" | "quota" | "clean" | "telegram" | "board-adaptor" => {}
         c if NOT_PORTED.contains(&c) => die(2, &format!("{c} is not ported to Rust yet (v1)")),
         _ => usage(),
     }
@@ -48,7 +52,11 @@ fn main() {
         if ctx.conf.role != "worker" && rest.first().map(String::as_str) != Some("rule") {
             die(2, "'awake' needs role worker");
         }
-    } else if cmd != "status" && cmd != "run" && ctx.conf.role != "host" {
+    } else if !matches!(
+        cmd,
+        "status" | "run" | "board" | "usage" | "quota" | "board-adaptor"
+    ) && ctx.conf.role != "host"
+    {
         die(2, &format!("'{cmd}' needs role host"));
     }
     exit(match cmd {
@@ -67,6 +75,12 @@ fn main() {
         "health" => health::health(&ctx, rest),
         "stats" => stats::stats(&ctx, rest),
         "app" => app::app(&ctx, rest),
+        "board" => board::board(&ctx, rest),
+        "board-adaptor" => board::adaptor(&ctx, rest),
+        "usage" => usage::usage(&ctx, rest),
+        "quota" => quota::quota(&ctx, rest),
+        "clean" => clean::clean(&ctx, rest),
+        "telegram" => telegram::telegram(&ctx, rest),
         _ => status::status(&ctx),
     })
 }
@@ -93,6 +107,100 @@ Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sideki
 pub fn die(code: i32, msg: &str) -> ! {
     eprintln!("sidekick: {msg}");
     exit(code)
+}
+
+/// jq truthiness: only null and false are falsy.
+pub fn truthy(v: &serde_json::Value) -> bool {
+    !(v.is_null() || v == &serde_json::Value::Bool(false))
+}
+
+/// sqlite3 -json read-only, with the bash `sq` retry: mode=ro, sleep 0.2, mode=ro, then
+/// immutable=1 only when there is no WAL content. Err is "<basename>: cannot open read-only".
+pub fn sql_json(db: &str, sql: &str, to: Option<u32>) -> Result<serde_json::Value, String> {
+    use std::process::{Command, Stdio};
+    let run = |uri: String| -> Result<serde_json::Value, ()> {
+        let mut c = Command::new("sqlite3");
+        c.arg("-json").arg(uri);
+        if let Some(t) = to {
+            c.arg(format!(".timeout {t}"));
+        }
+        let out = c
+            .arg(sql)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| ())?;
+        if !out.status.success() {
+            return Err(());
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(serde_json::Value::Array(vec![]));
+        }
+        serde_json::from_str(s).map_err(|_| ())
+    };
+    let uri = format!("file:{db}?mode=ro");
+    let mut r = run(uri.clone()).or_else(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        run(uri)
+    });
+    if r.is_err() {
+        let wal = format!("{db}-wal");
+        let has_wal = std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
+        if !has_wal {
+            r = run(format!("file:{db}?immutable=1"));
+        }
+    }
+    r.map_err(|_| {
+        let b = std::path::Path::new(db)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(db);
+        format!("{b}: cannot open read-only")
+    })
+}
+
+/// `qnow`: SIDEKICK_CLOCK ("YYYY-MM-DD HH:MM", tests only) or the real clock.
+pub fn qnow() -> i64 {
+    if let Ok(c) = std::env::var("SIDEKICK_CLOCK")
+        && !c.is_empty()
+        && let Ok(o) = std::process::Command::new("date")
+            .args(["-j", "-f", "%Y-%m-%d %H:%M:%S", &format!("{c}:00"), "+%s"])
+            .output()
+        && o.status.success()
+        && let Ok(n) = String::from_utf8_lossy(&o.stdout).trim().parse::<i64>()
+    {
+        return n;
+    }
+    now_s()
+}
+
+/// Local midnight today (bash `date -j -f ... "$(date +%Y-%m-%d) 00:00:00" +%s`).
+pub fn day0() -> i64 {
+    let today = std::process::Command::new("date")
+        .arg("+%Y-%m-%d")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    std::process::Command::new("date")
+        .args([
+            "-j",
+            "-f",
+            "%Y-%m-%d %H:%M:%S",
+            &format!("{today} 00:00:00"),
+            "+%s",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 /// A `bash -c` command: exported test functions and PATH work as in the bash original.
@@ -252,6 +360,192 @@ pub fn alive(pid: i64) -> bool {
 pub fn term(pid: u32) {
     // SAFETY: sends SIGTERM to a child we spawned; no memory is touched.
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+}
+
+static GOT_SIG: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_sig(sig: libc::c_int) {
+    GOT_SIG.store(sig, Ordering::SeqCst);
+}
+
+/// A terminal set to no-echo for one secret line; Drop restores the flags and signal handlers.
+struct QuietTty {
+    restore: Option<libc::termios>,
+    old: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl QuietTty {
+    fn new(tty: bool) -> Self {
+        let mut restore = None;
+        let mut old = Vec::new();
+        if tty {
+            GOT_SIG.store(0, Ordering::SeqCst);
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: zeroed sigaction plus the handler/mask fields is valid; sigaction fills prev.
+                unsafe {
+                    let mut act: libc::sigaction = std::mem::zeroed();
+                    act.sa_sigaction = note_sig as *const () as libc::sighandler_t;
+                    libc::sigemptyset(&mut act.sa_mask);
+                    act.sa_flags = 0;
+                    let mut prev: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, &act, &mut prev) == 0 {
+                        old.push((sig, prev));
+                    }
+                }
+            }
+            // SAFETY: zeroed termios is a valid POD value for tcgetattr.
+            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: orig is a valid out pointer for tcgetattr on fd 0.
+            if unsafe { libc::tcgetattr(0, &mut orig) } == 0 {
+                let mut quiet = orig;
+                quiet.c_lflag &= !libc::ECHO;
+                // SAFETY: quiet is an initialized termios for fd 0.
+                if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } == 0 {
+                    restore = Some(orig);
+                }
+            }
+        }
+        Self { restore, old }
+    }
+}
+
+impl Drop for QuietTty {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.restore {
+            // SAFETY: orig came from tcgetattr on fd 0.
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, orig);
+            }
+        }
+        for (sig, act) in &self.old {
+            // SAFETY: act was returned by sigaction for sig.
+            unsafe {
+                libc::sigaction(*sig, act, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Write `buf` to `fd`, polling for writability so a pending signal (GOT_SIG) ends the wait.
+fn write_signal_aware(fd: libc::c_int, mut buf: &[u8]) {
+    while !buf.is_empty() && GOT_SIG.load(Ordering::SeqCst) == 0 {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; the 50 ms timeout keeps a pending signal responsive.
+        let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if r == 0 {
+            continue;
+        }
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        // SAFETY: buf is a valid slice and fd is the polled descriptor.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if n > 0 {
+            buf = &buf[n as usize..];
+            continue;
+        }
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+        }
+        return;
+    }
+}
+
+/// One line from stdin, without echo on a terminal, restored on EOF, error or SIGINT/TERM/HUP.
+pub fn read_secret_line(prompt: &str) -> String {
+    // SAFETY: isatty only reads the descriptor's terminal flag.
+    let tty = unsafe { libc::isatty(0) } == 1;
+    let guard = QuietTty::new(tty);
+    if tty {
+        write_signal_aware(2, prompt.as_bytes());
+    }
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if tty {
+            if GOT_SIG.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            let mut pfd = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd on fd 0; the 50 ms timeout wakes the loop to check GOT_SIG.
+            let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if GOT_SIG.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            if r == 0 {
+                continue;
+            }
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        // SAFETY: reads one byte into a valid buffer from fd 0.
+        let n = unsafe { libc::read(0, b.as_mut_ptr().cast(), 1) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                if GOT_SIG.load(Ordering::SeqCst) != 0 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+        line.push(b[0]);
+    }
+    drop(guard);
+    let sig = GOT_SIG.swap(0, Ordering::SeqCst);
+    if tty {
+        if sig == 0 {
+            eprintln!();
+        } else {
+            let mut pfd = libc::pollfd {
+                fd: 2,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd with a zero timeout: a full stderr must not delay the re-raise.
+            if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 {
+                // SAFETY: writes the newline to fd 2.
+                unsafe {
+                    libc::write(2, b"\n".as_ptr().cast(), 1);
+                }
+            }
+        }
+    }
+    if sig != 0 {
+        // SAFETY: Drop restored the previous disposition; raising it ends the process as the shell expects.
+        unsafe {
+            libc::raise(sig);
+        }
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 /// `[ -w <path> ]`.

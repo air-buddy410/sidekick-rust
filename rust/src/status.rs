@@ -99,6 +99,47 @@ fn object(s: &str) -> String {
         .map_or("null".into(), |v| v.to_string())
 }
 
+fn cksum(s: &str) -> String {
+    use std::io::Write;
+    if let Ok(mut c) = Command::new("cksum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = c.stdin.take() {
+            let _ = stdin.write_all(s.as_bytes());
+        }
+        if let Ok(o) = c.wait_with_output()
+            && o.status.success()
+        {
+            return String::from_utf8_lossy(&o.stdout).trim_end().to_string();
+        }
+    }
+    format!("{} {}", s.len(), 0)
+}
+
+/// v1.4 U113: the filtered board copy rides the status ssh only when it changed; false removes it.
+fn bput(ctx: &Ctx, n: &str, bq: &str, bs: &str) -> String {
+    if ctx.conf.get("board.toWorkers").as_deref() == Some("false") {
+        let _ = fs::remove_file(ctx.st.join("board-sent").join(n));
+        return "rm -f ~/.sidekick/board.json 2>/dev/null;".into();
+    }
+    if bq.is_empty() {
+        return String::new();
+    }
+    let sent = std::fs::read_to_string(ctx.st.join("board-sent").join(n))
+        .map(|s| s.trim_end_matches('\n').to_string())
+        .unwrap_or_default();
+    if bs == sent {
+        return String::new();
+    }
+    format!(
+        "(umask 077; mkdir -p ~/.sidekick && chmod 700 ~/.sidekick && t=$(mktemp ~/.sidekick/.board.XXXXXX) && printf %s {} > \"$t\" && chmod 600 \"$t\" && mv -f \"$t\" ~/.sidekick/board.json && echo board=ok) 2>/dev/null;",
+        sq(bq)
+    )
+}
+
 fn wjson(ctx: &Ctx, i: usize) -> String {
     let n = ctx.name(i);
     let u = ctx.used(n);
@@ -116,14 +157,21 @@ fn wjson(ctx: &Ctx, i: usize) -> String {
                 ctx.wcleanup(&c, n); // U98: folders a run left while this worker was away
             }
             // U77 + K31 U94: the metrics ssh also says the switch is on, rewrites running.json, reads awake.json;
-            // v1.4 U113: cap 20 bounds a remote that hangs while ssh still answers.
+            // v1.4 U113: and pushes the filtered board copy when it changed; cap 20 bounds a remote that hangs.
+            let bq = fs::read_to_string(ctx.st.join("board-worker.json")).unwrap_or_default();
+            let bs = if bq.is_empty() {
+                String::new()
+            } else {
+                cksum(&bq)
+            };
             let out = cap(Some(20), "ssh")
                 .args(c.opts())
                 .arg(&c.host)
                 .arg(format!(
-                    "{} {} printf 'awake=%s\\n' \"$(cat ~/.sidekick/awake.json 2>/dev/null)\"; {}",
+                    "{} {} {} printf 'awake=%s\\n' \"$(cat ~/.sidekick/awake.json 2>/dev/null)\"; {}",
                     sput("on"),
                     ctx.wput(n),
+                    bput(ctx, n, &bq, &bs),
                     metrics_cmd(ctx)
                 ))
                 .stdin(Stdio::null())
@@ -132,6 +180,11 @@ fn wjson(ctx: &Ctx, i: usize) -> String {
             let out = out
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
+            if kv("board", &out) == "ok" {
+                let dir = ctx.st.join("board-sent");
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(dir.join(n), format!("{bs}\n"));
+            }
             let mut g = Command::new("ssh");
             g.arg("-G");
             if let Some(ip) = &c.ip {
