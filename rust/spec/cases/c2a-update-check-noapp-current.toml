@@ -1,0 +1,7 @@
+bin.name = "sidekick"
+args = ["update", "--check"]
+status.code = 0
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
+env.add.SIDEKICK_APP = "apps/Sidekick.app"
+env.add.SIDEKICK_TIMEOUT = "/bin/sh"

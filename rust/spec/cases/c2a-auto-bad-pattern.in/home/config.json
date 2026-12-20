@@ -1,0 +1,1 @@
+{"version":1,"role":"host","dataRoot":".","auto":{"patterns":["rm -rf"]},"workers":[{"name":"w1","lan":"w1"}]}

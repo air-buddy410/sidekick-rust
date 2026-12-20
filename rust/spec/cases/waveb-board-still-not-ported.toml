@@ -1,4 +1,4 @@
 bin.name = "sidekick"
-args = ["update"]
+args = ["watch"]
 status.code = 2
 fs.sandbox = true

@@ -1,0 +1,6 @@
+bin.name = "sidekick"
+args = ["auto", "status", "--json"]
+status.code = 0
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
+env.add.HOME = "home"

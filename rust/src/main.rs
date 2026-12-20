@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod app;
+mod auto;
 mod awake;
 mod board;
 mod clean;
@@ -14,6 +15,7 @@ mod conf;
 mod config;
 mod doctor;
 mod health;
+mod mcp;
 mod node;
 mod quota;
 mod run;
@@ -21,10 +23,12 @@ mod stats;
 mod status;
 mod telegram;
 mod tools;
+mod update;
 mod usage;
+mod web;
 
 /// Commands of the bash CLI that v1 does not have yet.
-const NOT_PORTED: &[&str] = &["watch", "update", "mcp", "auto", "web"];
+const NOT_PORTED: &[&str] = &["watch"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,11 +41,13 @@ fn main() {
         "doctor" => exit(doctor::doctor(&args[1..])),
         "config" => exit(config::config(&args[1..])),
         "ssh-test" => exit(doctor::ssh_test(&args[1..])),
+        "mcp" => exit(mcp::mcp(&args[1..])),
         // switch-notify: internal, the detached half of `switch <w> off` (see cmds::switch).
         // board-adaptor: internal, one board source run as a child so it can be timed out.
         "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" | "tools"
         | "files" | "find-cable" | "find-vpn" | "remount" | "awake" | "health" | "stats"
-        | "app" | "board" | "usage" | "quota" | "clean" | "telegram" | "board-adaptor" => {}
+        | "app" | "board" | "usage" | "quota" | "clean" | "telegram" | "board-adaptor" | "auto"
+        | "web" | "update" => {}
         c if NOT_PORTED.contains(&c) => die(2, &format!("{c} is not ported to Rust yet (v1)")),
         _ => usage(),
     }
@@ -52,9 +58,13 @@ fn main() {
         if ctx.conf.role != "worker" && rest.first().map(String::as_str) != Some("rule") {
             die(2, "'awake' needs role worker");
         }
+    } else if cmd == "update" {
+        if rest.first().map(String::as_str) == Some("sync") && ctx.conf.role != "host" {
+            die(2, "'update sync' needs role host");
+        }
     } else if !matches!(
         cmd,
-        "status" | "run" | "board" | "usage" | "quota" | "board-adaptor"
+        "status" | "run" | "board" | "usage" | "quota" | "board-adaptor" | "web"
     ) && ctx.conf.role != "host"
     {
         die(2, &format!("'{cmd}' needs role host"));
@@ -81,6 +91,9 @@ fn main() {
         "quota" => quota::quota(&ctx, rest),
         "clean" => clean::clean(&ctx, rest),
         "telegram" => telegram::telegram(&ctx, rest),
+        "auto" => auto::auto(&ctx, rest),
+        "web" => web::web(&ctx, rest),
+        "update" => update::update(&ctx, rest),
         _ => status::status(&ctx),
     })
 }

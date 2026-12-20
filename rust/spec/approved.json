@@ -25,6 +25,66 @@
       "hash": "620609e175e0e229b2a47046484c9f515c11a39b7d3e6c65c726d6b7631d2240",
       "at": "2026-12-20T11:22:31Z"
     },
+    "c2a-auto-bad-pattern": {
+      "hash": "550a198fdaa90dbefda9aff5583da21bbd78f47196c6059d5f067508bad1ea1a",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-auto-off-no-shims": {
+      "hash": "850659942b388e9928a103e212144fea6f933e6af126f71edb5ff97c42a5e7f7",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-auto-status-json": {
+      "hash": "dab7935fdd814da74640fa8790ad7654e511fd5cc1db7605ea4e0f4d1fbc941d",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-auto-worker-role": {
+      "hash": "611b20a3185883108c74c39f5d97e15268960de7e9e9b32d2319f2ec7f5acfa7",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-mcp-initialize": {
+      "hash": "7673bfc03d34ece83237d11ab4e73342d043c73bb62bf6e32bebc58e24817715",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-mcp-invalid-byte-in-string": {
+      "hash": "f4bf2dd8e6edbd6e248ebc2ae34adfc2d97300cec3a7818eef2d5254b34ad2a5",
+      "at": "2026-12-20T16:25:45Z"
+    },
+    "c2a-mcp-invalid-utf8": {
+      "hash": "46a2f4c2f23448c1ebcfde20d9c786aeafb744ff743db92400d44dd4ad34bb45",
+      "at": "2026-12-20T15:28:30Z"
+    },
+    "c2a-mcp-tools-call-bad": {
+      "hash": "73cb52fc2d1b8b3c3c743b734645cb627f3506ced578c870069ff86dea993389",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-update-back-no-app": {
+      "hash": "9f73da515554b0777bbd0bcd9a0f06674ce37721976924a12712c91f47c01cfe",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-update-back-no-old": {
+      "hash": "731faf64347ed6e04cca80b0f2bc38d422d4478f148337377b556d93b01bd7b5",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-update-check-bad-api": {
+      "hash": "a88eedf3b656aae48969a29f39896dd287d03797a4094ecb5c34e73716064c8f",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-update-check-noapp-current": {
+      "hash": "cc168ba837af53bc3b330978c9d70a000642600f569eadc0dd5cfabc6d23a667",
+      "at": "2026-12-20T15:28:30Z"
+    },
+    "c2a-update-check-noapp-newer": {
+      "hash": "44121990cf701f474ded2ac76d3658d7199b3e0c5f39863dc42d9951149da10a",
+      "at": "2026-12-20T15:28:30Z"
+    },
+    "c2a-update-sync-worker": {
+      "hash": "20ff84ac1f1aede27f85b1fcfa515896037e96be8c7c6aebbc9febc279105b7e",
+      "at": "2026-12-20T14:48:52Z"
+    },
+    "c2a-web-no-port": {
+      "hash": "baa8333cde11da96357057209a922c4b924c70bfde99fef9c4e967c126958052",
+      "at": "2026-12-20T14:48:52Z"
+    },
     "check-manual-off": {
       "hash": "2c5f30a8d7d462ffb2bceaf1c9ae145b074cb1380f7fd62f34db06c7d344715a",
       "at": "2026-12-20T08:05:17Z"
@@ -86,8 +146,8 @@
       "at": "2026-12-20T08:05:17Z"
     },
     "no-args": {
-      "hash": "76da5204e3762ac12cd596b5163b68543e93b060ff880c8373879a3b7ee576fd",
-      "at": "2026-12-20T11:22:31Z"
+      "hash": "976c79938b336af23ccb4f4b529d4a1078026734363924f2cd9069b9511b5e7c",
+      "at": "2026-12-20T14:48:52Z"
     },
     "no-config": {
       "hash": "70e86c6b0fcf8bfcc44703d6850421384c830ff62b4f97067b3466b65df84493",
@@ -162,8 +222,8 @@
       "at": "2026-12-20T08:05:17Z"
     },
     "unknown-command": {
-      "hash": "4e03969dd2b8a16b35ef3cf11631c29ff2a1986fce0cd25c87ac0b2b45625e4c",
-      "at": "2026-12-20T11:22:31Z"
+      "hash": "6b345e00f2b021caf2dc51b0a72ae0b3f11900342d455461ee6e1701063e6469",
+      "at": "2026-12-20T14:48:52Z"
     },
     "version": {
       "hash": "96c61117b473f7c66db45656422c8d18c6946d3c1e3109b6c70eaad509beddb0",
@@ -182,8 +242,8 @@
       "at": "2026-12-20T09:31:23Z"
     },
     "waveb-board-still-not-ported": {
-      "hash": "df672af9271b6437ceb28c6d40f021d4f0f0c02ed6073a0a363a9a2d63d1a695",
-      "at": "2026-12-20T11:22:31Z"
+      "hash": "f9ee31cc81678f0f04aeb12deba549c05ce18c5512c061a502b20d40cbcbf148",
+      "at": "2026-12-20T14:48:52Z"
     },
     "waveb-config-set-invalid": {
       "hash": "968f65b39ff3609ad88f5a540628b39a319e648ee29faafc4a3da17920075ff7",
@@ -222,8 +282,8 @@
       "at": "2026-12-20T09:31:23Z"
     },
     "waveb-ssh-test-usage": {
-      "hash": "2b9d8842c4e34a93f0e7067deb8edb7cb40151983b76ee286322d80582c0213c",
-      "at": "2026-12-20T11:22:31Z"
+      "hash": "90c99c34a4a000446e07fad236d3d46514ad22598bf86ef30ca13bbea798bfef",
+      "at": "2026-12-20T14:48:52Z"
     },
     "waveb-stats-unknown-worker": {
       "hash": "e618a451ceab5dc7e8e7eab1ecf981620b5bdfbf99152627a6a66e7a7d9bbc3b",
