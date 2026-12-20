@@ -1,10 +1,11 @@
 # sidekick (Rust v1)
 
 `sidekick` hands heavy, rerunnable jobs from one Mac (the host) to worker Macs over ssh, with slots per
-worker, a queue when every slot is taken, and the host itself when every worker is off. v1 is the core CLI
-and the twelve system commands of the bash Sidekick 1.4.5 (`cli/sidekick`), ported to Rust with the same
-files, state and output, so the app and the existing harness keep working. The user runs it in a project
-folder inside `dataRoot`; the app and other tools call `claim`, `release`, `switch`, `check` and `status`.
+worker, a queue when every slot is taken, and the host itself when every worker is off. v1 is the core CLI,
+the twelve system commands and the five data/operations commands (`board`, `usage`, `quota`, `clean`,
+`telegram`) of the bash Sidekick 1.4.5 (`cli/sidekick`), ported to Rust with the same files, state and
+output, so the app and the existing harness keep working. The user runs it in a project folder inside
+`dataRoot`; the app and other tools call `claim`, `release`, `switch`, `check` and `status`.
 
 ## Inputs
 
@@ -28,25 +29,49 @@ folder inside `dataRoot`; the app and other tools call `claim`, `release`, `swit
   - `health [<worker>...] [--json]`, `health updates <worker>`, `health settings <worker>`.
   - `stats [<worker>] [--json]`: per-worker job totals and the last-7-days week.
   - `app push <worker>`: copy this Mac's `Sidekick.app` to an idle worker, keeping `Sidekick.app.old`.
+  - `board [--json]`, `board answer|resume|close <id> [--json]`: read-only cards from the local agent
+    harnesses (sidekick, hermes-kanban, orca, hermes-chat, claude-code, omp, codex, opencode, antigravity) plus
+    `sessions` hints from Hermes Telegram sessions on the host; the three actions write one line to
+    `state/actions.jsonl` and drive Hermes Kanban through `hermes kanban` (answer text on stdin).
+  - `usage [--json]`: 9router requests and tokens since local midnight, per provider and model.
+  - `quota [--json] [--keychain]`, `quota set openrouter` (key on stdin): model quota from the CLI logins on
+    this Mac (codex, claude, openrouter, antigravity); read only, tokens only on stdin to curl/security.
+  - `clean check|run [host|<worker>] [--json]` (`--auto` internal): disk cleanup with Mole on the named
+    machines (default host and every worker), rebuildable caches only.
+  - `telegram set|link|test`: bot token (stdin, Keychain), chat id from the first private message, one test
+    message.
 - Environment: `SIDEKICK_AUTO_REAL` (`run --auto`), `SIDEKICK_HOME` (default `~/Library/Application Support/Sidekick`), `SIDEKICK_CONFIG`
   (default `$SIDEKICK_HOME/config.json`), `SIDEKICK_LABEL`, `SIDEKICK_QUEUE_POLL` (seconds between queue
   polls, default 2), `SIDEKICK_TIMEOUT` (the 120 s cap for a send over vpn, default `/usr/bin/timeout`),
-  `SIDEKICK_AWAKE_RULE` (default `/etc/sudoers.d/sidekick-awake`), `SIDEKICK_SUHU` (worker thermal reader),
+    `SIDEKICK_AWAKE_RULE` (default `/etc/sudoers.d/sidekick-awake`), `SIDEKICK_SUHU` (worker thermal reader),
   `SIDEKICK_APP` / `SIDEKICK_APP_REMOTE` (default `/Applications/Sidekick.app` / `/Applications`),
-  `SIDEKICK_STATS_NOW` (epoch used for the stats week).
+  `SIDEKICK_STATS_NOW` (epoch used for the stats week), `SIDEKICK_QUOTA_API_CODEX` / `_CLAUDE` /
+  `_OPENROUTER` / `_ANTIGRAVITY` (provider base URLs), `SIDEKICK_TELEGRAM_API` (default
+  `https://api.telegram.org`), `SIDEKICK_CLOCK` (`YYYY-MM-DD HH:MM`, fixes board/quota time in tests),
+  `SIDEKICK_BOARD_TIMEOUT` (seconds per board source, default 5), `SIDEKICK_HERMES_PATHS`,
+  `SIDEKICK_MO_PATHS`, `SIDEKICK_VIA` / `SIDEKICK_ACTOR` (actions.jsonl), `CODEX_HOME`, `XDG_DATA_HOME`.
 - Files: `config.json` (`version`, `role` host|worker, `dataRoot`, `workers[]` with `name`, `lan`,
   `cable`, `vpn`, `tags`, `maxJobs` 1-8 (default 2), `kind`; `queue.waitMinutes` (default 60, 0 = no
   queue), `run.vpnMaxMB` (default 50, 0 = no limit), `syncExclude` (default `node_modules`, `.DS_Store`),
   `pollSeconds`, `forwardPorts`, `share.url`, `tools.exclude`, `tools.versions[]`, `files[]`),
   `config.json.bak`/`config.json.baru` during `config set`, `~/.ssh/config` (find-vpn, with `.bak-sidekick`),
   and the state under `$SIDEKICK_HOME/state` (`path/<worker>`, `cable/<worker>`, `health/<worker>.json`,
-  `health/at`, `heavy.jsonl`, `heavy/*`, `cleanup/<worker>`, …); on a worker
-  `~/.sidekick/running.json`, `~/.sidekick/switch.json`, `~/.sidekick/awake.json`, `~/.sidekick/push`.
+  `health/at`, `heavy.jsonl`, `heavy/*`, `cleanup/<worker>`, `actions.jsonl`, `clean/<machine>.json`,
+  `quota.json`, `board.json` (previous source failure times), `board-worker.json`/`board-sent/<worker>`,
+  `watch/outbox/*.info`, …); on a worker `~/.sidekick/running.json`, `~/.sidekick/switch.json`,
+  `~/.sidekick/awake.json`, `~/.sidekick/push`, `~/.sidekick/quota.json`, `~/.sidekick/board.json`; under
+  `$HOME`: `~/.9router/db/data.sqlite`, `~/.codex/auth.json`, `~/.claude/.credentials.json`,
+  `~/.gemini/oauth_creds.json`, `~/.hermes/*` (read-only, including `kanban.db`, `state.db`),
+  `~/.claude/projects/*/*.jsonl`, `~/.omp/agent/sessions/*/*.jsonl`, `~/.codex/sessions/**`,
+  `~/.local/share/opencode/opencode.db`, `~/.gemini/antigravity-cli/conversations/*.db`,
+  `~/.config/mole/whitelist` and `clean-list.txt`.
 - Commands it calls: `ssh` (BatchMode, ConnectTimeout 3), `rsync`, `md5`, `pkill`, `ping`, `df`, `bash`
-  for the metrics and inventories, `system_profiler`; on a worker, through ssh, `caffeinate`, `sysctl`,
-  `pmset`, `softwareupdate`, `open`, `fdesetup`, `sw_vers`, `defaults`, `osascript`, `pgrep`, `plutil`,
-  `ifconfig`, `mount`, `shasum`, `ps`; on the host `shasum`, `curl`, `tailscale`, `nc`, `scutil`, `bash`
-  for `brew`/`npm`/`uv`, and `sudo` (awake).
+  for the metrics, inventories and `CLEAN_SH`, `system_profiler`; on a worker, through ssh, `caffeinate`,
+  `sysctl`, `pmset`, `softwareupdate`, `open`, `fdesetup`, `sw_vers`, `defaults`, `osascript`, `pgrep`,
+  `plutil`, `ifconfig`, `mount`, `shasum`, `ps`; on the host `shasum`, `curl` (including `-K -` stdin config),
+  `tailscale`, `nc`, `scutil`, `bash` for `brew`/`npm`/`uv`/`sysctl`, `sudo` (awake), `sqlite3` (read-only
+  `-json`), `column`, `cksum`, `date`, `security` (Keychain), `hermes` (board actions), `orca`, `mo` and
+  `taskpolicy` (clean, in `CLEAN_SH`), `git` (clean ignore check, in `CLEAN_SH`).
 
 ## Outputs
 
@@ -92,14 +117,39 @@ folder inside `dataRoot`; the app and other tools call `claim`, `release`, `swit
   skipped[]}}`, or the per-worker text plus the last-7-days block (English/Indonesian).
 - `app push`: `<worker>: app <version>, old app kept as Sidekick.app.old`; exit 4 when the worker is off or
   busy, 1 when the host has no app or the swap failed.
+- `board`: one JSON line `{ts, lang, staleDays, waitMinutes, host, sessions[{profile, alias, chat, kind,
+  title, messages, link, since}], sources[{name, ok, error, cards, since}], cards[{id, source, harness,
+  agent, machine, title, state, since, reason, exit, open, …}], workers[], queue[], machinesAt,
+  machines[]}`; cards sorted decide (oldest first) then working, done, stuck (newest first); sources that
+  are not on this Mac (exit 3) are left out. `board answer|resume|close`: one line `<id>: <result>` or
+  `--json` `{id, action, result}`, exit 4 when the task changed (`changed`/`children`) and 1 on failure
+  (`failed`/`partial`/`no-hermes`); `actions.jsonl` mode 600 holds `{ts, via, actor, action, id, result,
+  chars}` without the text.
+- `usage`: JSON `{since, rows[{provider, model, requests, input, cached, output}]}` or the text table
+  (`9router usage since <iso>`, columns PROVIDER MODEL REQUESTS INPUT CACHED OUTPUT, k/M units, `total`
+  row); exit 1 when the database is missing or the query fails.
+- `quota`: JSON `{ts, minutes, lowPct, machines[{name, state, ts, sources[{name, state, plan, checkedAt,
+  okAt, retryAt, error, limited, windows[{name, usedPct, resetAt}], credits}]}` (host, then workers; worker
+  file `{ts, sources}`), or text lines `<machine> <source> <state>[ (<error>)]` with window/credits lines,
+  or `<machine> <state> no CLI logged in`; `state/quota.json` and worker file mode 600.
+- `clean`: `state/clean/<machine>.json` `{name, state, mole, diskFreeBytes, below, checkedAt, partial,
+  auto{bytes, items}, report{bytes, items, groups}, error, last{ts, trigger, freedBytes, exit}}`; `check`
+  prints per machine `state  mole [version]  free N GB [cleanable …] [kept …] [partial] [error: …]` or the
+  `{ts, thresholdGB, machines[]}` JSON; `run` prints `<machine>: freed X GB, Y GB free` (exit 4 when busy/off,
+  1 when failed, 0 ok).
+- `telegram`: `set` saves the token and prints the bot username hint; `link` writes `telegram.chatId` and
+  prints `linked chat <id>`; `test` sends one message (no output); `set` exit 2 on a malformed/rejected
+  token, `link`/`test` exit 1 when no token/chat/message.
+- `status` on the host includes the v1.4 board copy push to each on worker in its metrics ssh
+  (`~/.sidekick/board.json` 600, folder 700, `state/board-sent/<worker>` after `board=ok`).
 
 ## Errors
 
 Every message goes to stderr as `sidekick: <message>`.
 
 - No arguments or an unknown command: the usage text, exit 2.
-- A command not ported yet (`board usage quota clean watch telegram update mcp auto web`): `<cmd> is not
-  ported to Rust yet (v1)`, exit 2, before the config is read.
+- A command not ported yet (`watch update mcp auto web`): `<cmd> is not ported to Rust yet (v1)`, exit 2,
+  before the config is read.
 - Config: `no config at <path> (see config.example.json)`, `config is not valid JSON or has no version`,
   `config: role must be host or worker`, `config: a host needs at least one worker`,
   `config: duplicate worker name '<n>'`, `config: workers[<i>].maxJobs must be 1-8`, and every other
@@ -114,11 +164,24 @@ Every message goes to stderr as `sidekick: <message>`.
   worker with no slot (exit 4): exit 2 unless noted.
 - `<worker> is busy` (claim on a full worker, also logged in `claim-busy.log`), `<worker> is off ...`,
   `pid <n> ended while waiting`, `<worker> went off while waiting`: exit 1.
+- C1 commands: `board <answer|resume|close>: id must look like hermes-kanban:t_abc123`, `board <a> runs on
+  the host only`, `board answer: the answer is empty`, `board <a>: text is longer than 2000 characters`
+  (exit 2); `clean: usage: sidekick clean check|run [host|<worker>] [--json]`, `clean: unknown option <o>`
+  (2), `another cleanup is running` (4), `<m>: <state>, not cleaned` / `<m>: busy, not cleaned` (4),
+  `<m>: cleanup failed: <err>` (1); `usage` missing DB `9router database not found: <db>` (1);
+  `quota set openrouter` rows `that is not an OpenRouter API key` / `OpenRouter rejected the key` (2),
+  `cannot save the key in the Keychain` (1); `telegram` `that is not a bot token (digits:letters)` /
+  `Telegram rejected the token` (2), `no token yet: sidekick telegram set`, `cannot save the token in the
+  Keychain`, `no private message to the bot yet; send it one, then run this again`, `cannot save
+  telegram.chatId`, `no chat yet: sidekick telegram link`, `sending failed (no network, or the bot was
+  blocked)` (1).
 
 ## Out of scope
 
-The commands listed above as not ported yet, the macOS app, the web page, Telegram and the MCP server. Paths
-other than ssh BatchMode (cable, lan, vpn are all ssh aliases, as in bash).
+The commands listed above as not ported yet (`watch`, `update`, `mcp`, `auto`, `web`), the macOS app, the
+web page and the MCP server. The watch-driven parts of board/quota/clean (writing `state/board.json`,
+`state/board-worker.json`, automatic quota/clean cycles and Telegram messages) stay with the bash CLI until
+watch is ported. Paths other than ssh BatchMode (cable, lan, vpn are all ssh aliases, as in bash).
 
 ## Open questions
 

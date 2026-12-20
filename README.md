@@ -3,11 +3,11 @@
 A Rust rewrite of [Sidekick](https://github.com/air-buddy410/sidekick): hand heavy, rerunnable jobs from one Mac
 (host) to worker Macs, with slots, a queue and fallback to the host.
 
-Status: v1. The core CLI (`run`, `claim`, `release`, `switch`, `check`, `status`) and the wave B system commands
+Status: v1. The core CLI (`run`, `claim`, `release`, `switch`, `check`, `status`), the wave B system commands
 (`tools`, `files`, `doctor`, `ssh-test`, `find-cable`, `find-vpn`, `remount`, `config set`, `awake`, `health`,
-`stats`, `app push`) live in `rust/`, with the same config, state files and JSON as bash Sidekick 1.4.5. Not
-yet ported: `board usage quota clean watch telegram update mcp auto web` and the macOS app. See
-`rust/DECISIONS.md` for scope and differences.
+`stats`, `app push`) and the wave C1 commands (`board`, `usage`, `quota`, `clean`, `telegram`) live in `rust/`,
+with the same config, state files and JSON as bash Sidekick 1.4.5. Not yet ported: `watch update mcp auto
+web` and the macOS app. See `rust/DECISIONS.md` for scope and differences.
 
 ## Build
 

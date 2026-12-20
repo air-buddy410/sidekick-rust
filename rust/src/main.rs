@@ -7,21 +7,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod app;
 mod awake;
+mod board;
+mod clean;
 mod cmds;
 mod conf;
 mod config;
 mod doctor;
 mod health;
 mod node;
+mod quota;
 mod run;
 mod stats;
 mod status;
+mod telegram;
 mod tools;
+mod usage;
 
 /// Commands of the bash CLI that v1 does not have yet.
-const NOT_PORTED: &[&str] = &[
-    "board", "usage", "quota", "clean", "watch", "telegram", "update", "mcp", "auto", "web",
-];
+const NOT_PORTED: &[&str] = &["watch", "update", "mcp", "auto", "web"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,9 +38,10 @@ fn main() {
         "config" => exit(config::config(&args[1..])),
         "ssh-test" => exit(doctor::ssh_test(&args[1..])),
         // switch-notify: internal, the detached half of `switch <w> off` (see cmds::switch).
+        // board-adaptor: internal, one board source run as a child so it can be timed out.
         "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" | "tools"
         | "files" | "find-cable" | "find-vpn" | "remount" | "awake" | "health" | "stats"
-        | "app" => {}
+        | "app" | "board" | "usage" | "quota" | "clean" | "telegram" | "board-adaptor" => {}
         c if NOT_PORTED.contains(&c) => die(2, &format!("{c} is not ported to Rust yet (v1)")),
         _ => usage(),
     }
@@ -48,7 +52,11 @@ fn main() {
         if ctx.conf.role != "worker" && rest.first().map(String::as_str) != Some("rule") {
             die(2, "'awake' needs role worker");
         }
-    } else if cmd != "status" && cmd != "run" && ctx.conf.role != "host" {
+    } else if !matches!(
+        cmd,
+        "status" | "run" | "board" | "usage" | "quota" | "board-adaptor"
+    ) && ctx.conf.role != "host"
+    {
         die(2, &format!("'{cmd}' needs role host"));
     }
     exit(match cmd {
@@ -67,6 +75,12 @@ fn main() {
         "health" => health::health(&ctx, rest),
         "stats" => stats::stats(&ctx, rest),
         "app" => app::app(&ctx, rest),
+        "board" => board::board(&ctx, rest),
+        "board-adaptor" => board::adaptor(&ctx, rest),
+        "usage" => usage::usage(&ctx, rest),
+        "quota" => quota::quota(&ctx, rest),
+        "clean" => clean::clean(&ctx, rest),
+        "telegram" => telegram::telegram(&ctx, rest),
         _ => status::status(&ctx),
     })
 }
@@ -93,6 +107,100 @@ Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sideki
 pub fn die(code: i32, msg: &str) -> ! {
     eprintln!("sidekick: {msg}");
     exit(code)
+}
+
+/// jq truthiness: only null and false are falsy.
+pub fn truthy(v: &serde_json::Value) -> bool {
+    !(v.is_null() || v == &serde_json::Value::Bool(false))
+}
+
+/// sqlite3 -json read-only, with the bash `sq` retry: mode=ro, sleep 0.2, mode=ro, then
+/// immutable=1 only when there is no WAL content. Err is "<basename>: cannot open read-only".
+pub fn sql_json(db: &str, sql: &str, to: Option<u32>) -> Result<serde_json::Value, String> {
+    use std::process::{Command, Stdio};
+    let run = |uri: String| -> Result<serde_json::Value, ()> {
+        let mut c = Command::new("sqlite3");
+        c.arg("-json").arg(uri);
+        if let Some(t) = to {
+            c.arg(format!(".timeout {t}"));
+        }
+        let out = c
+            .arg(sql)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| ())?;
+        if !out.status.success() {
+            return Err(());
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let s = s.trim();
+        if s.is_empty() {
+            return Ok(serde_json::Value::Array(vec![]));
+        }
+        serde_json::from_str(s).map_err(|_| ())
+    };
+    let uri = format!("file:{db}?mode=ro");
+    let mut r = run(uri.clone()).or_else(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        run(uri)
+    });
+    if r.is_err() {
+        let wal = format!("{db}-wal");
+        let has_wal = std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
+        if !has_wal {
+            r = run(format!("file:{db}?immutable=1"));
+        }
+    }
+    r.map_err(|_| {
+        let b = std::path::Path::new(db)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(db);
+        format!("{b}: cannot open read-only")
+    })
+}
+
+/// `qnow`: SIDEKICK_CLOCK ("YYYY-MM-DD HH:MM", tests only) or the real clock.
+pub fn qnow() -> i64 {
+    if let Ok(c) = std::env::var("SIDEKICK_CLOCK")
+        && !c.is_empty()
+        && let Ok(o) = std::process::Command::new("date")
+            .args(["-j", "-f", "%Y-%m-%d %H:%M:%S", &format!("{c}:00"), "+%s"])
+            .output()
+        && o.status.success()
+        && let Ok(n) = String::from_utf8_lossy(&o.stdout).trim().parse::<i64>()
+    {
+        return n;
+    }
+    now_s()
+}
+
+/// Local midnight today (bash `date -j -f ... "$(date +%Y-%m-%d) 00:00:00" +%s`).
+pub fn day0() -> i64 {
+    let today = std::process::Command::new("date")
+        .arg("+%Y-%m-%d")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    std::process::Command::new("date")
+        .args([
+            "-j",
+            "-f",
+            "%Y-%m-%d %H:%M:%S",
+            &format!("{today} 00:00:00"),
+            "+%s",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 /// A `bash -c` command: exported test functions and PATH work as in the bash original.

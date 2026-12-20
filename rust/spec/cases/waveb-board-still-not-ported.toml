@@ -1,4 +1,4 @@
 bin.name = "sidekick"
-args = ["board"]
+args = ["update"]
 status.code = 2
 fs.sandbox = true
