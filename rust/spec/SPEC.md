@@ -53,8 +53,9 @@ state and output, so the app and the existing harness keep working. The user run
     checks and app install/rollback; `update --check`, `update` and `update back` work on every role.
   - `watch [install|uninstall|--once]`: the host loop (one pass with `--once`): Telegram outbox, jobs,
     problems/health, quota, parity, summary, clean, heavy work, board + worker board copy, detached quota/
-    health/update checks and sync round, static page on `web.port` or login page through `/usr/bin/ruby`
-    `server.rb`; `install` writes `~/Library/LaunchAgents/io.github.sidekick.watch.plist` and bootstraps it
+    health/update checks and sync round, static page on the `web.port` read at startup (a later config edit
+    neither moves nor stops it) or login page through `/usr/bin/ruby` `server.rb` (`web.login` reloaded each
+    cycle); `install` writes `~/Library/LaunchAgents/io.github.sidekick.watch.plist` and bootstraps it
     (host only), `uninstall` removes it. One instance through the `state/watch/pid` symlink.
 - Environment: `SIDEKICK_AUTO_REAL` (`run --auto`), `SIDEKICK_HOME` (default `~/Library/Application Support/Sidekick`), `SIDEKICK_CONFIG`
   (default `$SIDEKICK_HOME/config.json`), `SIDEKICK_LABEL`, `SIDEKICK_QUEUE_POLL` (seconds between queue

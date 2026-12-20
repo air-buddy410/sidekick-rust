@@ -246,9 +246,12 @@ codes as bash 1.4.5:
   `web page with login on ...`; missing Ruby logs `web.login is on but /usr/bin/ruby is missing; web page not
   served`. A mode change stops the old child (SIGTERM + wait) and starts the other mode on the next cycle.
   The loop reloads `config.json` every cycle (as bash `cfg` does), so `web.login`, `pollSeconds` and the
-  watch/clean/quota/parity/board settings follow the file while running; `web.port`, the role and the worker
-  list also follow the file here (bash keeps those from its startup `load_conf`). **The login server stays
-  Ruby until wave C2c**
+  watch/clean/quota/parity/board settings follow the file while running. `web.port` is read once at startup
+  (`WEB_PORT=$(cfg web.port)` in bash `cli/sidekick:97,2860,2893-2905`) and validated like every config load
+  (`1024-65535`): a config without `web.port` at startup serves no page, and removing or changing `web.port`
+  later neither stops nor moves the running page (`web_serve` still applies the fresh `web.login` on the
+  startup port). The role and the worker list follow the file here (bash keeps those from its startup
+  `load_conf`). **The login server stays Ruby until wave C2c**
   (`cli/web/server.rb` is not ported here); the login server itself is still the shipped bash 1.4.5 file.
 - **Web assets**: `rust/web/index.html` and `rust/web/server.rb` are exact copies of `cli/web/` at bash
   1.4.5; `build.rs` copies them to `target/<profile>/web/` next to the binary so `$(dirname SELF)/web`
@@ -259,6 +262,11 @@ codes as bash 1.4.5:
   `watch` is built from the status reading the cycle already took (`board::board_doc`) instead of running
   `status` inside `board_json` a second time; `getconf ARG_MAX` is read as a number in Rust; `ps` in heavy
   sampling goes through `bash -c` so exported test functions work as in bash.
+
+- Harness flake (bash 1.4.5 test, not edited): `tests/compat/cli.sh:1460` forces the digest prefix with
+  `sed -i '' 's/^./0/' SHA256SUMS`; when the zip's sha256 already starts with `0` (1/16, e.g. `01cc0b91`)
+  the file does not change and the update test installs instead of failing (15 FAIL AC66..AC67).
+  `rust/tests/compat/` stays untouched.
 
 ## Known gaps (from bash, kept)
 

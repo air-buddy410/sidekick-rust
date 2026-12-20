@@ -1,10 +1,12 @@
 //! Hermetic `watch` checks: temp HOME/SIDEKICK_HOME and fake-bin (launchctl, curl, security, rsync, ssh,
 //! dscl, mo, orca, hermes, osascript, pgrep, open). No real LaunchAgent, Keychain or network is touched.
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BIN: &str = env!("CARGO_BIN_EXE_sidekick");
 const FAKE_BIN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/compat/fake-bin");
@@ -116,6 +118,33 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
+fn http_status(port: u16, path: &str) -> Option<u16> {
+    let mut s = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    )
+    .ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
+    write!(s, "GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+    let mut buf = [0u8; 64];
+    let n = s.read(&mut buf).ok()?;
+    let head = std::str::from_utf8(&buf[..n]).ok()?;
+    head.lines().next()?.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn wait_for(secs: f64, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs_f64(secs);
+    loop {
+        if f() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn watch_once_install_and_lock_are_hermetic() {
     let h = Home::new("host");
@@ -168,6 +197,63 @@ fn watch_once_install_and_lock_are_hermetic() {
         String::from_utf8_lossy(&out.stderr)
     );
     let _ = fs::remove_file(&pid);
+}
+
+#[test]
+fn watch_keeps_serving_on_the_startup_port_when_config_port_is_removed() {
+    let h = Home::new("webport");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let data = h.0.join("data");
+    let cfg = |web: &str| {
+        format!(
+            r#"{{"version":1,"role":"host","dataRoot":"{}","pollSeconds":1,"queue":{{"waitMinutes":0}},"quota":{{"auto":false}},"update":{{"auto":false,"syncWorkers":false}},"workers":[{{"name":"w1","kind":"MacBook Air","lan":"w1","maxJobs":1}}],{web}}}"#,
+            data.display()
+        )
+    };
+    let watch_dir = h.0.join("home/state/watch");
+    fs::create_dir_all(&watch_dir).unwrap();
+    fs::write(watch_dir.join("parity-at"), format!("{}\n", now())).unwrap();
+    fs::write(h.0.join("remote/w1.down"), "").unwrap();
+    let conf = h.0.join("home/config.json");
+    fs::write(
+        &conf,
+        cfg(&format!(r#""web":{{"port":{port},"login":false}}"#)),
+    )
+    .unwrap();
+    let mut child = h
+        .sk(&["watch"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let static_up = wait_for(10.0, || http_status(port, "/") == Some(200));
+    fs::write(&conf, cfg(r#""web":{"login":true}"#)).unwrap();
+    let login_mode = wait_for(4.0, || {
+        http_status(port, "/board.json") == Some(401)
+            && !h.0.join("home/state/web/board.json").exists()
+    });
+    // SAFETY: SIGTERM to the watch child we spawned; no memory is touched.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let status = child.wait().unwrap();
+    let down = wait_for(2.0, || http_status(port, "/").is_none());
+    assert!(static_up, "static page never answered 200 on port {port}");
+    assert!(
+        login_mode,
+        "login mode did not take over within 4 s after web.port was removed"
+    );
+    assert!(
+        status.success(),
+        "watch did not exit cleanly on SIGTERM: {status:?}"
+    );
+    assert!(
+        !h.0.join("home/state/watch/pid").exists(),
+        "pid lock left behind"
+    );
+    assert!(down, "web server still listening after watch stopped");
 }
 
 #[test]

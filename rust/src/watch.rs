@@ -218,6 +218,8 @@ const BOARD_MERGE_JQ: &str =
 pub struct WatchState {
     web_child: Option<Child>,
     web_mode: String,
+    // bash: WEB_PORT=$(cfg web.port) once at startup; a later config edit does not move or stop the page.
+    web_port: String,
     qn: usize,
 }
 
@@ -1205,9 +1207,7 @@ fn watch_worker(ctx: &Ctx, ws: &mut WatchState) {
         let _ = fs::remove_file(&target);
         let _ = fs::remove_file(ctx.st.join("web/board.json"));
     }
-    if ctx.conf.get("web.port").is_some_and(|p| !p.is_empty()) {
-        web_serve(ctx, ws);
-    }
+    web_serve(ctx, ws);
 }
 
 // ---- watch_install / watch_uninstall ----
@@ -1350,10 +1350,10 @@ fn spawn_web(mut c: Command, log: &Path) -> Option<Child> {
 }
 
 fn web_serve(ctx: &Ctx, ws: &mut WatchState) {
-    let port = ctx.conf.get("web.port").unwrap_or_default();
-    if port.is_empty() {
+    if ws.web_port.is_empty() {
         return;
     }
+    let port = ws.web_port.clone();
     let lg = ctx.conf.get("web.login").unwrap_or_else(|| "false".into());
     // Switching web.login restarts the server in the other mode on the next cycle.
     if ws.web_child.is_some() && ws.web_mode != lg {
@@ -1679,9 +1679,7 @@ fn watch_once(ctx: &Ctx, ws: &mut WatchState) {
             spawn_detached(c);
         }
     }
-    if ctx.conf.get("web.port").is_some_and(|p| !p.is_empty()) {
-        web_serve(ctx, ws);
-    }
+    web_serve(ctx, ws);
     board_worker(ctx);
     watch_jobs(ctx, ws, first);
     watch_problems(ctx, ws, &st);
@@ -1695,7 +1693,10 @@ fn watch_once(ctx: &Ctx, ws: &mut WatchState) {
 // ---- cmd_watch ----
 
 pub fn watch(ctx: &Ctx, args: &[String]) -> i32 {
-    let mut ws = WatchState::default();
+    let mut ws = WatchState {
+        web_port: ctx.conf.get("web.port").unwrap_or_default(),
+        ..WatchState::default()
+    };
     let once = match args.first().map(String::as_str) {
         Some("install") => {
             watch_install(ctx);
