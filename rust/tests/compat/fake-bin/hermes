@@ -1,0 +1,20 @@
+#!/bin/bash
+# Fake `hermes kanban` for cli.sh: acts on $HERMES_KANBAN_HOME/kanban.db like the real CLI and logs argv to
+# ~/.fh/log. Like Hermes 0.x it exits 0 when it refuses (T-18). ~/.fh/fail = name of a subcommand that must fail.
+db=$HERMES_KANBAN_HOME/kanban.db
+mkdir -p ~/.fh; printf '%s\n' "$*" >> ~/.fh/log
+[ "$1 $2 $3" = "kanban --board default" ] || { echo "fake hermes: expected kanban --board default" >&2; exit 2; }
+shift 3
+cmd=$1; shift
+[ "$(cat ~/.fh/fail 2>/dev/null)" = "$cmd" ] && exit 1
+q() { sqlite3 "$db" "$1"; }
+case $cmd in
+  comment) [ "$1 $2 $3" = "--author owner --" ] || exit 2
+    q "insert into task_comments (task_id, author, body, created_at) values ('$4', 'owner', '$(printf '%s' "$5" | sed "s/'/''/g")', strftime('%s','now'))" ;;
+  unblock) [ "$1" = -- ] || exit 2
+    [ "$(q "select status from tasks where id = '$2'")" = blocked ] && q "update tasks set status = 'ready' where id = '$2'" \
+      || echo "cannot unblock $2" ;;
+  archive) [ "$1" = -- ] || exit 2; q "update tasks set status = 'archived' where id = '$2'" ;;
+  *) exit 2 ;;
+esac
+exit 0

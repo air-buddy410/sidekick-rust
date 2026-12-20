@@ -1,0 +1,23 @@
+#!/bin/bash
+# Fake Mole for tests. `mo --version`; `mo clean --dry-run` writes ~/.config/mole/clean-list.txt from ~/.fm/list,
+# leaving out lines at or under a path in ~/.config/mole/whitelist; `mo clean` logs to ~/.fm/log and appends REMOVED lines to operations.log for the listed paths plus
+# ~/.fm/extra (paths the dry run missed); it deletes nothing.
+# ~/.fm/dryrc = exit code of the dry run.
+case "$*" in
+  --version) printf '\nMole version 1.75.0\nmacOS: 27.2.1\n' ;;   # real Mole starts with an empty line
+  "clean --dry-run")
+    mkdir -p ~/.config/mole; n=0
+    { echo "# Mole Cleanup Preview"; echo "=== App caches ==="
+      while IFS= read -r l; do
+        p=${l%%  #*}; skip=0
+        while IFS= read -r w; do case $w in '#'* | '') ;; *) case $p in "$w" | "$w"/*) skip=1 ;; esac ;; esac; done < <(cat ~/.config/mole/whitelist 2>/dev/null)
+        [ $skip = 1 ] && continue
+        echo "$l"; case $l in *"counted under"*) ;; *) n=$((n + 1)) ;; esac   # Mole leaves these out of Items
+      done < ~/.fm/list
+      echo "# Items: $n"; } > ~/.config/mole/clean-list.txt
+    exit "$(cat ~/.fm/dryrc 2>/dev/null || echo 0)" ;;
+  clean) echo "clean $(date +%s)" >> ~/.fm/log; mkdir -p ~/Library/Logs/mole
+    { grep -E '^/' ~/.config/mole/clean-list.txt | grep -v "counted under" | sed 's/  #.*//'; cat ~/.fm/extra 2>/dev/null; } \
+      | while IFS= read -r p; do case $p in *")") echo "[t] [clean] REMOVED $p" ;; *) echo "[t] [clean] REMOVED $p (1KB)" ;; esac; done >> ~/Library/Logs/mole/operations.log ;;
+  *) echo "fake mo: $*" >> ~/.fm/log; exit 2 ;;
+esac

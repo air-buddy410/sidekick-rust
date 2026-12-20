@@ -1,0 +1,18 @@
+#!/bin/bash
+# Fake Keychain for tests: one file per service/account under $FAKE_TG/kc ("<service>.<account>"); never touches the
+# real Keychain. Options are read by name (-s -a -w), like the real tool. Every call is logged to $FAKE_TG/kc.log
+# as the subcommand and option names only, no secret: "find s a w", "write <service>".
+# "<file>.deny" = the user pressed Deny in the macOS dialog (content refused, presence still answers).
+mkdir -p "$FAKE_TG/kc"
+case $1 in
+  -i) read -r _ _ _ s _ a _ w; echo "write $s" >> "$FAKE_TG/kc.log"; printf %s "$w" > "$FAKE_TG/kc/$s.$a" ;;
+  find-generic-password)
+    shift; s="" a="" w=0 o=find
+    while [ $# -gt 0 ]; do case $1 in -s) s=$2; o="$o s"; shift 2 ;; -a) a=$2; o="$o a"; shift 2 ;; -w) w=1; o="$o w"; shift ;; *) shift ;; esac; done
+    echo "$o" >> "$FAKE_TG/kc.log"
+    f="$FAKE_TG/kc/$s.$a"; [ -n "$a" ] || f=$(ls -d "$FAKE_TG/kc/$s."* 2>/dev/null | grep -v '\.deny$' | head -1)
+    [ -n "$f" ] && [ -f "$f" ] || exit 44
+    [ $w = 1 ] && [ -f "$f.deny" ] && exit 51
+    if [ $w = 1 ]; then cat "$f"; else printf 'keychain: "fake"\n    "svce"<blob>="%s"\n' "$s"; fi ;;
+  *) echo "other $1" >> "$FAKE_TG/kc.log" ;;
+esac

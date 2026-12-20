@@ -1,0 +1,6 @@
+bin.name = "sidekick"
+args = ["run", "--auto", "--", "ffmpeg", "sh", "-c", "echo $0 auto=$SIDEKICK_AUTO real=${SIDEKICK_AUTO_REAL:-unset} job=${SIDEKICK_JOB:-none}; exit 3", "x"]
+status.code = 3
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
+env.add.SIDEKICK_AUTO_REAL = "/usr/bin/env"

@@ -1,0 +1,5 @@
+bin.name = "sidekick"
+args = ["run", "--label", "fails", "sh", "-c", "exit 7"]
+status.code = 7
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"

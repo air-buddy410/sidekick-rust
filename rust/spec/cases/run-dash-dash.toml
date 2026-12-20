@@ -1,0 +1,5 @@
+bin.name = "sidekick"
+args = ["run", "--", "sh", "-c", "echo dash-ok"]
+status.code = 0
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"

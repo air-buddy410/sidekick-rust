@@ -1,0 +1,27 @@
+#!/bin/bash
+# Fake rsync for tests: "<host>:<path>" becomes "$FAKE_ROOT/<host>/<path>"; -e is ignored.
+# v1.3.5: every call is logged to $FAKE_ROOT/rsync.log. --stats goes through as /usr/bin/rsync prints it, or in rsync
+# 3.x form ("4,096,000 bytes") while $FAKE_ROOT/rsync.v3 exists (TRD 18.2 butir 9). When sending to a worker:
+# $FAKE_ROOT/rsync.partial = copy, then fail (exit 23); $FAKE_ROOT/rsync.down-after = copy, then the worker drops.
+a=() h="" push=""
+echo "$*" >> "$FAKE_ROOT/rsync.log"
+while [ $# -gt 0 ]; do
+  case $1 in -e) shift 2; continue ;; esac
+  if [[ $1 == *:* && $1 != /* ]]; then
+    h=${1%%:*}
+    [ -f "$FAKE_ROOT/$h.down" ] && exit 12
+    a+=("$FAKE_ROOT/$h/${1#*:}"); [ $# = 1 ] && push=1
+  else
+    a+=("$1")
+  fi
+  shift
+done
+if [[ " ${a[*]} " == *" --stats "* ]] && [ -f "$FAKE_ROOT/rsync.v3" ]; then
+  /usr/bin/rsync "${a[@]}" | awk '/^Total file size:/ {n = $4; s = ""; while (length(n) > 3) {s = "," substr(n, length(n) - 2) s; n = substr(n, 1, length(n) - 3)} print "Total file size: " n s " bytes"; next} {print}'
+  exit "${PIPESTATUS[0]}"
+fi
+[ -n "$push" ] || exec /usr/bin/rsync "${a[@]}"
+/usr/bin/rsync "${a[@]}" || exit
+[ -f "$FAKE_ROOT/rsync.partial" ] && exit 23
+[ -f "$FAKE_ROOT/rsync.down-after" ] && { touch "$FAKE_ROOT/$h.down"; exit 12; }
+exit 0

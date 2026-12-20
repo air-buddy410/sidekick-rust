@@ -1,0 +1,1 @@
+sidekick: config: workers[0].maxJobs must be 1-8

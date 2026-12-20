@@ -1,0 +1,1 @@
+sidekick: config: heavy.exclude must be a list of program names without a path

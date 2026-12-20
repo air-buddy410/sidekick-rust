@@ -1,0 +1,10 @@
+sidekick — run heavy jobs on a worker Mac; when every slot is taken they wait in a queue, the host only when all are off.
+  sidekick run [--on <worker>] [--tag <tag>] [--label <t>] [--] <command...>   run from a folder inside dataRoot; exit 4 = waited queue.waitMinutes, not run
+  sidekick claim <worker|host> --label <t> [--cmd <t>] [--quiet] [--pid <n>] [--wait] [--exclusive]   job run elsewhere; prints its id
+  sidekick release <id> [--exit <n>]                         end a claimed job, free the worker
+  sidekick switch <worker> on|off                            worker leaves / comes back
+  sidekick check [<worker>]                                  one line per worker
+  sidekick status [--json]                                   full status as JSON
+  sidekick version                                           this CLI's version
+Not ported to Rust yet (v1): tools files board usage quota health clean watch telegram update awake stats mcp doctor ssh-test find-cable find-vpn remount config app.
+Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sidekick).

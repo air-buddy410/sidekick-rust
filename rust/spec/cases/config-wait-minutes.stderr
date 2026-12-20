@@ -1,0 +1,1 @@
+sidekick: config: queue.waitMinutes must be 0-1440

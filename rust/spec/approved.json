@@ -1,0 +1,153 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "check-manual-off": {
+      "hash": "2c5f30a8d7d462ffb2bceaf1c9ae145b074cb1380f7fd62f34db06c7d344715a",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "check-unknown-worker": {
+      "hash": "da29fc2fb37a8a208cf297118c1681c411733f105b127efad08033f9a3b1a69f",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "claim-bad-pid": {
+      "hash": "d860f2e8cc6c7e3dea02fb975104112ec3e19f5ec6f0f98b381a4111ba445a4e",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "claim-host": {
+      "hash": "4e54cbbc353cdfca159cadbe4ee759452e08cd469f9a311ebe59ae879c7edf74",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "claim-no-label": {
+      "hash": "778b91bb5a88f062e48ba00249f26a61a86147b4b0e13ee584014e35912a3629",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-bad-role": {
+      "hash": "4ada50a4c0fccd9e01c74c6f76195fea9d257d7c547803db23a93896e16e264f",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-duplicate-worker": {
+      "hash": "05d71eb3e068baf0e20ef3e2692af6ef5af394f86b13ab1d49c9794bde2f229b",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-heavy-cpupct": {
+      "hash": "b37ea5507efbfc14e6d06c631c277012f61b8ac80e6bee145ff035dc8c55e57f",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-heavy-exclude-path": {
+      "hash": "55086b32a297b00707f0196add92d55861eef50839089af5409ffeee70bee121",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-host-without-workers": {
+      "hash": "af59ef2bb000cc52d04349c16fb9ab23ff1da35877ca6220eaa74f7f05cf5a34",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-maxjobs-9": {
+      "hash": "e6e8524d2972e7dca9c9373f8cdaeb5e6a6d8c793951bd56156728312527b76f",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-no-lan": {
+      "hash": "d6b99da8dd90341925a447427a85da79218cdae5817cebe33a678fd877583448",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-not-json": {
+      "hash": "58b10782d2e3553ce6974fc785544b59aa7d0e2a726ef296380ccc22fd144823",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-wait-minutes": {
+      "hash": "5d3d500343a7dce3004df12ed84635da229ec4191ac217185e14ba0704772dc3",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "config-worker-name": {
+      "hash": "65b45573063152a0cb1884bc96aa038881efbfe5e343ae0e07876702924bd900",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "no-args": {
+      "hash": "9ab6d9655a2a739aa431f6a9ee52f7b7307490b2604f788adde3f95ab5e46d87",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "no-config": {
+      "hash": "70e86c6b0fcf8bfcc44703d6850421384c830ff62b4f97067b3466b65df84493",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "not-ported": {
+      "hash": "8ad7a6b7b319b4b394cd6eafd20919fba4b86dc60f63c931ca85eb0fcd354c22",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "not-ported-config-set": {
+      "hash": "03a967dd9370ab53072d8ecc99f1dff3043928ea5b27cdbbd4e069d6ab288053",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "release-path-as-id": {
+      "hash": "d63459920c3059cc24e888f129e5a6f4ed403c7a65f1a0e5f2878a70d6c2c7cc",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "release-unknown-id": {
+      "hash": "ef68358007f3745a53dedf3d9e07fa33fbe19e3c598425422a21313b8171322c",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-all-off": {
+      "hash": "06c1ea8c433fdac8573160a5a354856a4a4cf2e859c345648de3952c3a5579e6",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-auto-all-off": {
+      "hash": "8ae310ab887f306c283fb8f2014b591637d7e823c41ce06c315cd1fb765d492e",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-auto-local": {
+      "hash": "8b52bc80fbcc3e94b11d6b58f9bac8789cde48d632446cc242b20d28e8f699cf",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-dash-dash": {
+      "hash": "d55c32f61212553f89c503abfe55402c8b166ea98c29c91a0f1b23045b741c5a",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-exit-code": {
+      "hash": "77a6bdaa3175a901e80d896901bc7200d65412b258402a24eb323d5c5e276bfe",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-job-env": {
+      "hash": "455f2ec23b321250d7c55046d541ad5bdb1b9af162599d4880c0aa32ffaac4e2",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-outside-data-root": {
+      "hash": "54a12f3e7a693ab15ab5919fd0cbe3c01ed51b1d90086d7a51adaeec8662abe1",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-unknown-option": {
+      "hash": "29aca969c548fe3b5f3e441f95135b4570c4d3464d939b4aef2ff5d8989f01cf",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "run-unknown-tag": {
+      "hash": "efc2e8a58537950a8f23cd4c1f74f54282de9cecdb9fe75eeb7cb5ae3da930e1",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "status-all-off": {
+      "hash": "51fcbd3e7afc8b52475960373eda9b8e2fb9f3ff1e6027904a5964d68bcdc50f",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "status-worker": {
+      "hash": "1afff7307d5e1067d598ad8212c9b669cefec0cdda1a67f9ebb2a6fb6d092664",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "switch-on": {
+      "hash": "5a6fc7a1d5825065643a9fd420248260c498e5becce0c3ea51316dfa7c1674c0",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "switch-unknown-worker": {
+      "hash": "003315288e45480343affad06d63926dfb97c7050ab497a642e02b14f3988a06",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "unknown-command": {
+      "hash": "2ac1cd339e1c7d11cdb3f7fece9e69f229d7e6f60cb218804f872f992295824b",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "version": {
+      "hash": "96c61117b473f7c66db45656422c8d18c6946d3c1e3109b6c70eaad509beddb0",
+      "at": "2026-12-20T08:05:17Z"
+    },
+    "worker-role-check": {
+      "hash": "49cded96796e3ab51b03c5b7089536ceb328adefa82d46ce5f4f07537d62ff1e",
+      "at": "2026-12-20T08:05:17Z"
+    }
+  }
+}

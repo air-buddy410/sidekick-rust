@@ -1,0 +1,13 @@
+#!/bin/bash
+# Fake sudo for tests: logs every call to $FAKE_TG/sudo.log (argv only, no secret). Runs the command only for the
+# optional temperature reader (SIDEKICK_SUHU, AC53) and for the two R91 argv while the fake sudo rule
+# ($SIDEKICK_AWAKE_RULE) exists and ~/.sudo-deny does not; those go to the exported fake pmset, never /usr/bin/pmset.
+# `sudo -n true` still fails, which is what `clean` relies on.
+mkdir -p "$FAKE_TG"; printf '%s\n' "$*" >> "$FAKE_TG/sudo.log"
+[ "$1" = -n ] && [ -n "${2:-}" ] && [ "${2:-}" = "${SIDEKICK_SUHU:-/usr/local/sbin/sidekick-suhu}" ] && [ -x "${2:-}" ] && exec "$2"
+case "$*" in
+  "-n /usr/bin/pmset -a disablesleep 0" | "-n /usr/bin/pmset -a disablesleep 1")
+    [ -n "${SIDEKICK_AWAKE_RULE:-}" ] && [ -e "$SIDEKICK_AWAKE_RULE" ] && [ ! -e "$HOME/.sudo-deny" ] && declare -F pmset > /dev/null \
+      && FAKE_SUDO=1 pmset -a disablesleep "$5" && exit 0 ;;
+esac
+exit 1
