@@ -25,10 +25,8 @@ mod telegram;
 mod tools;
 mod update;
 mod usage;
+mod watch;
 mod web;
-
-/// Commands of the bash CLI that v1 does not have yet.
-const NOT_PORTED: &[&str] = &["watch"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,8 +45,7 @@ fn main() {
         "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" | "tools"
         | "files" | "find-cable" | "find-vpn" | "remount" | "awake" | "health" | "stats"
         | "app" | "board" | "usage" | "quota" | "clean" | "telegram" | "board-adaptor" | "auto"
-        | "web" | "update" => {}
-        c if NOT_PORTED.contains(&c) => die(2, &format!("{c} is not ported to Rust yet (v1)")),
+        | "web" | "update" | "watch" => {}
         _ => usage(),
     }
     let rest = &args[1..];
@@ -65,7 +62,8 @@ fn main() {
     } else if !matches!(
         cmd,
         "status" | "run" | "board" | "usage" | "quota" | "board-adaptor" | "web"
-    ) && ctx.conf.role != "host"
+    ) && !(cmd == "watch" && rest.first().map(String::as_str) != Some("install"))
+        && ctx.conf.role != "host"
     {
         die(2, &format!("'{cmd}' needs role host"));
     }
@@ -94,6 +92,7 @@ fn main() {
         "auto" => auto::auto(&ctx, rest),
         "web" => web::web(&ctx, rest),
         "update" => update::update(&ctx, rest),
+        "watch" => watch::watch(&ctx, rest),
         _ => status::status(&ctx),
     })
 }
@@ -109,10 +108,8 @@ sidekick — run heavy jobs on a worker Mac; when every slot is taken they wait 
   sidekick check [<worker>]                                  one line per worker
   sidekick status [--json]                                   full status as JSON
   sidekick version                                           this CLI's version
-Not ported to Rust yet (v1): {}.
 Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sidekick).
-",
-        NOT_PORTED.join(" ")
+"
     );
     exit(2)
 }

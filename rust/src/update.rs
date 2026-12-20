@@ -25,7 +25,7 @@ fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
 }
 
-fn self_path() -> PathBuf {
+pub(crate) fn self_path() -> PathBuf {
     let e = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sidekick"));
     fs::canonicalize(&e).unwrap_or(e)
 }

@@ -2166,7 +2166,6 @@ pub fn board(ctx: &Ctx, args: &[String]) -> i32 {
         _ => crate::usage(),
     }
     let now = qnow();
-    let now_s_val = now_s();
     let status_json = if ctx.conf.role == "host" {
         let exe = std::env::current_exe().unwrap_or_else(|_| "sidekick".into());
         Command::new(exe)
@@ -2179,7 +2178,14 @@ pub fn board(ctx: &Ctx, args: &[String]) -> i32 {
     } else {
         String::new()
     };
-    let mh = build_mh(&status_json);
+    let out = board_doc(ctx, &status_json, now);
+    println!("{out}");
+    0
+}
+
+/// The board document for one status reading (watch fills usage/quota/heavy on top).
+pub fn board_doc(ctx: &Ctx, status_json: &str, now: i64) -> Value {
+    let mh = build_mh(status_json);
     let sess = if ctx.conf.role == "host" {
         hermes_sessions(now)
     } else {
@@ -2329,7 +2335,7 @@ pub fn board(ctx: &Ctx, args: &[String]) -> i32 {
         .get("board.staleDays")
         .and_then(|s| s.parse().ok())
         .unwrap_or(7);
-    let out = obj(vec![
+    obj(vec![
         ("ts", Value::String(ts)),
         ("lang", Value::String(lang)),
         ("staleDays", Value::from(stale_days)),
@@ -2354,8 +2360,5 @@ pub fn board(ctx: &Ctx, args: &[String]) -> i32 {
             "machines",
             mh.get("machines").cloned().unwrap_or(Value::Array(vec![])),
         ),
-    ]);
-    println!("{out}");
-    let _ = now_s_val;
-    0
+    ])
 }
