@@ -1,0 +1,6 @@
+bin.name = "sidekick"
+args = ["update", "back"]
+status.code = 1
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
+env.add.SIDEKICK_APP = "apps/Sidekick.app"

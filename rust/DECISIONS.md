@@ -6,13 +6,16 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
 
 ## Scope
 
-1. **Not ported commands** (`watch update mcp auto web`): `sidekick: <cmd> is not ported to Rust yet (v1)` on
-   stderr, exit 2, before the config is read. Wave C1 moved `board usage quota clean telegram` to Rust.
+1. **Not ported command** (`watch`): `sidekick: watch is not ported to Rust yet (v1)` on stderr, exit 2,
+   before the config is read. Wave C1 moved `board usage quota clean telegram` to Rust; wave C2a moved
+   `auto`, `mcp`, `web url` and `update` to Rust.
 2. **Worker role**: the bash role gate as is. `status` (metrics, `awake.json`, the host's
    `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`), `run` (runs locally, `pick: "local"`,
-   no fallback), `board`, `usage` and `quota` work on a worker; `clean` and `telegram` exit 2 with `'<cmd>'
+   no fallback), `board`, `usage`, `quota` and `web` work on a worker; `clean` and `telegram` exit 2 with `'<cmd>'
    needs role host`, and board actions (`answer|resume|close`) exit 2 with `board <a> runs on the host only`.
-   Rejecting `run` would be new behavior with no gain: it is the same host-side code path.
+   `update --check`, `update` and `update back` work on every role; `update sync` exits 2 with `'update sync'
+   needs role host`; `mcp` runs before the config is read (as in bash). Rejecting `run` would be new behavior
+   with no gain: it is the same host-side code path.
 3. **`run.vpnMaxMB` is ported**, not skipped: the size check (`rsync --dry-run --stats`, measured once), the
    pick-again for a vpn worker (U106, Q64), the no-queue rule for full vpn candidates (U97) and the 120 s send
    cap over vpn (`SIDEKICK_TIMEOUT`, else perl alarm). The harness has 15 checks on it and `run` is in scope.
@@ -24,7 +27,7 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
    job line; `"auto":true` on the start line; never the host while a worker is up (queue 0 = exit 4
    `queue disabled`, too big for vpn = exit 1, failed send = exit 1, `queue expired` said on stderr). Every job
    gets `SIDEKICK_JOB=<id>` (host and worker). `prune` keeps the last 2000 lines and every line of the last 8
-   days. `auto on|off|status` itself (the shims) is not ported.
+   days. `auto on|off|status` itself (the shims) is ported in wave C2a.
 7. **1.4 in `status`**: the metrics ssh is capped at 20 s (`cap 20`). The board copy it carries in bash
    (`bput`, `board-sent`) is not ported (the board is not in v1).
 
@@ -153,6 +156,49 @@ reports the real `nc` result from the worker (`port$p=1`), so a closed forwarded
 LAN too. Kept on purpose: a diagnostic that is right beats one that copies a `$?` bug; exit code differs from
 bash only when the two disagree.
 
+## Wave C2a: auto, mcp, web url, update
+
+The four remaining non-watch commands of bash 1.4.5 are ported with the same output, state files and exit codes:
+
+- `auto on|off|status [--json]`: the same `~/.sidekick/shims` (mode 700, shims 755, `.on` last, pass-through
+  shims for dropped patterns), the same `auto_conf` validation (patterns subset of the four defaults, project
+  folders physical, inside dataRoot) and the same shim text (quoted `REAL`/`SK`/`ON`, `SIDEKICK_HOME` when
+  set, tty/`-i`/`SIDEKICK_JOB`/`SIDEKICK_AUTO=0` pass-through, `m` word match with trailing `*`, deepest
+  project first). The key is still `cksum` of the compact conf JSON (via `cksum` on stdin), and `auto status`
+  reports `enabled, patterns, projects, shimDir, onPath, shims[]` or the same text. No `jq` binary is needed
+  (Rust does the validation/JSON); a missing program is warned and skipped as in bash.
+- `mcp`: line-delimited JSON-RPC 2.0 server on stdio, before `load_conf`, with the same five tools and schemas
+  (`status`, `check`, `switch`, `run`, `tools`), `initialize`/`ping`/`tools/list`/`tools/call`, notifications
+  silent, `-32700`/`-32601`/`-32602` errors and the same jq argument messages. Each call spawns this binary in
+  its own process group; a 5 ms poll enforces `timeoutSeconds` (default 600 for `run`, 120 for other tools),
+  sends SIGTERM to the group on timeout and appends `sidekick: timed out after <n>s` and `(exit <rc>)` after
+  the last 20000 bytes of combined output. No `jq` binary is needed; `serverInfo.version` is the crate version
+  (1.0.0), as `version` already is.
+- `web url [--json]`: reads `tailscale status --json` / `serve status --json` through `bash -c` (so an exported
+  test function works), picks the first Web key whose `/` proxy is `http://127.0.0.1:<web.port>`, strips
+  `:443`, probes `/usr/bin/curl` for 200 and prints the same JSON/text (`state` `notailscale|off|down|ready`,
+  `url`, `port`, `command`); text mode exits 1 unless ready. Read-only: it never runs `serve`.
+- `update --check [--json] [--auto]` (exit 10 when newer): same `SIDEKICK_UPDATE_API`/`_DL`, allow-list and
+  curl config on stdin (`cap 10`), `state/update.json` keys/order and `state/update/at` (`qnow` ok|fail),
+  `--auto` throttle (24 h, 1 h after failure, `update.auto=false` sends nothing), prerelease rule (ignored
+  unless `SIDEKICK_UPDATE_API` is set), tag `vX.Y.Z` + shape/error fields, notes control strip and 2000-char
+  cap, asset digest match. `update [--force]`: same blocked checks (git checkout, no app, not writable), bundle
+  download with one allowed redirect, sha256 + API digest checks, zip root/`..`/symlink checks via `zipinfo`,
+  `ditto` unpack, `codesign`/bundle id/version/Resources `VERSION`/min macOS checks (`v3`/`unewer`), host wait
+  for `run` jobs/queue (unless `--force`), ruby `renamex_np` swap (respects `SIDEKICK_RUBY`) or two moves,
+  reopen/rollback with 15 s/10 s pgrep loops, `~/.sidekick/push`, LaunchAgent kickstart, `update.log`,
+  `state/update.json` refresh and host `update sync` unless `update.syncWorkers=false`. `update` on
+  INT/TERM/HUP returns 130 after removing the download folder. `update back|--back`: the two moves and reopen,
+  exit 4 without `Sidekick.app.old`. `update sync [--json]`: lock symlink `state/update/sync.pid`, same
+  `same|newer|pending|pushed|failed|unknown` decisions, since kept from the previous `sync.json`, same outcome
+  text and one outbox Telegram message per version (`en`/`id`), same sync.json/told files.
+  Commands the harness exports as shell functions (`codesign`, `pgrep`, `osascript`, `open`, `sleep`, `mv`,
+  `launchctl`) run through `bash -c` so those fakes keep working, as elsewhere in Rust.
+- Deliberate differences: `update.json.cli` and `mcp serverInfo.version` are `1.0.0`; update reads JSON fields
+  with serde/`plutil` raw semantics instead of per-field `plutil` forks (Info.plist/LaunchAgent still use
+  `plutil`); `update sync` does worker pushes sequentially (bash also loops sequentially) and `update` uses
+  `ctx.wstate`/`used`/`qwaiting`; no `jq` binary is required by `auto`, `mcp` or `update`.
+
 ## Known gaps (from bash, kept)
 
 - Two runs clearing the same stale lock at once can both win (bash `shortcut:`; needs a crashed run first).
@@ -160,6 +206,7 @@ bash only when the two disagree.
 - ssh exit 255 is logged as `interrupted` even when the command itself exited 255.
 - `dataFreeBytes` is `null` when dataRoot is on the root volume (`/` never prefixes `<dataRoot>/` as `//`).
 - `watch` is not ported, so the filtered `state/board-worker.json` writer and the watch-driven parts of
-  `usage`/`quota`/`clean` (`board.json` snapshots, automatic quota/clean runs, Telegram notices) stay with
-  the bash CLI until watch lands. SATURN C1 risks #5-#7 (Mole/symlink fail-closed, clean `--auto` cooldown
-  in watch, board-worker allow-list/cap in watch) remain before cutover.
+  `usage`/`quota`/`clean` (`board.json` snapshots, automatic quota/clean runs, Telegram notices) and of
+  `update` (the detached daily check and the sync round after a health reading) stay with the bash CLI until
+  watch lands. SATURN C1 risks #5-#7 (Mole/symlink fail-closed, clean `--auto` cooldown in watch,
+  board-worker allow-list/cap in watch) remain before cutover.

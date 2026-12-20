@@ -1,0 +1,1 @@
+{"enabled":false,"patterns":["npx hyperframes render","npx remotion render","ffmpeg","blender -b"],"projects":{},"shimDir":"home/.sidekick/shims","onPath":false,"shims":[]}
