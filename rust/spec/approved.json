@@ -1,6 +1,30 @@
 {
   "schema": "rust-anything/spec-approved@1",
   "cases": {
+    "c1-board-action-bad-id": {
+      "hash": "689ac855d8f6d2a3cbb61d1c4ab226be6d0712a4663f9b75f8fd6d4099434f98",
+      "at": "2026-12-20T11:22:31Z"
+    },
+    "c1-board-action-worker": {
+      "hash": "30c4ee994fdf0cb4da76f7fe4d890f2cee36700473151bf436a4684a801c2cf8",
+      "at": "2026-12-20T11:22:31Z"
+    },
+    "c1-clean-bad-subcommand": {
+      "hash": "fe2a4dc8a9d0ee2c28b21bc4c93685d595e664fb56a3c0d2a6d42996a3d0ba25",
+      "at": "2026-12-20T11:22:31Z"
+    },
+    "c1-quota-set-usage": {
+      "hash": "f795c9c02ac0cd4653d64346299dc639cb39fd77cf0148d1a1fdfd1f9529bf76",
+      "at": "2026-12-20T11:22:31Z"
+    },
+    "c1-quota-worker-excluded": {
+      "hash": "2219d143018a1b1555ff759903c17408dbad204658e02556918f563b38fd09d8",
+      "at": "2026-12-20T11:22:31Z"
+    },
+    "c1-telegram-set-bad-token": {
+      "hash": "620609e175e0e229b2a47046484c9f515c11a39b7d3e6c65c726d6b7631d2240",
+      "at": "2026-12-20T11:22:31Z"
+    },
     "check-manual-off": {
       "hash": "2c5f30a8d7d462ffb2bceaf1c9ae145b074cb1380f7fd62f34db06c7d344715a",
       "at": "2026-12-20T08:05:17Z"
@@ -62,16 +86,16 @@
       "at": "2026-12-20T08:05:17Z"
     },
     "no-args": {
-      "hash": "003ffc35a692fb15c9ff63d40aa4d79ce422148a13ae190fd0dba56af4e995eb",
-      "at": "2026-12-20T09:31:23Z"
+      "hash": "76da5204e3762ac12cd596b5163b68543e93b060ff880c8373879a3b7ee576fd",
+      "at": "2026-12-20T11:22:31Z"
     },
     "no-config": {
       "hash": "70e86c6b0fcf8bfcc44703d6850421384c830ff62b4f97067b3466b65df84493",
       "at": "2026-12-20T08:05:17Z"
     },
     "not-ported": {
-      "hash": "f5a0635644210aa87b88b21410760162051812974fc5ad7acd5ce61848652231",
-      "at": "2026-12-20T09:31:23Z"
+      "hash": "f32393f42554f2d1d9d88757bf5f8401b997c4fbb34e24f9609e3fddc9ed5c37",
+      "at": "2026-12-20T11:22:31Z"
     },
     "not-ported-config-set": {
       "hash": "e86141a375ae8a75bd9465910a9cf3c0f27ce4e230a430c43b4ff158aaae4ef9",
@@ -138,8 +162,8 @@
       "at": "2026-12-20T08:05:17Z"
     },
     "unknown-command": {
-      "hash": "a56cf51a9fa15d715380219098b02e94552b45d0f06c6c8b9f577620dd8f31b3",
-      "at": "2026-12-20T09:31:23Z"
+      "hash": "4e03969dd2b8a16b35ef3cf11631c29ff2a1986fce0cd25c87ac0b2b45625e4c",
+      "at": "2026-12-20T11:22:31Z"
     },
     "version": {
       "hash": "96c61117b473f7c66db45656422c8d18c6946d3c1e3109b6c70eaad509beddb0",
@@ -158,8 +182,8 @@
       "at": "2026-12-20T09:31:23Z"
     },
     "waveb-board-still-not-ported": {
-      "hash": "af744a9e57fa7b8259b6280bd3a0b80caf809bf42379c7305c01260267380cd8",
-      "at": "2026-12-20T09:31:23Z"
+      "hash": "df672af9271b6437ceb28c6d40f021d4f0f0c02ed6073a0a363a9a2d63d1a695",
+      "at": "2026-12-20T11:22:31Z"
     },
     "waveb-config-set-invalid": {
       "hash": "968f65b39ff3609ad88f5a540628b39a319e648ee29faafc4a3da17920075ff7",
@@ -198,8 +222,8 @@
       "at": "2026-12-20T09:31:23Z"
     },
     "waveb-ssh-test-usage": {
-      "hash": "46a416118aad69acc702cbce243d0e7aac89ff8c96fea0c1a89bef18c3569de0",
-      "at": "2026-12-20T09:31:23Z"
+      "hash": "2b9d8842c4e34a93f0e7067deb8edb7cb40151983b76ee286322d80582c0213c",
+      "at": "2026-12-20T11:22:31Z"
     },
     "waveb-stats-unknown-worker": {
       "hash": "e618a451ceab5dc7e8e7eab1ecf981620b5bdfbf99152627a6a66e7a7d9bbc3b",
