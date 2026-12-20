@@ -5,34 +5,22 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod app;
+mod awake;
 mod cmds;
 mod conf;
+mod config;
+mod doctor;
+mod health;
 mod node;
 mod run;
+mod stats;
 mod status;
+mod tools;
 
 /// Commands of the bash CLI that v1 does not have yet.
 const NOT_PORTED: &[&str] = &[
-    "tools",
-    "files",
-    "board",
-    "usage",
-    "quota",
-    "health",
-    "clean",
-    "watch",
-    "telegram",
-    "update",
-    "awake",
-    "stats",
-    "mcp",
-    "doctor",
-    "ssh-test",
-    "find-cable",
-    "find-vpn",
-    "remount",
-    "config",
-    "app",
+    "board", "usage", "quota", "clean", "watch", "telegram", "update", "mcp", "auto", "web",
 ];
 
 fn main() {
@@ -43,16 +31,26 @@ fn main() {
             println!("sidekick {}", env!("CARGO_PKG_VERSION"));
             return;
         }
+        "doctor" => exit(doctor::doctor(&args[1..])),
+        "config" => exit(config::config(&args[1..])),
+        "ssh-test" => exit(doctor::ssh_test(&args[1..])),
         // switch-notify: internal, the detached half of `switch <w> off` (see cmds::switch).
-        "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" => {}
+        "run" | "claim" | "release" | "switch" | "check" | "status" | "switch-notify" | "tools"
+        | "files" | "find-cable" | "find-vpn" | "remount" | "awake" | "health" | "stats"
+        | "app" => {}
         c if NOT_PORTED.contains(&c) => die(2, &format!("{c} is not ported to Rust yet (v1)")),
         _ => usage(),
     }
+    let rest = &args[1..];
     let ctx = node::Ctx::load(cmd);
-    if cmd != "status" && cmd != "run" && ctx.conf.role != "host" {
+    if cmd == "awake" {
+        // awake rule needs no worker setting, so it runs anywhere (BSD 9.7).
+        if ctx.conf.role != "worker" && rest.first().map(String::as_str) != Some("rule") {
+            die(2, "'awake' needs role worker");
+        }
+    } else if cmd != "status" && cmd != "run" && ctx.conf.role != "host" {
         die(2, &format!("'{cmd}' needs role host"));
     }
-    let rest = &args[1..];
     exit(match cmd {
         "run" => run::run(&ctx, rest),
         "claim" => cmds::claim(&ctx, rest),
@@ -60,6 +58,15 @@ fn main() {
         "switch" => cmds::switch(&ctx, rest),
         "switch-notify" => cmds::switch_notify(&ctx, rest),
         "check" => cmds::check(&ctx, rest),
+        "tools" => tools::tools(&ctx, rest),
+        "files" => tools::files(&ctx, rest),
+        "find-cable" => doctor::find_cable(&ctx, rest),
+        "find-vpn" => doctor::find_vpn(&ctx, rest),
+        "remount" => doctor::remount(&ctx, rest),
+        "awake" => awake::awake(&ctx, rest),
+        "health" => health::health(&ctx, rest),
+        "stats" => stats::stats(&ctx, rest),
+        "app" => app::app(&ctx, rest),
         _ => status::status(&ctx),
     })
 }
@@ -86,6 +93,33 @@ Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sideki
 pub fn die(code: i32, msg: &str) -> ! {
     eprintln!("sidekick: {msg}");
     exit(code)
+}
+
+/// A `bash -c` command: exported test functions and PATH work as in the bash original.
+pub fn bash(script: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("bash");
+    c.arg("-c").arg(script);
+    c
+}
+
+/// `bash -c <script>` stdout (stderr and stdin at /dev/null).
+pub fn bash_out(script: &str) -> String {
+    let o = bash(script)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// `bash -c <script>` exit status success.
+pub fn bash_ok(script: &str) -> bool {
+    bash(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 pub fn now_ms() -> i64 {
@@ -119,6 +153,56 @@ pub fn iso(t: i64) -> String {
         off / 60,
         off % 60
     )
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Seconds since the epoch of an ISO time with its offset (`2026-12-20T10:00:00+07:00`).
+pub fn iso_epoch(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let num = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (
+        num(0, 4)?,
+        num(5, 7)?,
+        num(8, 10)?,
+        num(11, 13)?,
+        num(14, 16)?,
+        num(17, 19)?,
+    );
+    let rest = &s[19..];
+    let mut r = rest;
+    if r.starts_with('.') {
+        let idx = r.find(['+', '-', 'Z']).unwrap_or(r.len());
+        r = &r[idx..];
+    }
+    let off = if r.is_empty() || r == "Z" {
+        0
+    } else if r.starts_with('+') || r.starts_with('-') {
+        let sign = if r.starts_with('-') { -1 } else { 1 };
+        let t = &r[1..];
+        let (hs, ms) = if t.len() == 5 && t.as_bytes()[2] == b':' {
+            (&t[0..2], &t[3..5])
+        } else if t.len() == 4 {
+            (&t[0..2], &t[2..4])
+        } else {
+            return None;
+        };
+        sign * (hs.parse::<i64>().ok()? * 3600 + ms.parse::<i64>().ok()? * 60)
+    } else {
+        return None;
+    };
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - off)
 }
 
 /// A JSON string.
