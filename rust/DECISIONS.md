@@ -169,7 +169,9 @@ The four remaining non-watch commands of bash 1.4.5 are ported with the same out
   (Rust does the validation/JSON); a missing program is warned and skipped as in bash.
 - `mcp`: line-delimited JSON-RPC 2.0 server on stdio, before `load_conf`, with the same five tools and schemas
   (`status`, `check`, `switch`, `run`, `tools`), `initialize`/`ping`/`tools/list`/`tools/call`, notifications
-  silent, `-32700`/`-32601`/`-32602` errors and the same jq argument messages. Each call spawns this binary in
+  silent, `-32700`/`-32601`/`-32602` errors and the same jq argument messages; lines are read as bytes
+  (`read_until(b'\n')`), a line that is not valid UTF-8 gets `-32700` parse error and the loop continues
+  (bash jq did the same). Each call spawns this binary in
   its own process group; a 5 ms poll enforces `timeoutSeconds` (default 600 for `run`, 120 for other tools),
   sends SIGTERM to the group on timeout and appends `sidekick: timed out after <n>s` and `(exit <rc>)` after
   the last 20000 bytes of combined output. No `jq` binary is needed; `serverInfo.version` is the crate version
@@ -194,7 +196,8 @@ The four remaining non-watch commands of bash 1.4.5 are ported with the same out
   text and one outbox Telegram message per version (`en`/`id`), same sync.json/told files.
   Commands the harness exports as shell functions (`codesign`, `pgrep`, `osascript`, `open`, `sleep`, `mv`,
   `launchctl`) run through `bash -c` so those fakes keep working, as elsewhere in Rust.
-- Deliberate differences: `update.json.cli` and `mcp serverInfo.version` are `1.0.0`; update reads JSON fields
+- Deliberate differences: `update.json.cli` and `mcp serverInfo.version` are `1.0.0`, while `update.json.current`
+  falls back to `COMPAT_VERSION` `1.4.5` (bash's `VERSION`) when no Sidekick.app is installed, as in bash; update reads JSON fields
   with serde/`plutil` raw semantics instead of per-field `plutil` forks (Info.plist/LaunchAgent still use
   `plutil`); `update sync` does worker pushes sequentially (bash also loops sequentially) and `update` uses
   `ctx.wstate`/`used`/`qwaiting`; no `jq` binary is required by `auto`, `mcp` or `update`.

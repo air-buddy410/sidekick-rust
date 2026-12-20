@@ -281,22 +281,26 @@ pub fn mcp(_args: &[String]) -> i32 {
     let mut rd = stdin.lock();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    let mut buf = Vec::new();
     loop {
-        let mut line = String::new();
-        let n = match rd.read_line(&mut line) {
+        buf.clear();
+        let n = match rd.read_until(b'\n', &mut buf) {
             Ok(n) => n,
             Err(_) => break,
         };
         if n == 0 {
             break;
         }
-        if line.ends_with('\n') {
-            line.pop();
+        if buf.ends_with(b"\n") {
+            buf.pop();
         }
-        if line.is_empty() {
+        if buf.is_empty() {
             continue;
         }
-        let req = match serde_json::from_str::<Value>(&line) {
+        let parsed = std::str::from_utf8(&buf)
+            .map_err(|_| ())
+            .and_then(|line| serde_json::from_str::<Value>(line).map_err(|_| ()));
+        let req = match parsed {
             Ok(v) if v.is_object() => v,
             _ => {
                 respond_err(&mut out, &Value::Null, -32700, "parse error");

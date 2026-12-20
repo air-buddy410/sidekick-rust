@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake API answer for update --check. SIDEKICK_TIMEOUT=/bin/sh makes cap run this readable file
+# (named after its 10 s limit) as a script; fixture files copied by the spec runner have no exec bit.
+printf '%s\n200' '{"tag_name":"v1.4.6","draft":false,"prerelease":false,"published_at":"2026-12-20T00:00:00Z","body":"notes","assets":[]}'

@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 const UREPO: &str = "air-buddy410/sidekick";
 const WATCH_ID: &str = "io.github.sidekick.watch";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// bash 1.4.5's VERSION: `update.json.current` when no Sidekick.app is installed.
+const COMPAT_VERSION: &str = "1.4.5";
 
 fn env_nonempty(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|s| !s.is_empty())
@@ -462,7 +464,7 @@ fn ucheck(ctx: &Ctx, u: &mut Upd, auto: bool) -> bool {
 /// Writes state/update.json; returns (json text, installed current version, available).
 fn uwrite(ctx: &Ctx, u: &mut Upd) -> (String, String, bool) {
     let app = uapp();
-    let cur = uappver(&app).unwrap_or_else(|| VERSION.to_string());
+    let cur = uappver(&app).unwrap_or_else(|| COMPAT_VERSION.to_string());
     let dev = udevcli();
     let blocked = ublocked();
     let avail = uvalid(&u.latest) && unewer(&u.latest, &cur);
