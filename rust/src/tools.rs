@@ -3,6 +3,8 @@ use crate::node::{Conn, Ctx, REMOTE_ENV};
 use crate::{bash_out, die, js, sq};
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -49,23 +51,163 @@ fn first_version(s: &str) -> String {
     String::new()
 }
 
-fn ver_lt(a: &str, b: &str) -> bool {
-    let parse = |s: &str| -> Option<Vec<u64>> {
-        s.split('.')
-            .map(|x| x.parse::<u64>().ok())
-            .collect::<Option<Vec<u64>>>()
-    };
-    match (parse(a), parse(b)) {
-        (Some(x), Some(y)) => x < y,
-        _ => a < b,
+/// Length before the `(\.[A-Za-z~][A-Za-z0-9~]*)*$` suffix (FreeBSD sort `find_suffix`).
+fn suffix_start(s: &[u8]) -> usize {
+    let (mut sfx, mut expect_alpha, mut len) = (false, false, 0);
+    for (clen, &c) in s.iter().enumerate() {
+        if expect_alpha {
+            expect_alpha = false;
+            if !c.is_ascii_alphabetic() && c != b'~' {
+                sfx = false;
+            }
+        } else if c == b'.' {
+            expect_alpha = true;
+            if !sfx {
+                sfx = true;
+                len = clen;
+            }
+        } else if !c.is_ascii_alphanumeric() && c != b'~' {
+            sfx = false;
+        }
     }
+    if sfx { len } else { s.len() }
+}
+
+/// One character of a version part (0 is the end sentinel), as BSD sort `cmp_chars`.
+fn cmp_chars(c1: u8, c2: u8) -> i32 {
+    if c1 == c2 {
+        return 0;
+    }
+    if c1 == b'~' {
+        return -1;
+    }
+    if c2 == b'~' {
+        return 1;
+    }
+    let d1 = c1.is_ascii_digit() || c1 == 0;
+    let d2 = c2.is_ascii_digit() || c2 == 0;
+    if d1 {
+        return if d2 { 0 } else { -1 };
+    }
+    if d2 {
+        return 1;
+    }
+    if c1.is_ascii_alphabetic() {
+        return if c2.is_ascii_alphabetic() {
+            i32::from(c1) - i32::from(c2)
+        } else {
+            -1
+        };
+    }
+    if c2.is_ascii_alphabetic() {
+        return 1;
+    }
+    i32::from(c1) - i32::from(c2)
+}
+
+/// BSD sort `cmpversions`: digit runs numerically, the rest by `cmp_chars`.
+fn cmp_versions(mut s1: &[u8], mut s2: &[u8]) -> i32 {
+    while !s1.is_empty() || !s2.is_empty() {
+        let mut diff = 0i32;
+        while (!s1.is_empty() && !s1[0].is_ascii_digit())
+            || (!s2.is_empty() && !s2[0].is_ascii_digit())
+        {
+            let c1 = s1.first().copied().unwrap_or(0);
+            let c2 = s2.first().copied().unwrap_or(0);
+            let cmp = cmp_chars(c1, c2);
+            if cmp != 0 {
+                return cmp.signum();
+            }
+            if !s1.is_empty() {
+                s1 = &s1[1..];
+            }
+            if !s2.is_empty() {
+                s2 = &s2[1..];
+            }
+        }
+        while s1.first() == Some(&b'0') {
+            s1 = &s1[1..];
+        }
+        while s2.first() == Some(&b'0') {
+            s2 = &s2[1..];
+        }
+        while let (Some(&a), Some(&b)) = (s1.first(), s2.first())
+            && a.is_ascii_digit()
+            && b.is_ascii_digit()
+        {
+            if diff == 0 {
+                diff = i32::from(a) - i32::from(b);
+            }
+            s1 = &s1[1..];
+            s2 = &s2[1..];
+        }
+        if s1.first().is_some_and(|c| c.is_ascii_digit()) {
+            return 1;
+        }
+        if s2.first().is_some_and(|c| c.is_ascii_digit()) {
+            return -1;
+        }
+        if diff != 0 {
+            return diff.signum();
+        }
+    }
+    0
+}
+
+/// Compare versions like macOS `sort -V` (FreeBSD sort `vsort.c` vcmp), byte tie-break included.
+fn vcmp_cmp(a: &str, b: &str) -> i32 {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab == bb {
+        return 0;
+    }
+    let cmp_bytes = match ab.cmp(bb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Equal => 0,
+    };
+    if ab.is_empty() {
+        return -1;
+    }
+    if bb.is_empty() {
+        return 1;
+    }
+    if ab == b"." {
+        return -1;
+    }
+    if bb == b"." {
+        return 1;
+    }
+    if ab == b".." {
+        return -1;
+    }
+    if bb == b".." {
+        return 1;
+    }
+    if ab[0] == b'.' && bb[0] != b'.' {
+        return -1;
+    }
+    if ab[0] != b'.' && bb[0] == b'.' {
+        return 1;
+    }
+    let (s1, s2) = if ab[0] == b'.' {
+        (&ab[1..], &bb[1..])
+    } else {
+        (ab, bb)
+    };
+    let l1 = suffix_start(s1);
+    let l2 = suffix_start(s2);
+    if l1 == l2 && s1[..l1] == s2[..l2] {
+        return cmp_bytes;
+    }
+    let cmp = cmp_versions(&s1[..l1], &s2[..l2]);
+    if cmp == 0 { cmp_bytes } else { cmp }
 }
 
 /// worker version $2 vs host version $1 (`sort -V`)
 fn vcmp(host: &str, worker: &str) -> &'static str {
     if host == worker {
         "same"
-    } else if ver_lt(worker, host) {
+    } else if vcmp_cmp(worker, host) < 0 {
         "older"
     } else {
         "newer"
@@ -371,10 +513,15 @@ pub fn tools(ctx: &Ctx, args: &[String]) -> i32 {
         let inst = squeeze_spaces(&inst);
         if sync && !inst.trim().is_empty() {
             let remote = format!("export PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH; {inst}");
-            if let Ok(o) = conn.ssh(&remote).output() {
-                out.push_str(&String::from_utf8_lossy(&o.stdout));
-                out.push_str(&String::from_utf8_lossy(&o.stderr));
+            // Stream the fixes like bash `ssh ... 2>&1`: flush what came before, merge stderr into stdout.
+            print!("{out}");
+            let _ = std::io::stdout().flush();
+            out.clear();
+            let mut c = conn.ssh(&remote);
+            if let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() {
+                c.stderr(Stdio::from(fd));
             }
+            let _ = c.status();
             let w2 = ssh_out(&conn, INVENTORY);
             let left: Vec<String> = tdiff(ctx, &conn, &host, &w2)
                 .into_iter()
@@ -388,7 +535,7 @@ pub fn tools(ctx: &Ctx, args: &[String]) -> i32 {
             if !left.is_empty() {
                 eprintln!(
                     "sidekick: {n}: still differs after sync: {}",
-                    left.join(" ") + " "
+                    left.join(" ")
                 );
                 rc = 1;
             }
@@ -605,4 +752,28 @@ pub fn files(ctx: &Ctx, args: &[String]) -> i32 {
     }
     print!("{out}");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_match_sort_v() {
+        for (host, worker, want) in [
+            ("3.9.0_1", "3.10.0_1", "newer"),
+            ("3.10.0_1", "3.9.0_1", "older"),
+            ("1.2.3", "1.2.3-beta", "newer"),
+            ("1.2.3-beta", "1.2.3", "older"),
+            ("1.9", "1.10", "newer"),
+            ("1.10", "1.9", "older"),
+            ("1.2.3-alpha", "1.2.3-beta", "newer"),
+            ("2.0", "2.0~rc1", "older"),
+            ("1.02", "1.2", "newer"),
+            ("1.0.0", "1.0", "older"),
+            ("1.2.3", "1.2.3", "same"),
+        ] {
+            assert_eq!(vcmp(host, worker), want, "{host} vs {worker}");
+        }
+    }
 }

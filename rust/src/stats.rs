@@ -358,7 +358,7 @@ pub fn stats(ctx: &Ctx, args: &[String]) -> i32 {
         let longest = w
             .iter()
             .copied()
-            .reduce(|a, b| if b.sec > a.sec { b } else { a })
+            .reduce(|a, b| if b.sec >= a.sec { b } else { a })
             .unwrap();
         let mut days: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
         for r in &w {

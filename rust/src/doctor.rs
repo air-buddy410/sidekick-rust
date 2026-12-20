@@ -209,7 +209,7 @@ pub fn doctor(args: &[String]) -> i32 {
                 "mole".into(),
                 "brew install mole".into(),
             ));
-            if !ctx.conf.list("forwardPorts").is_empty() {
+            if ctx.conf.role == "host" && !ctx.conf.list("forwardPorts").is_empty() {
                 let ok = bash_ok("nc -z -G2 127.0.0.1 22 >/dev/null 2>&1");
                 rows.push(Row::new(
                     if ok { 0 } else { 1 },

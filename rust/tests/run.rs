@@ -153,6 +153,48 @@ fn slow_reader_gets_all_of_a_worker_job() {
     slow_reader(true);
 }
 
+/// T3: a worker has no host "remote login" check, so `doctor` with forwardPorts exits 0 like bash 1.4.5.
+#[test]
+fn doctor_on_a_worker_with_forward_ports_is_ok() {
+    let t = std::env::temp_dir().join(format!("sk-doctor-worker-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&t);
+    fs::create_dir_all(t.join("home")).unwrap();
+    fs::create_dir_all(t.join("data")).unwrap();
+    fs::write(
+        t.join("home/config.json"),
+        format!(
+            r#"{{"version":1,"role":"worker","dataRoot":"{}","forwardPorts":[1]}}"#,
+            t.join("data").display()
+        ),
+    )
+    .unwrap();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/fake-bin");
+    let o = Command::new(env!("CARGO_BIN_EXE_sidekick"))
+        .args(["doctor", "--json"])
+        .env("SIDEKICK_HOME", t.join("home"))
+        .env("HOME", t.join("home"))
+        .env(
+            "PATH",
+            format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    let _ = fs::remove_dir_all(&t);
+    assert!(o.status.success(), "doctor rc {:?}: {out}", o.status.code());
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(
+        !v["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["check"] == "remote login"),
+        "{out}"
+    );
+}
+
 /// v1.4 U119: the job knows its id on the worker too (a shim inside it runs the real program).
 #[test]
 fn worker_job_gets_its_id() {

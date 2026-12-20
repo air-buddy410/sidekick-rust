@@ -101,6 +101,10 @@ as jq); `health`/`stats`/`doctor` call `bash -c` for commands tests can replace 
 files" row reuses the reachable connection instead of spawning `files --json` again; `config set` copies the
 backup with `fs::copy` (permissions kept, backup mtime is the copy time).
 
+Version compare (`vcmp`) ports macOS `sort -V` (FreeBSD sort `vsort.c` vcmp): digit runs numerically, non-digit
+runs by its `cmp_chars` order, byte order on ties. `tools sync` streams the ssh fixes like bash, and `stats`
+`longest` takes the last job on equal durations (jq `max_by`).
+
 ## Known gaps (from bash, kept)
 
 - Two runs clearing the same stale lock at once can both win (bash `shortcut:`; needs a crashed run first).

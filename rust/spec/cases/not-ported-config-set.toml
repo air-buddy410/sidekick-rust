@@ -2,3 +2,4 @@ bin.name = "sidekick"
 args = ["config", "set"]
 status.code = 2
 fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
