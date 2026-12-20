@@ -1,0 +1,1197 @@
+<!doctype html>
+<!-- Sidekick web board (S9, option B). `sidekick watch` serves this file and board.json from state/web/. Read only. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'">
+<link rel="icon" href="data:,">
+<title>Sidekick</title>
+<style>
+:root{color-scheme:light dark;
+  --canvas:#F3F0E8;--surface:#FBF9F4;--raised:#EAE6DC;--line:#DED9CD;--text:#1A1D23;--text2:#5C6270;
+  --accent:#2B6B66;--warn:#A34A00;--fail:#C2261B;--ok:#1E6B34;--caution:#876000;--caution-fill:#A27A00;
+  --sans:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;--mono:ui-monospace,'SF Mono',Menlo,monospace;--pad:16px}
+@media (prefers-color-scheme:dark){:root{
+  --canvas:#15171C;--surface:#1D2026;--raised:#2A2E36;--line:#2A2E36;--text:#ECE8DF;--text2:#9BA1AC;
+  --accent:#79B7B2;--warn:#F0A04B;--fail:#FF7A6B;--ok:#7FD08A;--caution:#E5C453;--caution-fill:#E5C453}}
+@media (min-width:640px){:root{--pad:24px}}
+@media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--canvas);color:var(--text);font:15px/1.45 var(--sans);font-variant-numeric:tabular-nums}
+h1,h2,h3,p,ul,ol,dl,dd,dt{margin:0;padding:0;font-size:inherit;font-weight:inherit}
+ul,ol{list-style:none}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+.wrap{max-width:1280px;margin:0 auto;padding:0 var(--pad) 32px}
+.vh{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.meta{font-size:13px;color:var(--text2)}
+.mono{font-family:var(--mono)}
+
+/* header */
+.top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:16px 0 12px}
+.top h1{font-size:20px;font-weight:600}
+.banner{display:flex;gap:8px;align-items:flex-start;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:8px}
+.banner svg{flex:none;margin-top:2px}
+
+/* symbols */
+.sym{flex:none;display:block}
+.c-decide,.c-warn{color:var(--warn)}.c-working{color:var(--accent)}.c-done{color:var(--text2)}.c-stuck{color:var(--fail)}
+
+/* sections */
+section{margin-top:24px}
+.sh{font-size:17px;font-weight:600;display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.sh .meta{font-weight:400}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:8px}
+
+/* machines (v1.4 D-40b): one row per machine; art 64x32, name line + slot right, path/state, numbers, jobs, marks */
+.machines{display:grid;grid-template-columns:minmax(0,1fr);column-gap:24px;padding:0 12px}
+@media (min-width:640px){.machines{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* row rules for any column count: the last row's bottom rule is clipped by overflow */
+.machines{overflow:hidden}
+.m{display:grid;grid-template-columns:64px minmax(0,1fr) auto;grid-template-areas:"art l1 l1" "art l2 slot" ". l3 l3" ". x x" ". hv hv";column-gap:10px;row-gap:2px;align-content:start;padding:12px 0;border-bottom:1px solid var(--line);margin-bottom:-1px}
+.m.with-sw{grid-template-areas:"art l1 l1" "art l2 slot" "sw l3 l3" ". x x" ". hv hv"}
+/* B-23: under 360 px the path word plus the slot sentence do not fit one row; the slot gets its own row */
+@media (max-width:359px){.m:has(>.slot){grid-template-areas:"art l1 l1" "art l2 l2" "art slot slot" ". l3 l3" ". x x" ". hv hv"}.m.with-sw:has(>.slot){grid-template-areas:"art l1 l1" "art l2 l2" "art slot slot" "sw l3 l3" ". x x" ". hv hv"}li.m>.slot{text-align:left}}
+.sw{grid-area:sw;justify-self:end;align-self:start;position:relative;width:44px;height:44px;margin:-9px -3px -12px 0;padding:0;border:0;background:transparent;cursor:pointer}
+.sw::before{content:"";position:absolute;left:3px;top:11px;width:38px;height:22px;border-radius:11px;background:color-mix(in srgb,var(--text2) 75%,var(--surface))}
+.sw[aria-checked="true"]::before{background:var(--accent)}
+.sw::after{content:"";position:absolute;left:5px;top:13px;width:18px;height:18px;border-radius:50%;background:var(--surface);transition:transform 150ms ease-out}
+.sw[aria-checked="true"]::after{transform:translateX(16px)}
+.sw[aria-disabled="true"]{cursor:default}
+.sw[aria-disabled="true"]::before,.sw[aria-disabled="true"]::after{opacity:.5}/* B-28: track and knob only, the focus ring stays full */
+@media (prefers-color-scheme:dark){.sw[aria-checked="false"]::before{background:color-mix(in srgb,var(--text2) 70%,var(--surface))}}
+@media (prefers-reduced-motion:reduce){.sw::after{transition:none}}
+.m .art{grid-area:art;align-self:start}
+.m .l1{grid-area:l1;min-width:0;line-height:1.25}
+.m .name{font-weight:600}
+.m .role{font-size:13px;color:var(--text2);white-space:nowrap}
+.m .slot{grid-area:slot;font-size:13px;color:var(--text2);text-align:right;line-height:1.3;white-space:nowrap}
+.m .slot .fu{color:var(--text);font-weight:500}
+.m .st{grid-area:l2;font-size:13px;color:var(--text2);line-height:1.3}
+.m .st.down{color:var(--fail);font-weight:500}
+.m .nums{grid-area:l3;font-size:13px;color:var(--text2);line-height:1.3;margin-top:2px}
+.m .x{grid-area:x;min-width:0}
+.m .mt{margin-top:6px;font-size:13px;color:var(--text2)}
+.m.off .name{color:var(--text2)}
+.mjobs{margin-top:6px;display:grid;gap:2px}
+.mjobs li{display:flex;align-items:baseline;gap:6px;min-width:0}
+.mjobs .jl{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.mjobs .au{font-size:13px;color:var(--text2)}
+.mjobs .jd{margin-left:auto;font-size:13px;color:var(--text2);white-space:nowrap;flex:none}
+.heavy{grid-area:hv;margin-top:8px;font-size:13px;color:var(--text2);line-height:1.35;min-width:0}
+.heavy .hh{display:flex;align-items:center;gap:6px;font-weight:600;color:var(--warn);margin-bottom:2px}
+.heavy ul{display:grid;row-gap:2px;padding-left:22px}
+/* one line per program when it fits; otherwise the numbers wrap under the name, right-aligned */
+.heavy li{display:flex;flex-wrap:wrap;column-gap:8px;min-width:0}
+.heavy li>span{white-space:nowrap}
+.heavy li>span:first-child{overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.heavy li>span+span{margin-left:auto}
+.heavy li .mono{color:var(--text)}
+.heavy li.rest{display:block;grid-column:1/-1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mstale{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:var(--warn);margin:-2px 0 8px}
+/* v1.4 S22 worker copy (D-42): read-only line, cut-short note, empty state */
+.ro,.trunc{display:flex;gap:6px;align-items:flex-start;font-size:13px;color:var(--text2)}
+.ro svg,.trunc svg{margin-top:2px}
+.trunc{color:var(--warn);margin-top:8px}
+.top .meta.w{color:var(--warn);font-weight:500;text-align:right}
+.top .meta.w svg{display:inline-block;vertical-align:-3px;margin-right:4px}
+.roempty{text-align:center;padding:56px 8px 32px;display:grid;justify-items:center;gap:8px}
+.roempty h2{font-size:15px;font-weight:600}
+.roempty p{font-size:13px;color:var(--text2);max-width:320px;text-wrap:pretty}
+.dev{flex:none;display:block;color:var(--text);--led:var(--accent);--scr:var(--accent);--scro:.3}
+.dev.dim{color:var(--text2);--led:var(--text2);--scro:0}
+.dev.down{--led:var(--text2);--scro:0}
+.lk-up{stroke:var(--accent);fill:var(--accent)}.lk-off{stroke:var(--text2);fill:var(--text2)}.lk-down{stroke:var(--fail);fill:var(--fail)}.lk-lock{stroke:var(--warn);fill:var(--warn)}
+
+/* tab segments */
+.sticky{position:sticky;top:0;z-index:2;background:var(--canvas);margin:16px calc(-1*var(--pad)) 0;padding:8px var(--pad);border-bottom:1px solid var(--line)}
+.tab .n{display:flex;align-items:center;gap:6px;font-size:17px;font-weight:600;line-height:1.2}
+.tab .l{font-size:12px;color:var(--text2);line-height:1.3;white-space:nowrap}
+.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;background:var(--raised);border-radius:10px;padding:3px}
+.tab{font:inherit;color:var(--text);background:transparent;border:1px solid transparent;border-radius:8px;min-height:56px;padding:4px 2px;display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:pointer;outline-offset:-2px}
+.tab[aria-selected="true"]{background:var(--surface);border-color:var(--line)}
+.tab[aria-selected="true"] .l{color:var(--text);font-weight:600}
+/* dark: surface is darker than raised, so swap them to keep the selected segment lifted */
+@media (prefers-color-scheme:dark){.tabs{background:var(--surface);border:1px solid var(--line)}.tab[aria-selected="true"]{background:var(--raised)}}
+
+/* columns */
+.cols{display:grid;gap:24px;margin-top:8px}
+@media (min-width:960px){.cols .list{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* U132: iPad and desktop show the whole board: four columns side by side, no tab bar. Phone keeps the tabs. */
+@media (min-width:1000px){
+  .cols{grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+  .cols .list{grid-template-columns:minmax(0,1fr)}
+  .col[hidden]{display:block}
+}
+.col{margin-top:16px;min-width:0}
+.col[hidden]{display:none}
+.col>.sh{padding-bottom:8px;border-bottom:1px solid var(--line);margin-bottom:12px}
+.col .sh .t{min-width:0}
+.list{display:grid;gap:8px}
+.grp+.grp{margin-top:16px}
+.gh{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;color:var(--text2);margin-bottom:8px}
+.gh .meta{font-weight:400}
+.empty{font-size:13px;color:var(--text2)}
+.srcfail{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:var(--warn);margin-bottom:12px}
+.srcfail svg{margin-top:1px}
+
+/* cards: never a link or button */
+.card{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px;display:grid;gap:4px;min-width:0}
+.r1{display:flex;align-items:baseline;gap:8px;min-width:0}
+.r1 .a{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.r1 .h{font-size:13px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1 1 0}
+.r2{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+.r2.mono{font-size:14px}
+.r3{display:flex;align-items:center;flex-wrap:wrap;column-gap:6px;font-size:13px;color:var(--text2)}
+.r3 .w{color:var(--warn);font-weight:500}.r3 .f{color:var(--fail);font-weight:500}
+
+/* v1.3 queue (S18, D-33): rows, not cards */
+.qhead{display:flex;align-items:baseline;gap:6px;margin-top:20px;font-size:15px;font-weight:600}
+.qhead .sym{align-self:center}
+.qrows li{display:flex;gap:10px;align-items:flex-start;padding:10px 13px;border-top:1px solid var(--line)}
+.qrows li:first-child{border-top:0}
+.qrows .pos{width:16px;text-align:right;font-weight:600;color:var(--text2);flex:none}
+.qrows .q{flex:1;min-width:0}
+.qrows .q p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qrows .q .l{font-weight:500}
+.qrows .q .c{font-family:var(--mono);font-size:13px;color:var(--text2)}
+.qrows .q .o{font-size:13px;color:var(--text2)}
+.qrows .tm{text-align:right;flex:none}
+.qrows .tm .s{font-size:12px;color:var(--text2)}
+.m .st.lock{color:var(--warn);font-weight:500;display:flex;align-items:center;gap:4px}
+
+/* v1.3 quota (D-21, D-22): signed-in sessions only */
+.qband{display:flex;align-items:center;gap:6px;padding:0 13px;height:32px;font-size:13px;font-weight:600;color:var(--text2);background:color-mix(in srgb,var(--raised) 45%,transparent);border-top:1px solid var(--line)}
+.qband:first-child{border-top:0}
+@media (prefers-color-scheme:dark){.qband{background:color-mix(in srgb,var(--raised) 35%,transparent)}}
+.qsrc{padding:13px;border-top:1px solid var(--line)}
+.qband + .qsrc{border-top:0}
+.qsrc .qh{display:flex;align-items:baseline;gap:6px;margin-bottom:10px}
+.qsrc .qh .n{font-weight:600}
+.qsrc .qh .p{font-size:13px;color:var(--text2)}
+.qsrc .qh .s{margin-left:auto;font-size:13px;font-weight:500;display:flex;align-items:center;gap:4px}
+.qsrc .note{font-size:13px;margin-bottom:6px}
+.wcell{margin-top:10px}
+.wcell:first-of-type{margin-top:0}
+.wcell .top{display:flex;align-items:center;gap:4px}
+.wcell .top .l{font-size:13px;color:var(--text2);flex:1}
+.wcell .top .v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.wcell .bar{height:6px;border-radius:3px;background:var(--raised);margin:4px 0;overflow:hidden}
+.wcell .bar i{display:block;height:100%;background:var(--text2);border-radius:3px}
+/* K30 (TRD U92): number and bar fill by what is left; the icon still follows quota.lowPct (.low/.out); dim = read failed */
+.wcell.b-ok .v,.wcell.b-ok .sym{color:var(--ok)}.wcell.b-ok .bar i{background:var(--ok)}
+.wcell.b-caution .v,.wcell.b-caution .sym{color:var(--caution)}.wcell.b-caution .bar i{background:var(--caution-fill)}
+.wcell.b-fail .v,.wcell.b-fail .sym{color:var(--fail)}.wcell.b-fail .bar i{background:var(--fail)}
+.wcell.dim .v{color:var(--text2)}.wcell.dim .bar i{background:var(--text2);opacity:.55}
+.wcell.out:not(.dim) .bar{box-shadow:inset 0 0 0 1px var(--fail)}
+.wcell .r{font-size:12px;color:var(--text2);font-variant-numeric:tabular-nums}
+.qfold{padding:13px;font-size:13px;text-wrap:pretty;color:var(--text2);border-top:1px solid var(--line)}
+.c-fail{color:var(--fail)}
+
+/* show more */
+details.more{margin-top:8px}
+details.more summary{display:flex;align-items:center;gap:6px;min-height:44px;cursor:pointer;list-style:none;color:var(--accent);font-weight:500}
+details.more summary::-webkit-details-marker{display:none}
+details.more summary svg{transition:transform .2s;margin-left:-5px}
+details.more[open] summary svg{transform:rotate(90deg)}
+@media (prefers-reduced-motion:reduce){details.more summary svg{transition:none}}
+details.more .list{margin-top:4px}
+
+/* usage */
+.utotal{margin-bottom:8px}
+.ucards{display:grid;gap:8px}
+.ucard{padding:12px}
+.ucard .mh{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.ucard .mh .mono{font-size:15px}
+.cells{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:8px}
+.cell{display:flex;flex-direction:column-reverse}
+.cell dd{font-weight:600}
+.cell dt{font-size:12px;color:var(--text2)}
+.utable{width:100%;border-collapse:collapse}
+.uwrap{display:none}
+.utable th,.utable td{padding:10px 12px;text-align:right;border-top:1px solid var(--line)}
+.utable thead th{border-top:0;font-size:13px;font-weight:500;color:var(--text2)}
+.utable th:nth-child(-n+2),.utable td:nth-child(-n+2){text-align:left}
+.utable tfoot td{font-weight:600}
+.utable .p{color:var(--text2);font-size:13px}
+@media (min-width:640px){.ucards{display:none}.uwrap{display:block;padding:0 4px}}
+
+.src{margin-top:24px}
+footer{margin-top:24px;padding-top:16px;border-top:1px solid var(--line)}
+
+/* v1.2 actions, stale view, sheet, login (DBD S9/S12/S13/S14) */
+.r4{display:flex;align-items:center;gap:6px;margin-top:6px;min-height:44px}
+.r4 .sp{margin-left:auto}
+.btn{font:inherit;font-size:15px;min-height:44px;padding:0 12px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--text);cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.btn.primary{border-color:var(--text2);color:var(--accent);font-weight:500}
+.btn.plain{color:var(--text2)}
+.btn.danger{color:var(--fail);font-weight:500}
+.btn:disabled{opacity:.45;cursor:default}
+.btn.link{color:var(--accent);text-decoration:none;padding:0}
+.strip{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 12px;margin:12px 0 0;font-size:13px;color:var(--text)}
+.strip .grow{flex:1;min-width:0}
+.back{font:inherit;color:var(--accent);background:none;border:0;min-height:44px;padding:0;cursor:pointer;display:inline-flex;align-items:center;gap:4px}
+.sheet{position:fixed;inset:0;z-index:20;background:var(--canvas);display:flex;flex-direction:column}
+.sheet .bar{display:flex;align-items:center;gap:4px;padding:4px 4px;border-bottom:1px solid var(--line);background:var(--canvas)}
+.sheet .bar .mid{flex:1;text-align:center;font-size:17px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sheet .body{flex:1;overflow:auto;padding:16px;width:100%;max-width:560px;margin:0 auto;display:grid;gap:10px;align-content:start}
+.sheet h3{font-size:15px;font-weight:600}
+.sheet .askb{background:var(--raised);border-radius:8px;padding:10px 12px;max-height:40vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}
+.sheet .lbl{font-size:13px;font-weight:600}
+.ta{width:100%;min-height:6em;font:inherit;font-size:16px;line-height:1.4;padding:10px;border:1px solid var(--text2);border-radius:8px;background:var(--surface);color:var(--text);resize:vertical}
+.cnt{font-size:12px;color:var(--text2);font-family:var(--mono);text-align:end}
+.cnt.w{color:var(--warn)}.cnt.f{color:var(--fail)}
+.msg{display:flex;gap:8px;align-items:flex-start;font-size:15px}
+.msg svg{flex:none;margin-top:3px}
+.msg.fail{color:var(--fail)}.msg.warn{color:var(--warn)}.msg.mut{color:var(--text2)}
+@media (max-width:640px){.ta{resize:none}}
+footer .btn{padding-left:0}
+.login{max-width:360px;margin:0 auto;padding:24px;padding-top:calc(24px + env(safe-area-inset-top,0px));display:grid;gap:12px}
+.login .brand{width:64px;height:64px;justify-self:center;background:url(data:image/png;base64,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) center/64px no-repeat;border-radius:14px}
+.login h1{font-size:20px;font-weight:600;text-align:center}
+.login .sub{font-size:15px;color:var(--text2);text-align:center;margin-bottom:8px}
+.login label{font-size:13px;font-weight:600;display:block;margin-bottom:4px}
+.login input{width:100%;height:48px;font:inherit;font-size:16px;padding:0 12px;border:1px solid var(--text2);border-radius:8px;background:var(--surface);color:var(--text)}
+.login input:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-color:transparent}
+.pwwrap{position:relative}
+.pwwrap input{padding-right:52px}
+.pwwrap .btn{position:absolute;right:2px;top:2px;width:44px;height:44px;justify-content:center;color:var(--text2)}
+.login .go{display:flex;align-items:center;justify-content:center;height:48px;border-radius:8px;border:0;background:var(--accent);color:var(--canvas);font:inherit;font-size:15px;font-weight:600;cursor:pointer}
+@media (prefers-color-scheme:dark){.login .go{color:#15171C}}
+.login .go:disabled{opacity:.55;cursor:default}
+.confirm{position:fixed;inset:0;z-index:30;background:rgb(0 0 0 / .45);display:grid;place-items:center;padding:24px}
+.confirm .box{background:var(--surface);border:1px solid var(--line);border-radius:12px;max-width:420px;width:100%;padding:16px;display:grid;gap:12px}
+.confirm .row{display:flex;justify-content:flex-end;gap:6px}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <!-- state symbols 16, stroke 1.5 -->
+    <symbol id="s-decide" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6.25"/><path d="M6.1 6.3a1.95 1.95 0 1 1 2.7 1.8c-.5.2-.8.6-.8 1.1v.4"/><circle cx="8" cy="11.6" r=".9" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="s-working" viewBox="0 0 16 16" fill="currentColor">
+      <circle cx="14" cy="8" r="1.1"/><circle cx="12.24" cy="12.24" r="1.1"/><circle cx="8" cy="14" r="1.1"/><circle cx="3.76" cy="12.24" r="1.1"/>
+      <circle cx="2" cy="8" r="1.1"/><circle cx="3.76" cy="3.76" r="1.1"/><circle cx="8" cy="2" r="1.1"/><circle cx="12.24" cy="3.76" r="1.1"/>
+    </symbol>
+    <symbol id="s-done" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6.25"/><path d="M5.2 8.3l1.9 1.9 3.8-4"/>
+    </symbol>
+    <symbol id="s-stuck" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.1 14.4 13.4H1.6Z"/><path d="M8 6.3v3.3"/><circle cx="8" cy="11.6" r=".9" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="s-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 3.5 10.5 8 6 12.5"/>
+    </symbol>
+    <!-- device drawings (v3): raised fill, text ink, accent LED/screen when on -->
+    <symbol id="d-mini" viewBox="0 0 36 24" overflow="visible">
+      <rect x="2" y="8" width="32" height="12.8" rx="2.6" style="fill:var(--raised);stroke:currentColor;stroke-width:1.5" vector-effect="non-scaling-stroke"/>
+      <circle cx="7.5" cy="14.4" r="1.5" style="fill:var(--led)"/>
+    </symbol>
+    <symbol id="d-laptop" viewBox="0 0 36 24" overflow="visible">
+      <rect x="5" y="2.5" width="26" height="16" rx="1.8" style="fill:var(--raised);stroke:currentColor;stroke-width:1.5" vector-effect="non-scaling-stroke"/>
+      <rect x="8.5" y="6" width="19" height="9" rx=".8" style="fill:var(--scr);fill-opacity:var(--scro)"/>
+      <rect x="1" y="18.5" width="34" height="3" rx="1.5" style="fill:currentColor"/>
+    </symbol>
+    <symbol id="d-studio" viewBox="0 0 36 24" overflow="visible">
+      <rect x="7" y="7" width="22" height="14" rx="2.2" style="fill:var(--raised);stroke:currentColor;stroke-width:1.5" vector-effect="non-scaling-stroke"/>
+      <circle cx="11.5" cy="17" r="1" style="fill:var(--text2)"/><circle cx="15" cy="17" r="1" style="fill:var(--text2)"/>
+      <circle cx="25" cy="17" r="1" style="fill:var(--led)"/>
+    </symbol>
+    <symbol id="s-tg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round">
+      <path d="M1.2 5.6 10.6 1.4 8.7 10.6 5.9 7.6 4.4 9.2 4.1 6.6z"/>
+    </symbol>
+    <symbol id="s-pw" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="1.8"/>
+    </symbol>
+    <symbol id="s-expired" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+      <path d="M13.5 7A5.5 5.5 0 1 0 8 13.5M8 4.5V8l2 1.3M11 11l3 3M14 11l-3 3"/>
+    </symbol>
+    <symbol id="s-out" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M5.5 1.8h5l3.7 3.7v5l-3.7 3.7h-5l-3.7-3.7v-5Z"/><path d="M6 6l4 4M10 6l-4 4"/>
+    </symbol>
+    <symbol id="s-err" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+      <circle cx="8" cy="8" r="6.25"/><path d="M8 4.8v3.8"/><circle cx="8" cy="11.2" r=".9" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="s-person" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+      <circle cx="7" cy="5.5" r="2.6"/><path d="M2 13.8c.6-2.6 2.6-4 5-4 1 0 1.9.2 2.6.7M13 9v2.6"/><circle cx="13" cy="13.6" r=".8" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="s-lock" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+      <rect x="3" y="7" width="10" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>
+    </symbol>
+    <symbol id="s-wait" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+      <path d="M4 1.5h8M4 14.5h8M5 1.5v2.2c0 1.2 3 2.4 3 4.3s-3 3.1-3 4.3v2.2M11 1.5v2.2c0 1.2-3 2.4-3 4.3s3 3.1 3 4.3v2.2"/>
+    </symbol>
+    <!-- v1.4: gauge (D-41; SF gauge.with.dots.needle.67percent has no web twin), clock (D-40e), tray (D-42c), cut-short stack (D-42c) -->
+    <symbol id="s-gauge" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.25 11.75a5.75 5.75 0 0 1 11.5 0"/><path d="M8 11.75 10.6 7.6"/><circle cx="8" cy="11.75" r="1.1" fill="currentColor" stroke="none"/>
+      <circle cx="4.1" cy="9.4" r=".6" fill="currentColor" stroke="none"/><circle cx="8" cy="7.6" r=".6" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="s-clock" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6.25"/><path d="M8 4.6V8l2.3 1.5"/>
+    </symbol>
+    <symbol id="s-tray" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.75 9.25 3.9 3.25h8.2l2.15 6v3.5a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1Z"/><path d="M1.75 9.25H5.5l.9 1.6h3.2l.9-1.6h3.75"/>
+    </symbol>
+    <symbol id="s-cut" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 2.25h8"/><rect x="1.75" y="4.75" width="12.5" height="8.5" rx="1.5"/><path d="M5.5 9h5"/>
+    </symbol>
+  </defs>
+</svg>
+<div class="wrap" id="app"></div>
+<div class="vh" aria-live="polite" id="live"></div>
+
+<script>
+'use strict';
+const T = {
+  en: {
+    updated: 'Updated', data: 'Data',
+    stale: (t, ago) => `Data from ${t}, ${ago} ago. The background report on the host may have stopped.`,
+    machines: 'Machines', host: 'Host', nWorking: n => n === 1 ? '1 agent working' : `${n} agents working`, idle: 'No agent working', off: 'Switched off', down: 'Unreachable',
+    col: {decide: 'Needs your decision', working: 'Working', done: 'Done today', stuck: 'Stuck or missed'},
+    jump: {decide: 'Decide', working: 'Working', done: 'Done', stuck: 'Stuck'},
+    empty: {decide: 'Nothing is waiting for you.', working: 'No agent or job is working.', done: 'Nothing finished today yet.', stuck: 'Nothing is stuck.'},
+    waiting: d => `waiting ${d}`, since: t => `since ${t}`, doneAt: t => `done ${t}`, scheduled: () => 'scheduled', subs: n => n === 1 ? '1 sub-agent' : `${n} sub-agents`,
+    failed: c => `Failed · exit ${c}`, blocked: t => `Blocked since ${t}`, silent: t => `No news since ${t}`,
+    more: n => `Show ${n} more from today`,
+    srcFail: (s, t) => t ? `${s} not readable since ${t}` : `${s} not readable`, srcTitle: {'hermes-chat': 'Hermes chat'},
+    usage: '9router usage today', usageSince: t => `since ${t}`,
+    total: (r, i) => `${r} requests · ${i} input`,
+    cells: ['Requests', 'Input', 'Cache', 'Output'], model: 'Model', provider: 'Provider', totalRow: 'Total',
+    srcRead: n => `${n} sources read`, srcNote: 'omp, Codex and Antigravity outside Orca can only report working or done.',
+    foot: 'Read only. Act in each harness.',
+    live: n => n === 1 ? '1 new card needs your decision' : `${n} new cards need your decision`,
+    tabsLabel: 'Board columns', loading: 'Loading the board…',
+    error: 'The board could not be read. Check that sidekick watch runs on the host.', usageNa: 'Not available right now.',
+    h: 'h', min: 'min', K: 'K', M: 'M', loc: 'en-US',
+    act: {answer: 'Answer', resume: 'Resume', close: 'Close', telegram: 'Telegram'},
+    actOff: 'Actions off: Hermes CLI not found.', closed: 'Card closed. The task is archived in Hermes.',
+    sw: {label: t => `${t} as worker`, title: t => `Release ${t}?`, release: 'Release',
+      body: t => `Jobs already running on ${t} keep running until they finish. New jobs go to the main Mac or another worker.`,
+      released: t => `${t} released`, taken: t => `${t} is a worker again`, fail: (t, n) => `${t} switch not changed · exit ${n}.`},
+    sending: 'Sending…', sent: a => `Answer sent. ${a} can continue.`,
+    sentWait: 'Answer saved. The task waits for its parent.',
+    partial: 'Answer saved, task still blocked. Press Resume.',
+    changed: 'This task changed elsewhere. Board refreshed.',
+    sendFail: e => `Not sent · exit ${e}. Your answer is still here.`,
+    askEmpty: "The bot's question wasn't recorded.",
+    triage: t => `Bot asked again · ${t}`, waitingBot: t => `Unblocked, bot hasn't picked it up · ${t}`,
+    staleCards: {
+      strip: (n, d) => `${n} cards waiting over ${d} days`, review: 'Review',
+      title: n => `Stale cards · ${n}`, sub: 'Decide each card. Nothing is closed in bulk.',
+      back: 'Board', empty: 'No stale cards.',
+    },
+    sheet: {answer: 'Answer', cancel: 'Cancel', send: 'Send', asked: 'The bot asked', open: 'Open in Telegram', yours: 'Your answer', over: n => `${n} characters over.`, empty: 'Write an answer first.'},
+    confirm: {title: 'Close this card?', ok: 'Close card', cancel: 'Cancel', reason: 'Reason (optional)', children: "Can't close: child tasks still wait.",
+      
+      body: (a, t, d) => `${a} · ${t} · waiting ${d}. The task is archived in Hermes. Sidekick can't undo this.`},
+    login: {user: 'Mac account name', pw: 'Password', show: 'Show password', hide: 'Hide password',
+      go: 'Sign in', busy: 'Signing in…', sub: 'Sign in with your account on the main Mac.',
+      wrong: 'Account name or password is wrong.', locked: m => `Too many tries. Try again in ${m} min. The app on the Mac still works.`,
+      tailnet: 'This page only works through Tailscale.', expired: 'Session ended. Sign in again; your draft is kept.',
+      who: u => `Signed in as ${u}. Actions go to Hermes on the host.`, out: 'Sign out'},
+    paths: {cable: 'Thunderbolt', lan: 'LAN', wifi: 'Wi-Fi', vpn: 'VPN'},
+    jobsOf: (k, m) => `${k} of ${m} jobs`, full: 'full', nWaiting: n => `${n} waiting`, lock: 'Waiting for password',
+    expired: t => `Expired ${t}`, queue: 'Waiting for a slot', qSub: m => m > 0 ? `Oldest first. Not run after ${m} min.` : 'Oldest first.',
+    qEmpty: 'No jobs waiting.', qFor: w => `for ${w}`, qSince: t => `since ${t}`,
+    quota: 'Model quota', quotaRead: t => `left · read ${t}`, left: n => `${n}% left`, usedUp: 'Used up', almost: 'Almost used up',
+    needsLogin: 'Needs login', needsKey: 'Needs Keychain access', readFailed: t => `Read failed ${t}`, oldData: t => `Old data · ${t}`,
+    win: {'5h': '5 hours', '7d': '7 days'}, reset: (t, l) => l ? `resets ${t} · in ${l}` : `resets ${t}`,
+    loginNote: (s, m) => `Open ${s} CLI once on ${m}.`, keyNote: m => `The login is in the Keychain of ${m}. Allow it from Sidekick on that Mac.`,
+    blocked: (s, t) => `${s} cannot be used until ${t}.`, credit: b => `Credit balance ${b}`,
+    fold: (list, n) => n > 0 ? `${list}: all above ${n}%.` : `${list}: no problems.`, oldFold: list => `${list}: old data.`, srcOn: (s, m) => `${s} on ${m}`, and: 'and', and3: ' and ',
+    noLogin: 'Quota and worker health show only after you sign in on a page with login turned on.',
+    // v1.4 (D-40 to D-42)
+    mainMac: 'main Mac', worker: 'worker', s: 's', auto: ' · auto', noNums: 'no numbers',
+    nums: (l, c, m) => `load\u00a0${l} · CPU\u00a0${c} · ${m}\u00a0memory\u00a0free`, // B-23: wrap only at the dots
+    noJobs: 'No jobs', notTaking: 'Not taking jobs', locked: 'Locked · waiting for password',
+    moreJobs: n => `+${n} more ${n === 1 ? 'job' : 'jobs'} in the Working tab`,
+    mStale: (t, ago) => `Machine data from ${t} · ${ago} ago`,
+    heavy: 'Heavy work outside Sidekick', heavyRow: (c, t) => `${c} cores · since ${t}`,
+    heavyNone: 'No heavy work outside Sidekick.',
+    heavyNews: (n, c) => `Heavy work on the main Mac: ${n}, ${c} cores, not through Sidekick.`,
+    heavyRest: (n, l) => `and ${n} more ${n === 1 ? 'program' : 'programs'}: ${l}`,
+    ro: m => `Read only on this worker. Answer cards and switch workers on the main Mac${m ? ` (${m})` : ''}.`,
+    roFrom: t => `Board from the main Mac at ${t}`, roStale: (t, ago) => `Board from the main Mac at ${t} · ${ago} ago`,
+    roFoot: 'Read only. Answer cards on the main Mac.',
+    roTrunc: 'This copy was cut short: some cards were not sent. Column counts only include the cards that arrived; the full board is on the main Mac.',
+    roEmpty: 'No board from the main Mac yet.',
+    roEmptySub: ['The board arrives as soon as the main Mac reaches this Mac. An older main Mac, or the setting ', ' turned off, sends no board.'],
+    // v1.4 U128: a hint, not a card. Counts only; a link exists only when the chat handle is public.
+    sess: {title: 'Long Hermes sessions', why: "Big by stored message count, not a measure of the model's context.", row: (p, t, n) => t ? `${p} · ${t} · ${n} messages` : `${p} · ${n} messages`},
+  },
+  id: {
+    updated: 'Diperbarui', data: 'Data',
+    stale: (t, ago) => `Data dari ${t}, ${ago} lalu. Laporan latar di host mungkin berhenti.`,
+    machines: 'Mesin', host: 'Host', nWorking: n => `${n} agen sedang kerja`, idle: 'Tidak ada agen yang kerja', off: 'Dimatikan', down: 'Tak terjangkau',
+    col: {decide: 'Perlu keputusanmu', working: 'Sedang kerja', done: 'Selesai hari ini', stuck: 'Macet atau terlewat'},
+    jump: {decide: 'Keputusan', working: 'Kerja', done: 'Selesai', stuck: 'Macet'},
+    empty: {decide: 'Tidak ada yang menunggumu.', working: 'Tidak ada agen atau job yang sedang kerja.', done: 'Belum ada yang selesai hari ini.', stuck: 'Tidak ada yang macet.'},
+    waiting: d => `menunggu ${d}`, since: t => `sejak ${t}`, doneAt: t => `selesai ${t}`, scheduled: () => 'terjadwal', subs: n => `${n} sub-agent`,
+    failed: c => `Gagal · kode ${c}`, blocked: t => `Diblokir sejak ${t}`, silent: t => `Tanpa kabar sejak ${t}`,
+    more: n => `Tampilkan ${n} lainnya hari ini`,
+    srcFail: (s, t) => t ? `${s} tidak terbaca sejak ${t}` : `${s} tidak terbaca`, srcTitle: {'hermes-chat': 'Chat Hermes'},
+    usage: 'Pemakaian 9router hari ini', usageSince: t => `sejak ${t}`,
+    total: (r, i) => `${r} request · ${i} input`,
+    cells: ['Request', 'Input', 'Cache', 'Output'], model: 'Model', provider: 'Provider', totalRow: 'Total',
+    srcRead: n => `${n} sumber terbaca`, srcNote: 'omp, Codex, dan Antigravity di luar Orca hanya bisa melapor sedang kerja atau selesai.',
+    foot: 'Hanya membaca. Kerjakan di harness masing-masing.',
+    live: n => `${n} kartu baru perlu keputusanmu`,
+    tabsLabel: 'Kolom papan', loading: 'Memuat papan…',
+    error: 'Papan tidak terbaca. Pastikan sidekick watch jalan di host.', usageNa: 'Sedang tidak tersedia.',
+    h: 'j', min: 'mnt', K: ' rb', M: ' jt', loc: 'id-ID',
+    act: {answer: 'Jawab', resume: 'Lanjut', close: 'Tutup', telegram: 'Telegram'},
+    actOff: 'Aksi mati: CLI Hermes tidak ketemu.', closed: 'Kartu ditutup. Tugas diarsipkan di Hermes.',
+    sw: {label: t => `${t} sebagai worker`, title: t => `Lepas ${t}?`, release: 'Lepas',
+      body: t => `Job yang sedang jalan di ${t} diteruskan sampai selesai. Job baru dikirim ke Mac utama atau worker lain.`,
+      released: t => `${t} dilepas`, taken: t => `${t} jadi worker lagi`, fail: (t, n) => `Saklar ${t} belum berubah · kode ${n}.`},
+    sending: 'Mengirim…', sent: a => `Jawaban terkirim. ${a} bisa lanjut.`,
+    sentWait: 'Jawaban tercatat. Tugas menunggu induknya.',
+    partial: 'Jawaban tercatat, tugas masih diblokir. Tekan Lanjut.',
+    changed: 'Tugas ini sudah berubah di tempat lain. Papan disegarkan.',
+    sendFail: e => `Belum terkirim · kode ${e}. Jawabanmu masih di sini.`,
+    askEmpty: 'Pertanyaan bot tidak tercatat.',
+    triage: t => `Bot bertanya lagi · ${t}`, waitingBot: t => `Sudah dibuka, bot belum mengambil · ${t}`,
+    staleCards: {
+      strip: (n, d) => `${n} kartu menunggu lebih dari ${d} hari`, review: 'Tinjau',
+      title: n => `Kartu basi · ${n}`, sub: 'Putuskan tiap kartu. Tidak ada tutup massal.',
+      back: 'Papan', empty: 'Tidak ada kartu basi.',
+    },
+    sheet: {answer: 'Jawab', cancel: 'Batal', send: 'Kirim', asked: 'Bot bertanya', open: 'Buka di Telegram', yours: 'Jawabanmu', over: n => `Kelebihan ${n} karakter.`, empty: 'Tulis jawaban dulu.'},
+    confirm: {title: 'Tutup kartu ini?', ok: 'Tutup kartu', cancel: 'Batal', reason: 'Alasan (boleh kosong)', children: 'Tidak bisa ditutup: masih ada tugas anak yang menunggu.',
+      
+      body: (a, t, d) => `${a} · ${t} · menunggu ${d}. Tugas diarsipkan di Hermes. Sidekick tidak bisa membatalkannya.`},
+    login: {user: 'Nama akun Mac', pw: 'Sandi', show: 'Tampilkan sandi', hide: 'Sembunyikan sandi',
+      go: 'Masuk', busy: 'Memeriksa…', sub: 'Masuk dengan akunmu di Mac utama.',
+      wrong: 'Nama akun atau sandi salah.', locked: m => `Terlalu banyak percobaan. Coba lagi dalam ${m} mnt. App di Mac tetap bisa dipakai.`,
+      tailnet: 'Halaman ini hanya bisa dibuka lewat Tailscale.', expired: 'Sesi berakhir. Masuk lagi; drafmu tetap ada.',
+      who: u => `Masuk sebagai ${u}. Aksi dikirim ke Hermes di host.`, out: 'Keluar'},
+    paths: {cable: 'Thunderbolt', lan: 'LAN', wifi: 'Wi-Fi', vpn: 'VPN'},
+    jobsOf: (k, m) => `${k} dari ${m} job`, full: 'penuh', nWaiting: n => `${n} menunggu`, lock: 'Menunggu sandi',
+    expired: t => `Kedaluwarsa ${t}`, queue: 'Menunggu giliran', qSub: m => m > 0 ? `Yang paling lama di atas. Tidak dijalankan sesudah ${m} mnt.` : 'Yang paling lama di atas.',
+    qEmpty: 'Tidak ada job yang menunggu.', qFor: w => `untuk ${w}`, qSince: t => `sejak ${t}`,
+    quota: 'Kuota model', quotaRead: t => `sisa · dibaca ${t}`, left: n => `sisa ${n}%`, usedUp: 'Habis', almost: 'Hampir habis',
+    needsLogin: 'Perlu login', needsKey: 'Perlu izin Keychain', readFailed: t => `Gagal dibaca ${t}`, oldData: t => `Data lama · ${t}`,
+    win: {'5h': '5 jam', '7d': '7 hari'}, reset: (t, l) => l ? `reset ${t} · ${l} lagi` : `reset ${t}`,
+    loginNote: (s, m) => `Buka ${s} CLI sekali di ${m}.`, keyNote: m => `Login ada di Keychain ${m}. Izinkan dari Sidekick di Mac itu.`,
+    blocked: (s, t) => `${s} tidak bisa dipakai sampai ${t}.`, credit: b => `Saldo kredit ${b}`,
+    fold: (list, n) => n > 0 ? `${list}: semua di atas ${n}%.` : `${list}: tidak ada masalah.`, oldFold: list => `${list}: data lama.`, srcOn: (s, m) => `${s} di ${m}`, and: 'dan', and3: ', dan ',
+    noLogin: 'Kuota dan kesehatan worker hanya tampil sesudah masuk, di halaman yang login-nya menyala.',
+    // v1.4 (D-40 sampai D-42)
+    mainMac: 'Mac utama', worker: 'worker', s: 'dtk', auto: ' · otomatis', noNums: 'tanpa angka',
+    nums: (l, c, m) => `beban\u00a0${l} · CPU\u00a0${c} · RAM\u00a0bebas\u00a0${m}`,
+    noJobs: 'Tidak ada job', notTaking: 'Tidak menerima job', locked: 'Terkunci · menunggu sandi',
+    moreJobs: n => `+${n} job lagi di tab Kerja`,
+    mStale: (t, ago) => `Data mesin pukul ${t} · ${ago} lalu`,
+    heavy: 'Kerja berat di luar Sidekick', heavyRow: (c, t) => `${c} inti · sejak ${t}`,
+    heavyNone: 'Tidak ada kerja berat di luar Sidekick.',
+    heavyNews: (n, c) => `Kerja berat di Mac utama: ${n}, ${c} inti, tidak lewat Sidekick.`,
+    heavyRest: (n, l) => `dan ${n} program lain: ${l}`,
+    ro: m => `Hanya-baca di worker ini. Jawab kartu dan saklar worker dari Mac utama${m ? ` (${m})` : ''}.`,
+    roFrom: t => `Papan dari Mac utama pukul ${t}`, roStale: (t, ago) => `Papan dari Mac utama pukul ${t} · ${ago} lalu`,
+    roFoot: 'Hanya-baca. Jawab kartu dari Mac utama.',
+    roTrunc: 'Salinan ini terpotong: sebagian kartu tidak ikut terkirim. Angka kolom hanya menghitung kartu yang sampai; papan lengkap ada di Mac utama.',
+    roEmpty: 'Belum ada papan dari Mac utama.',
+    roEmptySub: ['Papan datang begitu Mac utama menjangkau Mac ini. Mac utama versi lama atau setelan ', ' yang mati tidak mengirim papan.'],
+    sess: {title: 'Sesi Hermes panjang', why: 'Besar menurut jumlah pesan tersimpan, bukan ukuran konteks model.', row: (p, t, n) => t ? `${p} · ${t} · ${n} pesan` : `${p} · ${n} pesan`},
+  },
+};
+// language: the app setting wins (board.json lang), else the browser; setLang() swaps it at runtime.
+let LANG = (navigator.language || 'en').toLowerCase().startsWith('id') ? 'id' : 'en';
+let S = T[LANG];
+function setLang(l) {
+  if (l !== 'en' && l !== 'id' || l === LANG) return;
+  LANG = l; S = T[LANG]; document.documentElement.lang = l;
+}
+const COLS = ['decide', 'working', 'done', 'stuck'];
+// U132: iPad (landscape) and desktop show the four columns side by side; the phone keeps the tab segments.
+const wide = () => matchMedia('(min-width: 1000px)').matches;
+const NS = 'http://www.w3.org/2000/svg';
+document.documentElement.lang = LANG;
+
+let data = null, failed = false, prevDecide = null, prevHeavy = null, moreOpen = false, roNone = false;
+// a worker's watch serves this page marked data-role="worker" (cli web_serve), so a missing copy reads as empty (D-42c)
+const WORKER = document.documentElement.dataset.role === 'worker';
+let auth, staleView = false, flash = null; // auth: undefined = booting, false = no login server, {user, csrf} = signed in
+let tab = ['working', 'done', 'stuck'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'decide'; // DBD §8: a load opens Decide (#working etc. for review links); a refresh keeps the tab
+
+// Every data string goes in through append()/textContent, never innerHTML (AC15).
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (typeof v === 'function' && k.slice(0, 2) === 'on') { el.addEventListener(k.slice(2), v); continue; }
+    el.setAttribute(k, v === true ? '' : v);
+  }
+  el.append(...kids.flat(9).filter(k => k != null && k !== false).map(k => typeof k === 'number' ? String(k) : k));
+  return el;
+}
+function sv(tag, attrs, ...kids) {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+  el.append(...kids);
+  return el;
+}
+const sym = (id, cls, w = 16, hh = 16) => sv('svg', {width: w, height: hh, class: 'sym ' + (cls || ''), 'aria-hidden': 'true', focusable: 'false'}, sv('use', {href: '#' + id, width: w, height: hh}));
+const state = k => sym('s-' + k, 'c-' + k);
+
+const pad = n => String(n).padStart(2, '0');
+const toDate = iso => { const d = new Date(iso); return isNaN(d) ? null : d; };
+const hm = iso => { const d = toDate(iso); return d ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : ''; };
+// v1.4 strings use the clock of the language (DATA-CONTOH): EN "2:32 PM", ID "14.32"
+const clock = hm; // web keeps the 1.3.6 HH:MM format so new lines match "Updated 14:32"
+function dur(ms) {
+  const m = Math.max(0, Math.floor(ms / 60000)), hh = Math.floor(m / 60), mm = m % 60;
+  return hh ? (mm ? `${hh} ${S.h} ${mm} ${S.min}` : `${hh} ${S.h}`) : `${mm} ${S.min}`;
+}
+// shortcut: 3 significant digits, so 999.5K reads "1000K"; roll over to M if that ever shows.
+function num(n) {
+  const f = v => new Intl.NumberFormat(S.loc, {maximumSignificantDigits: 3}).format(v);
+  n = Number(n) || 0;
+  return n >= 1e6 ? f(n / 1e6) + S.M : n >= 1e3 ? f(n / 1e3) + S.K : String(n);
+}
+const int = n => new Intl.NumberFormat(S.loc).format(Number(n) || 0);
+const now = () => new Date();
+const str = v => v == null ? '' : String(v);
+// U128/BSD 12.7: a link only from a proven https t.me chat URL: exact host, no userinfo, no port, handle or topic path.
+// tg:start (cli/tests/v14.sh runs this block as is)
+function tgURL(s) {
+  return typeof s === 'string' && /^https:\/\/t\.me\/[A-Za-z0-9_]{5,}(?:\/[0-9]{1,20})?$/.test(s) ? s : null;
+}
+// tg:end
+
+function workers() { return Array.isArray(data.workers) ? data.workers : []; }
+function kindOf(name) {
+  if (name === 'host') return (data.host && data.host.kind) || 'mini';
+  const w = workers().find(x => x.name === name);
+  const k = (w && w.kind) || '';
+  if (['mini', 'laptop', 'studio'].includes(k)) return k;
+  const n = str(name).toLowerCase(); // no kind: guess from the name
+  return n.includes('studio') ? 'studio' : n.includes('book') ? 'laptop' : 'mini';
+}
+function mTitle(name) {
+  if (name === 'host') return str(data.host && data.host.title) || 'Host';
+  const w = workers().find(x => x.name === name);
+  return str((w && w.title) || name);
+}
+function dev(kind, w, hh, cls) {
+  return sv('svg', {width: w, height: hh, viewBox: '0 0 36 24', class: 'dev ' + (cls || ''), 'aria-hidden': 'true', focusable: 'false'},
+    sv('use', {href: '#d-' + kind, width: 36, height: 24}));
+}
+// Short link line: style = path, colour = state, gap in the middle = not connected.
+const DASH = {cable: null, lan: '8 3', wifi: '0.01 4', vpn: '8 3 2 3'};
+const EDGE = {mini: [1.25, 14.4], laptop: [1, 20], studio: [6.25, 14]}; // left outer edge of the drawing, plug height
+// v1.4 D-39d/D-40b (B-8): 64x32 for every row; cable x 2-26, device box from x 28; host has no cable (empty 26 px = no path).
+// The quota band still calls this with path null, so it gets the same 64 px drawing.
+function machineArt(kind, path, st) {
+  const s = sv('svg', {width: 64, height: 32, viewBox: '0 0 64 32', 'aria-hidden': 'true', focusable: 'false', class: 'sym art'});
+  if (path) {
+    const y = 4 + EDGE[kind][1], x1 = 5.5, x2 = 22.5;
+    const g = sv('g', {class: 'lk-' + st, 'stroke-width': 2, 'stroke-linecap': path === 'wifi' ? 'round' : 'butt'});
+    const seg = (a, b) => { const l = sv('line', {x1: a, y1: y, x2: b, y2: y, fill: 'none'}); if (DASH[path]) l.setAttribute('stroke-dasharray', DASH[path]); g.append(l); };
+    // switched off = solid text2 line + dim device; unreachable = fail + gap in the middle + dim device
+    if (st !== 'down' && st !== 'lock') seg(x1, x2); else { const m = (x1 + x2) / 2; seg(x1, m - 3); seg(m + 3, x2); }
+    g.append(sv('rect', {x: 2, y: y - 3, width: 3.5, height: 6, rx: 1, stroke: 'none'}), sv('rect', {x: x2, y: y - 3, width: 3.5, height: 6, rx: 1, stroke: 'none'}));
+    s.append(g);
+  }
+  const cls = st === 'off' || st === 'lock' ? 'dim' : st === 'down' ? 'dim down' : '';
+  s.append(sv('g', {class: 'dev ' + cls}, sv('use', {href: '#d-' + kind, x: 28, y: 4, width: 36, height: 24})));
+  return s;
+}
+// v1.4 numbers: load 1 decimal, CPU and memory whole percent, locale decimal mark; null = "–"
+const dec1 = v => v == null ? '–' : new Intl.NumberFormat(S.loc, {minimumFractionDigits: 1, maximumFractionDigits: 1}).format(v);
+const pct = v => v == null ? '–' : `${Math.round(v)}%`;
+// app wrapAtLastDot: a sentence too long for one line breaks at its last " · ", never right after the dot
+const wrapDot = s => { const i = s.lastIndexOf(' · '); return i < 0 ? [s] : [s.slice(0, i), h('br'), s.slice(i + 3)]; };
+function jobDur(ms) { // DBD §4 in words: "40 min 12 s" / "40 mnt 12 dtk", hours as in dur()
+  const s = Math.max(0, Math.floor(ms / 1000)), m = Math.floor(s / 60);
+  return m >= 60 ? dur(ms) : `${m} ${S.min} ${s % 60} ${S.s}`;
+}
+// machines[] (BSD §12.2); a pre-1.4 board.json falls back to host + workers[] with no numbers
+function machineList() {
+  if (Array.isArray(data.machines) && data.machines.length) return data.machines;
+  return [{name: 'host', role: 'host', up: 'up', kind: kindOf('host')}, ...workers().map(w => ({...w, role: 'worker'}))];
+}
+const switches = new Map();
+function machineRow(m, busy) {
+  const host = m.role === 'host', kind = host ? kindOf('host') : ['mini', 'laptop', 'studio'].includes(m.kind) ? m.kind : kindOf(m.name);
+  const lock = m.reason === 'locked';
+  // reachability first, like the app's St: off + unreachable (released automatically) reads Unreachable, not Switched off
+  const st = host ? 'up' : lock ? 'off' : m.up === 'down' ? 'down' : m.switch === 'off' || m.up === 'off' ? 'off' : 'up';
+  const path = Object.hasOwn(S.paths, m.path) ? m.path : 'cable';
+  const slots = !host && st === 'up' && typeof m.maxJobs === 'number';
+  const run = Number(m.running) || 0, wait = Number(m.waiting) || 0, full = slots && run >= m.maxJobs;
+  // D-34 sentence, wrapped at its last dot (wrapAtLastDot): "2 of 2 jobs · full" / "3 waiting"
+  const slot = slots ? [h('span', {class: full ? 'fu' : null}, S.jobsOf(run, m.maxJobs) + (full ? ` · ${S.full}` : '')), wait ? h('br') : null, wait ? S.nWaiting(wait) : null]
+    : !host && st === 'down' ? ['–'] : null;
+  const line2 = host ? h('p', {class: 'st'}, busy ? S.nWorking(busy) : S.idle)
+    : lock ? h('p', {class: 'st lock'}, sym('s-lock', '', 12, 12), S.locked)
+    : h('p', {class: 'st' + (st === 'down' ? ' down' : '')}, st === 'off' ? S.off : st === 'down' ? S.down : S.paths[path]);
+  const canSwitch = m.role === 'worker' && auth && typeof auth === 'object' && auth.user && auth.csrf && data.readOnly !== true && !WORKER;
+  const pending = switches.get(m.name), wanted = !(m.switch === 'off' && m.reason === 'manual');
+  if (canSwitch) line2.id = 'st-' + m.name;
+  const sw = canSwitch ? h('button', {type: 'button', role: 'switch', class: 'sw', 'data-k': 'sw-' + m.name,
+    'aria-checked': String(pending ? pending === 'on' : wanted), 'aria-disabled': pending ? 'true' : null,
+    'aria-label': S.sw.label(str(m.title || m.name)), 'aria-describedby': line2.id,
+    onclick: () => { if (!switches.has(m.name)) wanted ? confirmRelease(m) : switchWorker(m, 'on'); }}) : null;
+  const noNums = m.load == null && m.cpuPct == null && m.memFreePct == null;
+  const jobs = Array.isArray(m.jobs) ? m.jobs : [], ref = toDate(data.machinesAt || data.ts) || now();
+  const x = [];
+  let hvEl = null;
+  if (!host && (st === 'off' || lock)) x.push(h('p', {class: 'mt'}, S.notTaking));
+  else if (jobs.length) x.push(h('ul', {class: 'mjobs'}, jobs.slice(0, 3).map(j => h('li', {},
+      h('span', {class: 'jl'}, str(j.label || j.cmd), j.auto ? h('span', {class: 'au'}, S.auto) : null),
+      h('span', {class: 'jd'}, jobDur(ref - (toDate(j.since) || ref)))))),
+    jobs.length > 3 ? h('p', {class: 'mt'}, S.moreJobs(jobs.length - 3)) : null);
+  else if (!host && st === 'up' && data.machinesAt) x.push(h('p', {class: 'mt'}, S.noJobs)); // B-20: no job line before machines are read
+  // D-41: heavy-work marks under the host row only; biggest CPU first, 3 shown, the rest named on one line
+  if (host && Array.isArray(m.heavy)) {
+    const hv = [...m.heavy].sort((a, b) => (Number(b.cpuPct) || 0) - (Number(a.cpuPct) || 0));
+    hvEl = hv.length ? h('div', {class: 'heavy'},
+      h('p', {class: 'hh'}, sym('s-gauge', '', 16, 16), S.heavy),
+      h('ul', {}, hv.slice(0, 3).map(p => h('li', {}, h('span', {class: 'mono'}, str(p.name)), h('span', {}, S.heavyRow(dec1((Number(p.cpuPct) || 0) / 100), clock(p.since))))),
+        hv.length > 3 ? h('li', {class: 'rest'}, S.heavyRest(hv.length - 3, hv.slice(3).map(p => str(p.name)).join(', '))) : null))
+      : h('p', {class: 'heavy'}, S.heavyNone);
+  }
+  return h('li', {class: 'm' + (st === 'off' ? ' off' : '') + (sw ? ' with-sw' : '')},
+    machineArt(kind, host ? null : path, lock ? 'lock' : st),
+    h('p', {class: 'l1'}, h('span', {class: 'name'}, host ? mTitle('host') : str(m.title || m.name)), h('span', {class: 'role'}, ` · ${host ? S.mainMac : S.worker}`)),
+    sw, slot ? h('p', {class: 'slot'}, slot) : null, line2,
+    h('p', {class: 'nums', 'aria-label': noNums ? S.noNums : null}, S.nums(dec1(m.load), pct(m.cpuPct), pct(m.memFreePct))),
+    x.length ? h('div', {class: 'x'}, x) : null, hvEl);
+}
+
+function cardsBy(st) {
+  const cs = (Array.isArray(data.cards) ? data.cards : []).filter(c => c && c.state === st);
+  const t = c => (toDate(c.since) || 0) - 0;
+  return cs.sort((a, b) => st === 'decide' ? t(a) - t(b) : t(b) - t(a)); // decide: oldest first (U9)
+}
+function when(c) {
+  const ts = toDate(data.ts) || now(), t = hm(c.since);
+  switch (c.state) {
+    case 'decide': return h('span', {class: 'w'}, S.waiting(dur(ts - (toDate(c.since) || ts))));
+    case 'working': return h('span', {}, c.reason === 'scheduled' ? S.scheduled() : S.since(t));
+    case 'done': return h('span', {}, S.doneAt(t));
+    default: {
+      const warn = c.reason === 'triage' || c.reason === 'waiting-bot' || c.reason === 'expired';
+      const r = c.reason === 'failed' ? S.failed(str(c.exit ?? '?')) : c.reason === 'blocked' ? S.blocked(t) : c.reason === 'expired' ? S.expired(t)
+        : c.reason === 'triage' ? S.triage(t) : c.reason === 'waiting-bot' ? S.waitingBot(t) : S.silent(t);
+      return h('span', {class: warn ? 'w' : 'f'}, warn ? sym(c.reason === 'triage' ? 's-decide' : c.reason === 'expired' ? 's-expired' : 's-wait', 'c-warn', 16, 16) : null, r);
+    }
+  }
+}
+// D-9/D-13: the fourth row exists only when the card can do something, and it is always visible on a phone.
+function actionRow(c) {
+  const acts = Array.isArray(c.actions) ? c.actions : [];
+  const main = acts.includes('answer') ? 'answer' : acts.includes('resume') ? 'resume' : null;
+  return h('div', {class: 'r4'},
+    main ? h('button', {type: 'button', class: 'btn primary', 'data-k': 'act-' + c.id, onclick: () => main === 'answer' ? openSheet(c) : doAction('resume', c)}, S.act[main]) : null,
+    c.chat ? h('a', {class: 'btn link', href: str(c.chat), target: '_blank', rel: 'noopener', 'data-k': 'tg-' + c.id}, sym('s-tg', '', 12, 12), S.act.telegram) : null,
+    acts.includes('close') ? h('button', {type: 'button', class: 'btn plain sp', 'data-k': 'close-' + c.id, onclick: () => confirmClose(c)}, S.act.close) : null);
+}
+function card(c, showMachine) {
+  const sk = c.harness === 'Sidekick';
+  const acts = Array.isArray(c.actions) ? c.actions : [];
+  return h('li', {class: 'card'},
+    h('p', {class: 'r1'}, h('span', {class: 'a'}, str(c.agent)), h('span', {class: 'h'}, str(c.harness))),
+    h('p', {class: sk ? 'r2 mono' : 'r2'}, str(c.title)),
+    h('p', {class: 'r3'}, showMachine ? [dev(kindOf(c.machine), 18, 12), h('span', {}, mTitle(c.machine)), h('span', {'aria-hidden': 'true'}, '·')] : null, when(c),
+      c.subs > 0 ? [h('span', {'aria-hidden': 'true'}, '·'), h('span', {}, S.subs(c.subs))] : null), // U141
+    (acts.length || c.chat) && data.readOnly !== true ? actionRow(c) : null); // D-42b: no action row on a worker copy
+}
+
+function colBody(k, cs) {
+  const out = [];
+  if (k === 'stuck') for (const s of (data.sources || []).filter(s => s && s.ok === false)) {
+    const c = (data.cards || []).find(c => c && c.source === s.name);
+    out.push(h('p', {class: 'srcfail'}, sym('s-stuck', 'c-warn'), h('span', {}, S.srcFail(str(S.srcTitle[s.name] || (c ? c.harness : s.name)), hm(s.since)))));
+  }
+  if (!cs.length) { out.push(h('p', {class: 'empty'}, S.empty[k])); return out; }
+  if (k === 'working') {
+    const order = ['host', ...workers().map(w => w.name)];
+    for (const c of cs) if (!order.includes(c.machine)) order.push(c.machine);
+    for (const m of order) {
+      const g = cs.filter(c => c.machine === m);
+      if (!g.length) continue;
+      out.push(h('div', {class: 'grp'},
+        h('h3', {class: 'gh'}, dev(kindOf(m), 22, 15), h('span', {}, mTitle(m)), h('span', {class: 'meta'}, g.length)),
+        h('ul', {class: 'list'}, g.map(c => card(c, false)))));
+    }
+    return out;
+  }
+  const shown = k === 'done' ? cs.slice(0, 5) : cs, rest = k === 'done' ? cs.slice(5) : [];
+  out.push(h('ul', {class: 'list'}, shown.map(c => card(c, true))));
+  if (rest.length) {
+    const d = h('details', {class: 'more', open: moreOpen},
+      h('summary', {'data-k': 'more'}, sym('s-chev', ''), h('span', {}, S.more(rest.length))),
+      h('ul', {class: 'list'}, rest.map(c => card(c, true))));
+    d.addEventListener('toggle', () => { moreOpen = d.open; });
+    out.push(d);
+  }
+  return out;
+}
+
+// S18 (D-33): under the working cards, with or without sign-in; read only.
+function queueList() {
+  const q = Array.isArray(data.queue) ? data.queue : [];
+  if (!Array.isArray(data.queue)) return null; // CLI before v1.3
+  return h('div', {},
+    h('h3', {class: 'qhead'}, sym('s-wait', 'c-done', 14, 14), h('span', {}, S.queue), h('span', {class: 'meta'}, q.length)),
+    h('p', {class: 'meta', style: 'margin:4px 0 8px'}, S.qSub(Number(data.waitMinutes ?? 60))),
+    q.length ? h('ol', {class: 'panel qrows'}, q.map(j => h('li', {},
+      h('span', {class: 'pos'}, j.pos),
+      h('div', {class: 'q'}, h('p', {class: 'l'}, str(j.label || j.cmd)), j.label ? h('p', {class: 'c'}, str(j.cmd)) : null,
+        h('p', {class: 'o'}, S.qFor((Array.isArray(j.workers) ? j.workers : []).map(mTitle).join(', ')))),
+      h('div', {class: 'tm'}, h('p', {}, dur((toDate(data.ts) || now()) - (toDate(j.since) || now()))), h('p', {class: 's'}, S.qSince(hm(j.since))))))) 
+      : h('p', {class: 'empty'}, S.qEmpty));
+}
+
+const SRC = {codex: 'Codex', claude: 'Claude', openrouter: 'OpenRouter', antigravity: 'Antigravity'};
+const winTitle = n => S.win[n] || (/^7d /.test(n) ? `${S.win['7d']} · ${n.slice(3).replace(/^./, c => c.toUpperCase())}` : str(n));
+// D-23 on the web: today = time · countdown; later = day and time only (the 7-day line drops its countdown)
+function resetText(iso) {
+  const r = toDate(iso); if (!r) return '';
+  const n = toDate(data.ts) || now();
+  if (r.toDateString() === n.toDateString()) return S.reset(hm(iso), dur(r - n));
+  const d = new Intl.DateTimeFormat(S.loc, {weekday: 'short', day: 'numeric', month: 'short'}).formatToParts(r).filter(p => p.type !== 'literal').map(p => p.value).join(' ');
+  return S.reset(`${d} ${hm(iso)}`);
+}
+// state per source, same rules as the app (D-24)
+function qState(s, low, stale) {
+  if (s.state === 'login') return 'login';
+  if (s.state === 'permit') return 'permit';
+  if (s.state === 'error') return 'error';
+  if (stale) return 'stale';
+  const w = Array.isArray(s.windows) ? s.windows : [];
+  if (s.limited === true || w.some(x => Number(x.usedPct) >= 100)) return 'out';
+  if (low > 0 && w.some(x => 100 - Number(x.usedPct) < low)) return 'low';
+  return 'ok';
+}
+// "a, b and c" in EN (mockup), "a, b, dan c" in ID (PUEBI); Intl.ListFormat en-US would add the Oxford comma
+const andList = l => l.length < 2 ? (l[0] || '') : l.slice(0, -1).join(', ') + (l.length > 2 ? S.and3 : ` ${S.and} `) + l[l.length - 1];
+function quotaSection(q) {
+  const low = Number(q.lowPct ?? 10), mins = Number(q.minutes ?? 5), ref = toDate(data.ts) || now();
+  const name = m => m.name === 'host' ? mTitle('host') : mTitle(m.name);
+  const body = [], folded = [], old = [];
+  // K30 TRD U91, same rule as the app: left as shown (rounded), >70 ok, 30-70 caution, <30 fail
+  const band = left => left > 70 ? 'b-ok' : left >= 30 ? 'b-caution' : 'b-fail';
+  // v1.3.5 B-5 (DBD §19): fold only when no window is red in the app (every window 30% or more left)
+  const allAbove = (s, n) => (Array.isArray(s.windows) ? s.windows : []).every(x => 100 - Number(x.usedPct) >= n);
+  for (const m of q.machines) {
+    const src = Array.isArray(m.sources) ? m.sources : [];
+    const shown = src.filter(s => {
+      const stale = m.state === 'off' || (toDate(s.okAt || m.ts) && ref - toDate(s.okAt || m.ts) > 2 * mins * 60000);
+      const st = qState(s, low, stale);
+      // fold ok sources, except the host's own windows that the mockup shows in full
+      if (st === 'ok' && allAbove(s, 30) && !(m.name === 'host' && s.name !== 'openrouter')) { folded.push([SRC[s.name] || str(s.name), name(m)]); return false; }
+      if (st === 'stale') { old.push([SRC[s.name] || str(s.name), name(m)]); return false; }
+      s._st = st; return true;
+    });
+    if (!shown.length) continue;
+    body.push(h('p', {class: 'qband'}, machineArt(kindOf(m.name), null, 'up'), h('span', {}, name(m) + (m.name === 'host' ? ' · Host' : ''))));
+    for (const s of shown) {
+      const st = s._st, wins = Array.isArray(s.windows) ? s.windows : [];
+      const tag = {low: ['s-stuck', 'c-warn', S.almost], out: ['s-out', 'c-fail', S.usedUp], login: ['s-person', 'c-warn', S.needsLogin],
+                   permit: ['s-lock', 'c-warn', S.needsKey], error: ['s-err', 'c-fail', S.readFailed(hm(s.checkedAt))]}[st];
+      const note = st === 'login' ? S.loginNote(SRC[s.name], name(m)) : st === 'permit' ? S.keyNote(name(m))
+        : st === 'out' ? S.blocked(SRC[s.name], hm((wins.find(w => Number(w.usedPct) >= 100) || wins[0] || {}).resetAt)) : null;
+      body.push(h('div', {class: 'qsrc'},
+        h('p', {class: 'qh'}, h('span', {class: 'n'}, SRC[s.name] || str(s.name)), h('span', {class: 'p'}, str(s.plan)),
+          tag ? h('span', {class: 's ' + tag[1]}, sym(tag[0], tag[1], 12, 12), tag[2]) : null),
+        note ? h('p', {class: 'note'}, note) : null,
+        s.credits && s.credits.balance != null && !wins.length ? h('p', {class: 'note'}, S.credit(new Intl.NumberFormat(S.loc, {minimumFractionDigits: 2, maximumFractionDigits: 2}).format(s.credits.balance))) : null,
+        wins.map(w => {
+          const left = Math.max(0, Math.min(100, Math.round(100 - Number(w.usedPct)))), out = left <= 0, lw = !out && low > 0 && left < low;
+          const dim = st === 'error';   // stale sources are folded above, so read failed is the dim one left (R107)
+          return h('div', {class: 'wcell' + (out ? ' out' : lw ? ' low' : '') + (dim ? ' dim' : ' ' + band(left)), role: 'group', 'aria-label': `${winTitle(w.name)}, ${out ? S.usedUp : S.left(left)}`},
+            h('p', {class: 'top'}, h('span', {class: 'l'}, winTitle(w.name)), dim ? null : lw ? sym('s-stuck', '', 11, 11) : out ? sym('s-out', 'c-fail', 11, 11) : null, h('span', {class: 'v'}, out ? S.usedUp : S.left(left))),
+            h('div', {class: 'bar', 'aria-hidden': 'true'}, h('i', {style: `width:${left}%`})),
+            h('p', {class: 'r'}, resetText(w.resetAt)));
+        })));
+    }
+  }
+  // B-8: one source on several Macs is named once ("Claude on A, B and C"); groups keep config order
+  const grouped = l => andList([...new Set(l.map(f => f[0]))].map(src => S.srcOn(src, andList(l.filter(f => f[0] === src).map(f => f[1])))));
+  if (folded.length) body.push(h('p', {class: 'qfold'}, S.fold(grouped(folded), Math.max(low, 30))));
+  // B-15: stale sources say only that the data is old; their last numbers prove nothing about now
+  if (old.length) body.push(h('p', {class: 'qfold'}, S.oldFold(grouped(old))));
+  return h('section', {'aria-labelledby': 'h-q'},
+    h('h2', {class: 'sh', id: 'h-q'}, h('span', {}, S.quota), h('span', {class: 'meta'}, S.quotaRead(hm(q.ts)))),
+    h('div', {class: 'panel'}, body));
+}
+
+function build() {
+  const out = [];
+  const ro = roNone || (data && data.readOnly === true); // v1.4 S22: the board copy on a worker
+  // D-42a: one read-only line under the title; host name from host.title
+  const roLine = () => h('p', {class: 'ro'}, sym('s-pw', 'c-done', 14, 14), h('span', {}, S.ro(data ? mTitle('host') : '')));
+  if (!data) {
+    out.push(h('header', {class: 'top'}, h('h1', {}, 'Sidekick')));
+    if (roNone) { // D-42c empty: no copy yet, or a broken one (AFD §26); no guessing at versions
+      out.push(roLine(), h('div', {class: 'roempty', role: 'status'}, sym('s-tray', 'c-done', 28, 28), h('h2', {}, S.roEmpty),
+        h('p', {}, S.roEmptySub[0], h('span', {class: 'mono'}, 'board.toWorkers'), S.roEmptySub[1])), footer());
+      return out;
+    }
+    out.push(failed ? h('div', {class: 'banner', role: 'alert'}, sym('s-stuck', 'c-warn'), h('p', {}, S.error)) : h('p', {class: 'meta', role: 'status'}, S.loading));
+    out.push(h('footer', {}, h('p', {class: 'meta'}, S.foot)));
+    return out;
+  }
+  const ts = toDate(data.ts), n = now(), stale = ts && n - ts > 3 * 60000, t = hm(data.ts);
+  // D-42a/c: on a worker the header names where the board came from; old = clock + warn instead of the host banner
+  const meta = !ro ? h('p', {class: 'meta'}, `${stale ? S.data : S.updated} ${t}`)
+    : stale ? h('p', {class: 'meta w'}, sym('s-clock', '', 14, 14), wrapDot(S.roStale(clock(data.ts), dur(n - ts)))) : h('p', {class: 'meta'}, S.roFrom(clock(data.ts)));
+  out.push(h('header', {class: 'top'}, h('h1', {}, 'Sidekick'), meta));
+  if (ro) out.push(roLine());
+  if (ro && data.truncated === true) out.push(h('p', {class: 'trunc'}, sym('s-cut', '', 14, 14), h('span', {}, S.roTrunc)));
+  if (stale && !ro) out.push(h('div', {class: 'banner', role: 'status'}, sym('s-stuck', 'c-warn'), h('p', {}, S.stale(t, dur(n - ts)))));
+  if (flash) out.push(h('div', {class: 'banner', role: 'status'}, sym(flash.kind === 'fail' ? 's-stuck' : 's-done', flash.kind === 'fail' ? 'c-stuck' : 'c-done'), h('p', {}, flash.text)));
+  if (data.hermes === false && !ro) out.push(h('p', {class: 'meta', style: 'margin-top:8px'}, S.actOff));
+  if (staleView) { out.push(stalePage()); out.push(footer()); return out; }
+
+  // Machines (v1.4 D-40b): machines[] rows; D-40e old data = clock line under the title
+  const by = COLS.reduce((o, k) => (o[k] = cardsBy(k), o), {});
+  const busy = m => by.working.filter(c => c.machine === m).length;
+  // S22: the header already gives the board time; repeat it for machines only when the machine data is older still
+  const mAt = toDate(data.machinesAt), mOld = mAt && n - mAt > 3 * 60000 && !(data.readOnly && ts && Math.abs(ts - mAt) < 60000);
+  out.push(h('section', {'aria-labelledby': 'h-m'}, h('h2', {class: 'sh', id: 'h-m'}, S.machines),
+    mOld ? h('p', {class: 'mstale'}, sym('s-clock', '', 14, 14), S.mStale(clock(data.machinesAt), dur(n - mAt))) : null,
+    h('ul', {class: 'panel machines'}, machineList().map(m => machineRow(m, busy(m.role === 'host' ? 'host' : m.name))))));
+
+  // Column tabs
+  // DBD §8: a Stuck count above 0 is fail so it is not missed; every other count stays text.
+  const hot = k => k === 'stuck' && by[k].length > 0;
+  const cell = k => [h('span', {class: 'n'}, state(k), h('span', {class: hot(k) ? 'c-stuck' : null}, by[k].length)), h('span', {class: 'l'}, S.jump[k])];
+    const tl = h('div', {class: 'tabs', role: 'tablist', 'aria-label': S.tabsLabel},
+      COLS.map(k => h('button', {type: 'button', class: 'tab', role: 'tab', id: 'tab-' + k, 'data-k': 'tab-' + k, 'aria-controls': 'col-' + k,
+        'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', 'aria-label': `${S.col[k]}, ${by[k].length}`}, cell(k))));
+    tl.addEventListener('click', e => { const b = e.target.closest('[role=tab]'); if (b) select(b.id.slice(4), false); });
+    tl.addEventListener('keydown', e => {
+      const i = COLS.indexOf(tab), j = {ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: 3}[e.key];
+      if (j === undefined) return;
+      e.preventDefault(); select(COLS[(j + 4) % 4], true);
+    });
+    const staleN = (data.cards || []).filter(c => c && c.stale).length;
+  if (staleN) out.push(h('div', {class: 'strip'}, sym('s-decide', 'c-warn'),
+    h('span', {class: 'grow'}, S.staleCards.strip(staleN, data.staleDays || 7)),
+    h('button', {type: 'button', class: 'btn plain', 'data-k': 'stale', onclick: () => { staleView = true; render(); }}, S.staleCards.review)));
+  // U128: long open Hermes sessions, host only. A row, not a card: no actions, and a link only when the chat handle is public.
+  const sess = ro ? [] : (Array.isArray(data.sessions) ? data.sessions : []);
+  if (sess.length) out.push(h('section', {'aria-labelledby': 'h-sess'}, h('h2', {class: 'sh', id: 'h-sess'}, S.sess.title),
+    h('p', {class: 'meta', style: 'margin:0 0 6px'}, S.sess.why),
+    sess.map(s => { const u = tgURL(s.link); return h('div', {class: 'strip'}, sym('s-clock', 'c-warn', 14, 14),
+      h('span', {class: 'grow'}, S.sess.row(str(s.profile), str(s.title), int(Number(s.messages) || 0))),
+      u ? h('a', {class: 'btn link', href: u, target: '_blank', rel: 'noopener'}, S.act.telegram) : null); })));
+  if (!wide()) out.push(h('div', {class: 'sticky'}, tl));   // U132: no tab bar when every column is on screen
+
+  // Columns
+  out.push(h('div', {class: 'cols'}, COLS.map(k => {
+    return h('section', {class: 'col', id: 'col-' + k, role: wide() ? 'region' : 'tabpanel', 'aria-labelledby': wide() ? 'h-' + k : 'tab-' + k, tabindex: '0', 'data-k': 'p-' + k, hidden: !wide() && k !== tab},
+      h('h2', {class: 'sh', id: 'h-' + k}, state(k), h('span', {class: 't'}, S.col[k]), h('span', {class: 'meta'}, by[k].length)),
+      colBody(k, by[k]), k === 'working' ? queueList() : null);
+  })));
+
+  // v1.3 D-21: quota under the queue, above usage, only in a signed-in session (the public copy has no .quota); never on a worker copy (D-42b)
+  if (auth && !ro && data.quota && Array.isArray(data.quota.machines)) out.push(quotaSection(data.quota));
+
+  // Usage (gone without 9router, "not available" on a failed read)
+  const u = ro ? null : data.usage;
+  if (u && !Array.isArray(u.rows)) out.push(h('section', {'aria-labelledby': 'h-u'},
+    h('h2', {class: 'sh', id: 'h-u'}, h('span', {}, S.usage)), h('p', {class: 'meta'}, S.usageNa)));
+  if (u && Array.isArray(u.rows) && u.rows.length) {
+    const sum = f => u.rows.reduce((a, r) => a + (Number(r[f]) || 0), 0);
+    const F = ['requests', 'input', 'cached', 'output'], fmt = (f, v) => f === 'requests' ? int(v) : num(v);
+    out.push(h('section', {'aria-labelledby': 'h-u'},
+      h('h2', {class: 'sh', id: 'h-u'}, h('span', {}, S.usage), h('span', {class: 'meta'}, S.usageSince(hm(u.since)))),
+      h('p', {class: 'utotal'}, S.total(int(sum('requests')), num(sum('input')))),
+      h('ul', {class: 'ucards'}, u.rows.map(r => h('li', {class: 'panel ucard'},
+        h('p', {class: 'mh'}, h('span', {class: 'mono'}, str(r.model)), h('span', {class: 'meta'}, str(r.provider))),
+        h('dl', {class: 'cells'}, F.map((f, i) => h('div', {class: 'cell'}, h('dt', {}, S.cells[i]), h('dd', {}, fmt(f, r[f])))))))),
+      h('div', {class: 'panel uwrap'}, h('table', {class: 'utable'},
+        h('thead', {}, h('tr', {}, [S.model, S.provider, ...S.cells].map(x => h('th', {scope: 'col'}, x)))),
+        h('tbody', {}, u.rows.map(r => h('tr', {}, h('td', {class: 'mono'}, str(r.model)), h('td', {class: 'p'}, str(r.provider)), F.map(f => h('td', {}, fmt(f, r[f])))))),
+        h('tfoot', {}, h('tr', {}, h('td', {}, S.totalRow), h('td', {}), F.map(f => h('td', {}, fmt(f, sum(f))))))))));
+  }
+
+  // Sources + footer
+  const ok = (data.sources || []).filter(s => s && s.ok).length;
+  out.push(h('div', {class: 'src'}, h('p', {class: 'meta'}, `${S.srcRead(ok)} · ${S.srcNote}`)));
+  if (auth === false && !ro) out.push(h('p', {class: 'meta', style: 'margin-top:6px'}, S.noLogin));
+  out.push(footer());
+
+  // aria-live: only when the decide count grows, and (B-22, D-41b) once per new heavy-work name; numbers alone are quiet
+  const dn = by.decide.length, said = [];
+  if (prevDecide != null && dn > prevDecide) said.push(S.live(dn - prevDecide));
+  prevDecide = dn;
+  const hv = data.machinesAt && Array.isArray(data.machines) ? (data.machines.find(m => m.role === 'host')?.heavy || []) : null;
+  if (hv && prevHeavy) for (const p of hv) if (!prevHeavy.has(str(p.name))) { prevHeavy.add(str(p.name)); said.push(S.heavyNews(str(p.name), dec1((Number(p.cpuPct) || 0) / 100))); } // one per name
+  if (hv) prevHeavy = new Set(hv.map(p => str(p.name)));
+  if (said.length) document.getElementById('live').textContent = said.join(' ');
+  return out;
+}
+
+function select(k, focus) {
+  tab = k;
+  for (const c of COLS) {
+    const b = document.getElementById('tab-' + c), p = document.getElementById('col-' + c);
+    if (b) { b.setAttribute('aria-selected', String(c === k)); b.tabIndex = c === k ? 0 : -1; }
+    if (p) p.hidden = !wide() && c !== k;
+  }
+  if (focus) document.getElementById('tab-' + k).focus();
+}
+function render() {
+  const root = document.getElementById('app');
+  const keep = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.k;
+  root.replaceChildren(...build());
+  const el = keep && root.querySelector(`[data-k="${keep}"]`);
+  if (el) el.focus({preventScroll: true});
+}
+async function refresh() {
+  if (auth === null) return; // the login screen owns the page
+  try {
+    const r = await fetch('board.json', {cache: 'no-store'});
+    if (r.status === 401 && auth) { auth = null; showLogin(S.login.expired); return; }
+    if (!r.ok) throw new Error(r.status);
+    data = await r.json();
+    if (data && (data.lang === 'en' || data.lang === 'id')) setLang(data.lang);
+    failed = false; roNone = false;
+  } catch (e) {
+    failed = true; // keep the last data: the stale banner shows its age; no data yet = error state
+    roNone = WORKER && !data; // D-42c: on a worker, no copy or a broken copy = empty, not an error
+  }
+  render();
+}
+
+// --- v1.2 actions (BSD 8.4/8.5): every write goes to the host CLI through POST /action. ---
+async function post(body) {
+  try {
+    const r = await fetch('action', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Sidekick-CSRF': (auth && auth.csrf) || ''}, body: JSON.stringify(body)});
+    const j = await r.json().catch(() => null);
+    return {code: r.status, body: j};
+  } catch (e) { flash = {kind: 'fail', text: S.error}; render(); return null; }
+}
+function say(el, kind, text) {
+  el.replaceChildren(h('p', {class: 'msg ' + kind}, kind === 'fail' ? sym('s-stuck', 'c-stuck') : kind === 'warn' ? sym('s-decide', 'c-warn') : null, h('span', {}, text)));
+}
+function days(n) { return `${n} ${LANG === 'id' ? 'hari' : 'days'}`; }
+
+async function doAction(a, c, text) {
+  flash = {kind: 'ok', text: S.sending}; render();
+  const r = await post(text ? {action: a, id: c.id, text} : {action: a, id: c.id});
+  if (!r) return;
+  if (r.code === 401) { auth = null; showLogin(S.login.expired); return; }
+  const res = (r.body && r.body.result) || 'failed';
+  if (r.code === 200 && (res === 'ready' || res === 'todo' || res === 'closed')) flash = {kind: 'ok', text: res === 'closed' ? S.closed : S.sent(str(c.agent))};
+  else if (res === 'changed' || r.code === 409) flash = {kind: 'fail', text: S.changed};
+  else if (res === 'children') flash = {kind: 'fail', text: S.confirm.children};
+  else flash = {kind: 'fail', text: S.sendFail(r.code === 502 ? 1 : r.code)};
+  await refresh();
+}
+
+async function switchWorker(m, to) {
+  if (!auth || typeof auth !== 'object' || !auth.user || !auth.csrf || WORKER || data?.readOnly === true || switches.has(m.name)) return;
+  const title = str(m.title || m.name);
+  switches.set(m.name, to); flash = {kind: 'ok', text: S.sending}; render();
+  const r = await post({action: 'switch', worker: m.name, to});
+  switches.delete(m.name);
+  if (r?.code === 401) { auth = null; showLogin(S.login.expired); return; }
+  const ok = r?.code === 200; // success = HTTP 200; the body shape belongs to infra
+  flash = ok ? {kind: 'ok', text: to === 'off' ? S.sw.released(title) : S.sw.taken(title)}
+    : {kind: 'fail', text: S.sw.fail(title, r?.body?.exit ?? (r?.code === 502 || !r ? 1 : r.code))};
+  await refresh();
+}
+function confirmRelease(m) {
+  const root = document.getElementById('app'), key = 'sw-' + m.name;
+  const close = () => {
+    dlg.remove(); root.inert = false;
+    root.querySelector(`[data-k="${CSS.escape(key)}"]`)?.focus({preventScroll: true});
+  };
+  const cancel = h('button', {type: 'button', class: 'btn plain', onclick: close}, S.confirm.cancel);
+  const go = h('button', {type: 'button', class: 'btn primary', onclick: () => { close(); switchWorker(m, 'off'); }}, S.sw.release);
+  const dlg = h('div', {class: 'confirm', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'release-title'},
+    h('div', {class: 'box'}, h('h3', {class: 'sh', id: 'release-title'}, S.sw.title(str(m.title || m.name))),
+      h('p', {}, S.sw.body(str(m.title || m.name))), h('div', {class: 'row'}, cancel, go)));
+  dlg.addEventListener('click', e => { if (e.target === dlg) close(); });
+  dlg.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    if (e.key === 'Tab') { e.preventDefault(); (document.activeElement === go ? cancel : go).focus(); }
+  });
+  root.inert = true; document.body.append(dlg); go.focus();
+}
+
+let sheetEl = null;
+function closeSheet() { if (sheetEl) { sheetEl.remove(); sheetEl = null; } }
+function openSheet(c) {
+  closeSheet();
+  const ta = h('textarea', {class: 'ta', id: 'ans', 'aria-labelledby': 'lbl-ans', rows: '5', spellcheck: 'true'});
+  const cnt = h('p', {class: 'cnt', 'aria-live': 'off'});
+  const msg = h('div', {'aria-live': 'assertive'});
+  const send = h('button', {type: 'button', class: 'btn', style: 'color:var(--accent);font-weight:600', onclick: () => submitAnswer(c, ta, msg, send)}, S.sheet.send);
+  const upd = () => {
+    const n = ta.value.length;
+    cnt.textContent = `${n} / 2000`;
+    cnt.className = 'cnt' + (n > 2000 ? ' f' : n > 1900 ? ' w' : '');
+    send.disabled = n > 2000;
+  };
+  ta.addEventListener('input', upd); upd();
+  const ask = str(c.ask);
+  const body = h('div', {class: 'body'},
+    h('p', {class: 'r1'}, h('span', {class: 'a'}, str(c.agent)), h('span', {class: 'h'}, str(c.harness))),
+    h('p', {style: 'font-weight:600'}, str(c.title)),
+    h('p', {class: 'lbl'}, S.sheet.asked),
+    ask ? h('div', {class: 'askb'}, ask) : h('p', {class: 'msg warn'}, sym('s-decide', 'c-warn'), h('span', {}, S.askEmpty)),
+    c.chat ? h('a', {class: 'btn link', href: str(c.chat), target: '_blank', rel: 'noopener'}, sym('s-tg', '', 12, 12), S.sheet.open) : null,
+    h('label', {class: 'lbl', id: 'lbl-ans', for: 'ans'}, S.sheet.yours),
+    ta, cnt, msg);
+  const bar = h('div', {class: 'bar'},
+    h('button', {type: 'button', class: 'btn plain', onclick: closeSheet}, S.sheet.cancel),
+    h('span', {class: 'mid'}, S.sheet.answer), send);
+  sheetEl = h('div', {class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': S.sheet.answer}, bar, body);
+  sheetEl.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); closeSheet(); }
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitAnswer(c, ta, msg, send); }
+  });
+  document.body.append(sheetEl);
+  ta.focus();
+}
+async function submitAnswer(c, ta, msg, send) {
+  const text = ta.value;
+  if (!text.trim()) { say(msg, 'warn', S.sheet.empty); return; }
+  if (text.length > 2000) { say(msg, 'fail', S.sheet.over(text.length - 2000)); return; }
+  send.disabled = true;
+  say(msg, 'mut', S.sending);
+  const r = await post({action: 'answer', id: c.id, text});
+  if (!r) { send.disabled = false; return; }
+  if (r.code === 401) { say(msg, 'mut', S.login.expired); return; }
+  const res = (r.body && r.body.result) || 'failed';
+  if (r.code === 200 && (res === 'ready' || res === 'todo')) {
+    closeSheet(); flash = {kind: 'ok', text: res === 'ready' ? S.sent(str(c.agent)) : S.sentWait}; await refresh(); return;
+  }
+  if (res === 'changed' || r.code === 409) { say(msg, 'warn', S.changed); await refresh(); return; }
+  if (res === 'partial') { send.disabled = false; say(msg, 'warn', S.partial); await refresh(); return; }
+  send.disabled = false;
+  say(msg, 'fail', S.sendFail(r.code === 502 ? 1 : r.code));
+}
+function confirmClose(c) {
+  const reason = h('textarea', {class: 'ta', id: 'why', rows: '3', 'aria-labelledby': 'lbl-why'});
+  const go = h('button', {type: 'button', class: 'btn danger', onclick: async () => {
+    const why = reason.value.trim().slice(0, 2000);
+    dlg.remove(); await doAction('close', c, why);
+  }}, S.confirm.ok);
+  const dlg = h('div', {class: 'confirm', role: 'dialog', 'aria-modal': 'true', 'aria-label': S.confirm.title},
+    h('div', {class: 'box'},
+      h('h3', {class: 'sh'}, S.confirm.title),
+      h('p', {}, S.confirm.body(str(c.agent), str(c.title), days(Math.max(1, Math.round((now() - (toDate(c.since) || now())) / 86400000))))),
+      h('label', {class: 'lbl', id: 'lbl-why', for: 'why'}, S.confirm.reason),
+      reason,
+      h('div', {class: 'row'},
+        h('button', {type: 'button', class: 'btn plain', onclick: () => dlg.remove()}, S.confirm.cancel), go)));
+  dlg.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); dlg.remove(); } });
+  document.body.append(dlg);
+  go.focus();
+}
+function stalePage() {
+  const cs = (Array.isArray(data.cards) ? data.cards : []).filter(c => c && c.stale)
+    .sort((a, b) => (toDate(a.since) || 0) - (toDate(b.since) || 0));
+  return h('div', {style: 'max-width:720px'},
+    h('button', {type: 'button', class: 'back', 'data-k': 'back', onclick: () => { staleView = false; render(); }}, '‹ ' + S.staleCards.back),
+    h('section', {'aria-labelledby': 'h-st'},
+      h('h2', {class: 'sh', id: 'h-st'}, S.staleCards.title(cs.length)),
+      h('p', {class: 'meta'}, S.staleCards.sub),
+      cs.length ? h('ul', {class: 'list'}, cs.map(c => {
+        const li = card(c, true);
+        const ask = str(c.ask);
+        if (ask) li.insertBefore(h('p', {class: 'r2', style: '-webkit-line-clamp:3'}, ask), li.querySelector('.r4'));
+        return li;
+      })) : h('p', {class: 'empty'}, S.staleCards.empty)));
+}
+function footer() {
+  if (roNone || (data && data.readOnly === true)) return h('footer', {}, h('p', {class: 'meta'}, S.roFoot)); // D-42a
+  if (!auth) return h('footer', {}, h('p', {class: 'meta'}, S.foot));
+  return h('footer', {}, h('p', {class: 'meta'}, S.login.who(auth.user)),
+    h('button', {type: 'button', class: 'btn plain', 'data-k': 'out', onclick: signOut}, S.login.out));
+}
+
+// --- v1.2 login (BSD 8.4, DBD S14) ---
+let loginNote = null, lockedMin = 0;
+function showLogin(note) {
+  data = null; loginNote = note || null;
+  const root = document.getElementById('app');
+  root.replaceChildren(...loginScreen());
+  const u = document.getElementById('lu');
+  if (u && !lockedMin) u.focus();
+}
+function loginScreen() {
+  const err = h('div', {role: 'alert'});
+  const u = h('input', {id: 'lu', autocomplete: 'username', autocapitalize: 'none'});
+  const pw = h('input', {type: 'password', id: 'lp', autocomplete: 'current-password'});
+  const toggle = h('button', {type: 'button', class: 'btn', 'aria-label': S.login.show, 'aria-pressed': 'false', onclick: () => {
+    const show = pw.type === 'password';
+    pw.type = show ? 'text' : 'password';
+    toggle.setAttribute('aria-label', show ? S.login.hide : S.login.show);
+    toggle.setAttribute('aria-pressed', String(show));
+  }}, sym('s-pw', '', 16, 16));
+  const go = h('button', {type: 'submit', class: 'go'}, S.login.go);
+  // D-14: a page opened outside the tailnet shows why and nothing to type into.
+  const denied = loginNote === S.login.tailnet;
+  const form = h('form', {class: 'login', novalidate: true},
+    h('div', {class: 'brand', role: 'img', 'aria-label': 'Sidekick'}),
+    h('h1', {}, 'Sidekick'),
+    denied ? null : h('p', {class: 'sub'}, S.login.sub),
+    denied ? null : h('div', {}, h('label', {for: 'lu'}, S.login.user), u),
+    denied ? null : h('div', {}, h('label', {for: 'lp'}, S.login.pw), h('div', {class: 'pwwrap'}, pw, toggle)),
+    denied ? null : go, err);
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    err.replaceChildren(); go.disabled = true; go.textContent = S.login.busy;
+    let r = null;
+    try {
+      r = await fetch('login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({user: u.value, password: pw.value})});
+    } catch (_) { r = null; }
+    go.textContent = S.login.go;
+    if (!r) { go.disabled = false; say(err, 'fail', S.error); return; }
+    if (r.status === 204) { lockedMin = 0; await startAuth(); return; }
+    go.disabled = false;
+    if (r.status === 401) { pw.value = ''; say(err, 'fail', S.login.wrong); pw.focus(); return; }
+    if (r.status === 429) {
+      lockedMin = Math.max(1, Math.ceil(Number(r.headers.get('Retry-After') || 60) / 60));
+      go.disabled = true; say(err, 'warn', S.login.locked(lockedMin)); return;
+    }
+    if (r.status === 403) { showLogin(S.login.tailnet); return; }
+    say(err, 'fail', S.error);
+  });
+  if (loginNote) say(err, loginNote === S.login.expired ? 'mut' : 'warn', loginNote);
+  if (lockedMin) { go.disabled = true; say(err, 'warn', S.login.locked(lockedMin)); }
+  return [form];
+}
+async function startAuth() {
+  const r = await fetch('session', {cache: 'no-store'}).catch(() => null);
+  const s = r && r.ok ? await r.json().catch(() => null) : null;
+  if (!s || !s.user) { showLogin(); return; }
+  auth = {user: s.user, csrf: s.csrf};
+  loginNote = null;
+  await refresh();
+}
+async function signOut() {
+  if (auth && auth.csrf) {
+    await fetch('logout', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Sidekick-CSRF': auth.csrf}, body: '{}'}).catch(() => null);
+  }
+  auth = null; showLogin();
+}
+async function boot() {
+  const r = await fetch('session', {cache: 'no-store'}).catch(() => null);
+  if (r && r.ok) {
+    const s = await r.json().catch(() => null);
+    if (s && s.user) auth = {user: s.user, csrf: s.csrf}; else { showLogin(); return; }
+  } else auth = false; // no login server: the v1.0 read-only page
+  await refresh();
+  setInterval(refresh, 5000);   // U139: board.json is a static file; the watch loop sets the real pace
+  matchMedia('(min-width: 1000px)').addEventListener('change', () => { if (data) render(); });   // U132: rotate or resize, same board
+}
+boot();
+</script>
+</body>
+</html>

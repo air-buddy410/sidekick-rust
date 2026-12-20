@@ -6,5 +6,4 @@ sidekick — run heavy jobs on a worker Mac; when every slot is taken they wait 
   sidekick check [<worker>]                                  one line per worker
   sidekick status [--json]                                   full status as JSON
   sidekick version                                           this CLI's version
-Not ported to Rust yet (v1): watch.
 Config: $SIDEKICK_HOME/config.json (default ~/Library/Application Support/Sidekick).

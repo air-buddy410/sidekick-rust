@@ -6,13 +6,15 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
 
 ## Scope
 
-1. **Not ported command** (`watch`): `sidekick: watch is not ported to Rust yet (v1)` on stderr, exit 2,
-   before the config is read. Wave C1 moved `board usage quota clean telegram` to Rust; wave C2a moved
-   `auto`, `mcp`, `web url` and `update` to Rust.
+1. **Every bash 1.4.5 command is ported**: wave C1 moved `board usage quota clean telegram` to Rust; wave
+   C2a moved `auto`, `mcp`, `web url` and `update` to Rust; wave C2b moved `watch` (with `web_serve` and the
+   LaunchAgent install/uninstall) to Rust. There is no "not ported" list in the usage or error path.
 2. **Worker role**: the bash role gate as is. `status` (metrics, `awake.json`, the host's
    `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`), `run` (runs locally, `pick: "local"`,
-   no fallback), `board`, `usage`, `quota` and `web` work on a worker; `clean` and `telegram` exit 2 with `'<cmd>'
+   no fallback), `board`, `usage`, `quota`, `web` and `watch --once`/`watch` (the worker page copy) work on a
+   worker; `clean` and `telegram` exit 2 with `'<cmd>'
    needs role host`, and board actions (`answer|resume|close`) exit 2 with `board <a> runs on the host only`.
+   `watch install` exits 2 with `'watch' needs role host`; `watch uninstall` works on every role (as bash).
    `update --check`, `update` and `update back` work on every role; `update sync` exits 2 with `'update sync'
    needs role host`; `mcp` runs before the config is read (as in bash). Rejecting `run` would be new behavior
    with no gain: it is the same host-side code path.
@@ -29,7 +31,8 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
    gets `SIDEKICK_JOB=<id>` (host and worker). `prune` keeps the last 2000 lines and every line of the last 8
    days. `auto on|off|status` itself (the shims) is ported in wave C2a.
 7. **1.4 in `status`**: the metrics ssh is capped at 20 s (`cap 20`). The board copy it carries in bash
-   (`bput`, `board-sent`) is not ported (the board is not in v1).
+   (`bput`, `board-sent`) is ported since wave C1, and since wave C2b `watch` also writes the filtered
+   `state/board-worker.json` it carries.
 
 ## Differences from bash, on purpose
 
@@ -203,14 +206,67 @@ The four remaining non-watch commands of bash 1.4.5 are ported with the same out
   `plutil`); `update sync` does worker pushes sequentially (bash also loops sequentially) and `update` uses
   `ctx.wstate`/`used`/`qwaiting`; no `jq` binary is required by `auto`, `mcp` or `update`.
 
+## Wave C2b: watch and web page
+
+`watch [install|uninstall|--once]` and its web page are ported with the same output, state files and exit
+codes as bash 1.4.5:
+
+- **Loop/lock**: `state/watch/pid` is a pid symlink (`watch is already running (pid <p>)`, stale link
+  replaced); `watch --once` runs one cycle and exits 0; the loop sleeps `pollSeconds` (default 30). A signal
+  check (`signal-hook` via `crate::intr()`) sleeps in 50 ms steps; INT/TERM/HUP exit 0 after removing the pid
+  link and stopping the web server; normal exit (including `--once`) does the same (bash EXIT trap).
+- **`watch_once`**: the same order as bash: `touch parity`, first-run `seen`, `status --json`, detached
+  `quota` (once per `quota.minutes`), detached `health` (when `state/health/at` is 5 min stale), detached
+  `update --check --auto`, `watch_heavy`, machine-key/20 s board write (`state/board.json` with `usage`,
+  `quota` and `machines[0].heavy`), detached `update sync` when `health/at` is newer than
+  `state/update/sync.json` and `update.syncWorkers` is not false, `web_serve`, `board_worker`, `watch_jobs`,
+  `watch_problems` (status + health keys + login lock), `watch_quota`, `watch_parity`, `watch_clean`
+  (cooldown `clean.minHours`), `watch_summary` (21:00 default, one per day via `SIDEKICK_CLOCK`), `flush`.
+  On a worker `watch_once` only runs `watch_worker` (copy the host's `readOnly` board into `state/board.json`
+  or remove it) and `web_serve`, marking the page `data-role="worker"`.
+- **jq stays for the JSON programs**: bash 1.4.5 `watch` requires jq (`watch needs /usr/bin/jq (macOS 15 or
+  later)`); the jq programs for job events, problem keys, health keys, quota-low, summary, heavy samples,
+  the worker board allow-list and the public board filter are embedded verbatim and run through `jq`, so
+  their output, key order and edge cases are jq's. `watch` therefore needs `jq` exactly as bash does.
+  Everything else (locks, files, processes, state, queue, Telegram send, LaunchAgent, web server spawn) is
+  Rust. Detached children (`quota`, `health`, `update --check`, `update sync`, `clean run --auto`) are
+  spawned with the same stdio redirections and reaped by a waiter thread instead of bash's job table.
+- **`watch install|uninstall`**: the plist is built with the same `plutil -create/-insert` sequence
+  (`Label`, `ProgramArguments = [<real self>, "watch"]`, `EnvironmentVariables` with `SIDEKICK_HOME` and the
+  fixed `PATH`, `RunAtLoad`, `KeepAlive`, stdout/stderr `~/Library/Logs/Sidekick/watch.log`), moved into
+  `~/Library/LaunchAgents/io.github.sidekick.watch.plist`, then `launchctl bootout` (ignored) and
+  `launchctl bootstrap gui/<uid> <plist>`; `uninstall` boots out, removes the plist and prints
+  `watch removed`. `bootout`/`bootstrap` run through `launchctl` on PATH, as bash does.
+- **`web_serve`**: static mode copies `web/index.html` from next to the real binary to `state/web/index.html`
+  and writes `state/web/board.json` through the bash jq filter (no `ask/actions/chat`, no `quota`, no
+  `sessions`); it starts `/usr/bin/ruby -run -e httpd -- --bind-address=127.0.0.1 --port=<port>
+  --do-not-reverse-lookup state/web` (or `python3 -m http.server` when Ruby is missing) and logs
+  `web page on 127.0.0.1:<port> (pid <pid>)`. With `web.login=true` it removes the public copies, starts
+  `/usr/bin/ruby <dir>/server.rb <port> <state> <self> <src>` with `SIDEKICK_WEB_IDLE` (default 30) and logs
+  `web page with login on ...`; missing Ruby logs `web.login is on but /usr/bin/ruby is missing; web page not
+  served`. A mode change stops the old child (SIGTERM + wait) and starts the other mode on the next cycle.
+  The loop reloads `config.json` every cycle (as bash `cfg` does), so `web.login`, `pollSeconds` and the
+  watch/clean/quota/parity/board settings follow the file while running; `web.port`, the role and the worker
+  list also follow the file here (bash keeps those from its startup `load_conf`). **The login server stays
+  Ruby until wave C2c**
+  (`cli/web/server.rb` is not ported here); the login server itself is still the shipped bash 1.4.5 file.
+- **Web assets**: `rust/web/index.html` and `rust/web/server.rb` are exact copies of `cli/web/` at bash
+  1.4.5; `build.rs` copies them to `target/<profile>/web/` next to the binary so `$(dirname SELF)/web`
+  matches bash (symlinked CLI resolves to the real binary). `rust/tests/web/{index.html,server.rb}` are the
+  copies the compat harness reads through `$HERE/../web` (never edited).
+- Deliberate small differences: Rust stops the web child with SIGTERM and waits on exit (bash `kill` only on
+  EXIT and `wait` on mode change) so `watch --once` does not leave a server behind; the board document in
+  `watch` is built from the status reading the cycle already took (`board::board_doc`) instead of running
+  `status` inside `board_json` a second time; `getconf ARG_MAX` is read as a number in Rust; `ps` in heavy
+  sampling goes through `bash -c` so exported test functions work as in bash.
+
 ## Known gaps (from bash, kept)
 
 - Two runs clearing the same stale lock at once can both win (bash `shortcut:`; needs a crashed run first).
 - A job's grandchildren on the worker are not stopped on interrupt (no process groups via ssh on macOS).
 - ssh exit 255 is logged as `interrupted` even when the command itself exited 255.
 - `dataFreeBytes` is `null` when dataRoot is on the root volume (`/` never prefixes `<dataRoot>/` as `//`).
-- `watch` is not ported, so the filtered `state/board-worker.json` writer and the watch-driven parts of
-  `usage`/`quota`/`clean` (`board.json` snapshots, automatic quota/clean runs, Telegram notices) and of
-  `update` (the detached daily check and the sync round after a health reading) stay with the bash CLI until
-  watch lands. SATURN C1 risks #5-#7 (Mole/symlink fail-closed, clean `--auto` cooldown in watch,
-  board-worker allow-list/cap in watch) remain before cutover.
+- Wave C2b landed `watch`; the filtered `state/board-worker.json` writer and the watch-driven parts of
+  `usage`/`quota`/`clean`/`update` (board snapshots, automatic quota/clean cycles, Telegram notices, the
+  detached daily update check and the sync round after a health reading) are now Rust. The login web server
+  itself and its `server.rb` remain Ruby by decision until C2c.

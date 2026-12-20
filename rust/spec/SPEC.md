@@ -3,9 +3,9 @@
 `sidekick` hands heavy, rerunnable jobs from one Mac (the host) to worker Macs over ssh, with slots per
 worker, a queue when every slot is taken, and the host itself when every worker is off. v1 is the core CLI,
 the twelve system commands, the five data/operations commands (`board`, `usage`, `quota`, `clean`,
-`telegram`) and the wave C2a commands (`auto`, `mcp`, `web url`, `update`) of the bash Sidekick 1.4.5
-(`cli/sidekick`), ported to Rust with the same files, state and output, so the app and the existing harness
-keep working. The user runs it in a project folder inside `dataRoot`; the app and other tools call `claim`,
+`telegram`), the wave C2a commands (`auto`, `mcp`, `web url`, `update`) and wave C2b `watch` (with its
+web page and LaunchAgent) of the bash Sidekick 1.4.5 (`cli/sidekick`), ported to Rust with the same files,
+state and output, so the app and the existing harness keep working. The user runs it in a project folder inside `dataRoot`; the app and other tools call `claim`,
 `release`, `switch`, `check` and `status`.
 
 ## Inputs
@@ -51,6 +51,11 @@ keep working. The user runs it in a project folder inside `dataRoot`; the app an
   - `update --check [--json] [--auto]` (exit 10 = newer release), `update [--force]` (download, verify,
     swap with `Sidekick.app.old`), `update back|--back`, `update sync [--json]` (host): GitHub release
     checks and app install/rollback; `update --check`, `update` and `update back` work on every role.
+  - `watch [install|uninstall|--once]`: the host loop (one pass with `--once`): Telegram outbox, jobs,
+    problems/health, quota, parity, summary, clean, heavy work, board + worker board copy, detached quota/
+    health/update checks and sync round, static page on `web.port` or login page through `/usr/bin/ruby`
+    `server.rb`; `install` writes `~/Library/LaunchAgents/io.github.sidekick.watch.plist` and bootstraps it
+    (host only), `uninstall` removes it. One instance through the `state/watch/pid` symlink.
 - Environment: `SIDEKICK_AUTO_REAL` (`run --auto`), `SIDEKICK_HOME` (default `~/Library/Application Support/Sidekick`), `SIDEKICK_CONFIG`
   (default `$SIDEKICK_HOME/config.json`), `SIDEKICK_LABEL`, `SIDEKICK_QUEUE_POLL` (seconds between queue
   polls, default 2), `SIDEKICK_TIMEOUT` (the 120 s cap for a send over vpn, default `/usr/bin/timeout`),
@@ -63,7 +68,10 @@ keep working. The user runs it in a project folder inside `dataRoot`; the app an
   `SIDEKICK_STATS_NOW` (epoch used for the stats week), `SIDEKICK_QUOTA_API_CODEX` / `_CLAUDE` /
   `_OPENROUTER` / `_ANTIGRAVITY` (provider base URLs), `SIDEKICK_TELEGRAM_API` (default
   `https://api.telegram.org`), `SIDEKICK_CLOCK` (`YYYY-MM-DD HH:MM`, fixes board/quota time in tests),
-  `SIDEKICK_BOARD_TIMEOUT` (seconds per board source, default 5), `SIDEKICK_HERMES_PATHS`,
+  `SIDEKICK_BOARD_TIMEOUT` (seconds per board source, default 5), `SIDEKICK_BOARD_MAXBYTES` (cap for
+  `state/board-worker.json`, default ARG_MAX/4, at most 262144), `SIDEKICK_HEAVY_NOW` (epoch used by one
+  `watch` heavy sample), `SIDEKICK_DSCL` / `SIDEKICK_WEB_USER` / `SIDEKICK_WEB_IDLE` (Ruby login server),
+  `SIDEKICK_HERMES_PATHS`,
   `SIDEKICK_MO_PATHS`, `SIDEKICK_VIA` / `SIDEKICK_ACTOR` (actions.jsonl), `CODEX_HOME`, `XDG_DATA_HOME`.
 - Files: `config.json` (`version`, `role` host|worker, `dataRoot`, `workers[]` with `name`, `lan`,
   `cable`, `vpn`, `tags`, `maxJobs` 1-8 (default 2), `kind`; `queue.waitMinutes` (default 60, 0 = no
@@ -74,10 +82,15 @@ keep working. The user runs it in a project folder inside `dataRoot`; the app an
   and the state under `$SIDEKICK_HOME/state` (`path/<worker>`, `cable/<worker>`, `health/<worker>.json`,
   `health/at`, `heavy.jsonl`, `heavy/*`, `cleanup/<worker>`, `actions.jsonl`, `clean/<machine>.json`,
   `quota.json`, `board.json` (previous source failure times), `board-worker.json`/`board-sent/<worker>`,
-  `watch/outbox/*.info`, `update.json`, `update/at`, `update/told`, `update/sync.json`, `update/sync.pid`,
+  `watch/outbox/*.{info,fail}`, `watch/{pid,seen,problems,quota-low,quota-at,parity,parity-at,machines-key,
+  summary-day,login-fails,heavy.ps.*}`, `watch/{web.log,clean.log,quota.err,health.err,update.err}`,
+  `watch/index-worker.html`, `web/{index.html,board.json}`, `update.json`, `update/at`, `update/told`,
+  `update/sync.json`, `update/sync.pid`,
   `update/<version>/` download folder, …); on a worker `~/.sidekick/running.json`, `~/.sidekick/switch.json`,
   `~/.sidekick/awake.json`, `~/.sidekick/push`, `~/.sidekick/quota.json`, `~/.sidekick/board.json`; under
-  `$HOME`, `~/.sidekick/shims/` (files 755, folder 700, `.on` marker) and `~/Library/Logs/Sidekick/update.log`;
+  `$HOME`, `~/.sidekick/shims/` (files 755, folder 700, `.on` marker), `~/Library/Logs/Sidekick/update.log`
+  and `~/Library/LaunchAgents/io.github.sidekick.watch.plist`; next to the binary `web/index.html` and
+  `web/server.rb` (copied from `rust/web/` at build, like bash `$(dirname "$SELF")/web`);
   next to the app `Sidekick.app.new` and `Sidekick.app.old`; under
   `$HOME`: `~/.9router/db/data.sqlite`, `~/.codex/auth.json`, `~/.claude/.credentials.json`,
   `~/.gemini/oauth_creds.json`, `~/.hermes/*` (read-only, including `kanban.db`, `state.db`),
@@ -92,7 +105,10 @@ keep working. The user runs it in a project folder inside `dataRoot`; the app an
   `-json`), `column`, `cksum`, `date`, `security` (Keychain), `hermes` (board actions), `orca`, `mo` and
   `taskpolicy` (clean, in `CLEAN_SH`), `git` (clean ignore check, in `CLEAN_SH`); for update/MCP `zipinfo`,
   `ditto`, `codesign`, `xattr`, `plutil`, `sw_vers`, `ruby` (`renamex_np`), `launchctl`, `open`, `osascript`,
-  `pgrep`, `pkill`, `curl` (GitHub API/downloads) and the single `self` binary for MCP tool calls.
+  `pgrep`, `pkill`, `curl` (GitHub API/downloads) and the single `self` binary for MCP tool calls; for
+  `watch` also `jq` (the bash message/quota/heavy/board programs, so `watch` needs `jq` like bash 1.4.5),
+  `getconf`, `id`, `ps` (through `bash -c` for exported test functions), `date`, `/usr/bin/ruby` (static
+  `httpd` and login server), `python3` fallback, `launchctl` and `plutil`.
 
 ## Outputs
 
@@ -178,6 +194,19 @@ keep working. The user runs it in a project folder inside `dataRoot`; the app an
   `tools/list` the five tool schemas, `tools/call` JSON-RPC result `{content:[{type:"text", text}], isError}`
   where text is the child's combined output (last 20000 bytes) plus `sidekick: timed out after <n>s` and
   `(exit <rc>)` when nonzero; argument errors are `-32602`, unknown methods `-32601`, bad JSON `-32700`.
+- `watch`: log lines on stdout `<iso> <message>` (`queued: …`, `queued: daily summary <day>`,
+  `queued: web login locked`, `watch started (pid <pid>)`, `web page on 127.0.0.1:<port> (pid <pid>)`,
+  `web page with login on 127.0.0.1:<port> (pid <pid>)`, `clean: <m> below <th> GB, starting cleanup`,
+  `parity: <n> synced (<c> differed, exit <rc>)`, `telegram send failed, will retry`,
+  `dropped a message older than <max>s`, `jobs.jsonl unreadable, nothing sent`,
+  `quota.json unreadable, no quota message`, `web.login is on but /usr/bin/ruby is missing; web page not
+  served`); `watch --once` runs one cycle, removes the pid lock and stops the web page it started;
+  `watch install` prints `watch installed: <plist>` after `launchctl bootstrap`, `watch uninstall` prints
+  `watch removed` after `launchctl bootout`. On a worker `watch --once` only copies a host board copy
+  (`~/.sidekick/board.json` with `readOnly:true`) into `state/board.json` and serves its page with
+  `data-role="worker"`, never reads its own harness. The static page is `state/web/index.html` plus
+  `state/web/board.json` (cards without `ask/actions/chat`, without `quota` and `sessions`); with
+  `web.login=true` those public copies are removed and `state/web` is served by the Ruby login server.
 - `update --check`: writes `state/update.json` `{checkedAt, okAt, error, current, cli, latest, available,
   publishedAt, url, notes, digest, blocked, devCli}` (same bytes as `--json`), prints available/up-to-date
   text or `update check failed: <err>`, exit 10 when newer; `update` logs stages to stdout and
@@ -192,14 +221,13 @@ keep working. The user runs it in a project folder inside `dataRoot`; the app an
 Every message goes to stderr as `sidekick: <message>`.
 
 - No arguments or an unknown command: the usage text, exit 2.
-- A command not ported yet (`watch`): `watch is not ported to Rust yet (v1)`, exit 2, before the config is
-  read.
 - Config: `no config at <path> (see config.example.json)`, `config is not valid JSON or has no version`,
   `config: role must be host or worker`, `config: a host needs at least one worker`,
   `config: duplicate worker name '<n>'`, `config: workers[<i>].maxJobs must be 1-8`, and every other
   `config: ...` check of bash `load_conf`; exit 2.
-- `'<cmd>' needs role host` (exit 2) for every command but `run`, `status`, `board`, `usage`, `quota`, `web`
-  and `awake` on a worker; `'update sync' needs role host` (exit 2) on a worker; `'awake' needs role worker`
+- `'<cmd>' needs role host` (exit 2) for every command but `run`, `status`, `board`, `usage`, `quota`, `web`,
+  `watch` (except `watch install`) and `awake` on a worker; `'update sync' needs role host` (exit 2) on a
+  worker; `'awake' needs role worker`
   (exit 2) for `awake` on a host unless the argument is `rule`; `mcp` runs before the config is read.
 - `unknown worker: <w>`, `no worker has tag '<t>'`, `run: unknown option <o> (...)`,
   `claim needs <worker|host> and --label`, `claim: --pid must be a number`, `claim: pid <n> is not running`,
@@ -240,16 +268,19 @@ Every message goes to stderr as `sidekick: <message>`.
   refused: <why>; nothing was changed`, `cannot copy the new bundle next to <app>; nothing was changed`,
   `cannot move the old app aside; nothing was changed`, `cannot move the new app in; the old app is back`).
   MCP argument failures are JSON-RPC `-32602` errors, not stderr.
+- C2b `watch`: `watch needs /usr/bin/jq (macOS 15 or later)`, `watch is already running (pid <p>)`,
+  `cannot take <path>`, `cannot create <log dir>`, `cannot write <plist>`, `launchctl bootstrap failed; see
+  <log>` (exit 1 or 2 as in bash); `web.login is on but /usr/bin/ruby is missing; web page not served` is a
+  log line, not an error; `watch <bad>` prints the usage text and exits 2.
 
 ## Out of scope
 
-The command listed above as not ported yet (`watch`), its web server/login page (`cli/web/server.rb`,
-`index.html`) and its `watch install|uninstall|--once` loop, and the macOS app. The watch-driven parts of
-board/quota/clean/update (writing `state/board.json`, `state/board-worker.json`, automatic quota/clean
-cycles, Telegram messages, the detached daily update check and the sync round after a health reading) stay
-with the bash CLI until watch is ported. Paths other than ssh BatchMode (cable, lan, vpn are all ssh aliases,
-as in bash).
+The Ruby login web server itself (`cli/web/server.rb`, kept as the shipped `rust/web/server.rb`; `watch`
+starts `/usr/bin/ruby server.rb` when `web.login` is true, port to Rust = later C2c) and the macOS app.
+`watch`'s loop, LaunchAgent install/uninstall, state files, board/quota/clean/update cycles, Telegram
+outbox and static page selection are in Rust. Paths other than ssh BatchMode (cable, lan, vpn are all ssh
+aliases, as in bash).
 
 ## Open questions
 
-None. The choices the brief (2026-12-20) left to the implementer are in `../DECISIONS.md`.
+None. The choices the briefs (2026-12-20, 2026-12-21 C2b) left to the implementer are in `../DECISIONS.md`.

@@ -51,7 +51,7 @@ fn tg_ok(body: &str) -> bool {
         == Some(true)
 }
 
-fn kc_get() -> Option<String> {
+pub(crate) fn kc_get() -> Option<String> {
     let o = Command::new("security")
         .args([
             "find-generic-password",
@@ -103,7 +103,7 @@ fn json_text(v: Option<&Value>) -> String {
     }
 }
 
-fn tg_send(token: &str, chat: &str, file: &str) -> bool {
+pub(crate) fn tg_send(token: &str, chat: &str, file: &str) -> bool {
     let body = tg(
         token,
         "sendMessage",

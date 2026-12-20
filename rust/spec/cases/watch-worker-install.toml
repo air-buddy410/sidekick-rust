@@ -1,0 +1,6 @@
+bin.name = "sidekick"
+args = ["watch", "install"]
+status.code = 2
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"
+env.add.HOME = "whome"

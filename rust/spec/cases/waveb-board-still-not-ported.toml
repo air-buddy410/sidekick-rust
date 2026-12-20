@@ -1,4 +1,0 @@
-bin.name = "sidekick"
-args = ["watch"]
-status.code = 2
-fs.sandbox = true
