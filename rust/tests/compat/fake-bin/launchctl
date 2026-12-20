@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake launchctl for tests: logs the call, never touches launchd.
+echo "launchctl $*" >> "$FAKE_TG/launchctl"

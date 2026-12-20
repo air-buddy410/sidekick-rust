@@ -1,0 +1,5 @@
+bin.name = "sidekick"
+args = ["release", "../lock/w1"]
+status.code = 2
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"

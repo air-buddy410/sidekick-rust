@@ -1,0 +1,1 @@
+{"version":1,"role":"host","dataRoot":"/x","workers":[{"name":"w1","lan":"w1","maxJobs":9}]}

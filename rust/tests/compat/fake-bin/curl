@@ -1,0 +1,48 @@
+#!/bin/bash
+# Fake Telegram for tests (only curl -K - is used). Reads the curl config from stdin. $FAKE_TG/down = no network,
+# $FAKE_TG/updates = getUpdates answer. Token "123:good" is accepted. Sent texts go to $FAKE_TG/sent, one per file.
+# Fake quota providers (IPD v1.3): a url under $SIDEKICK_QUOTA_API_<SOURCE> is answered from $FAKE_ROOT/quota/<source>.json
+# with the HTTP code in <source>.code (default 200; "timeout" = curl exit 28). Each request is logged to
+# $FAKE_ROOT/quota/requests as "<method> <path> <header names>", never a header value.
+echo "$*" >> "$FAKE_TG/argv"
+[ -f "$FAKE_TG/down" ] && exit 7
+hn="" m=GET wo=""
+while IFS= read -r l; do
+  v=${l#*= \"}; v=${v%\"}
+  case $l in
+    url*) url=$v ;; data-urlencode*) txt=${v#text@}; m=POST ;; data*) chat=${v#chat_id=}; m=POST ;;
+    header*) hn="$hn ${v%%:*}" ;; write-out*) wo=1 ;; request*) m=$v ;; output*) out=$v ;;
+  esac
+done
+# Fake GitHub (IPD v1.3.3): any GitHub host, any http:// and evil.example are answered here and logged to
+# $FAKE_ROOT/update/requests as "<method> <url>"; nothing reaches the network. api.github.com = update/api.json (code in
+# api.code, "timeout" = exit 28); github.com = 302 to $(update/redirect)/<file> (default release-assets); other hosts
+# = update/dl/<file> into the curl output file. update/cut = truncated (exit 18); update/redirect2 = a second 302.
+case $url in https://api.github.com/* | https://github.com/* | https://*.githubusercontent.com/* | *evil.example* | http://*)
+  d=$FAKE_ROOT/update; mkdir -p "$d"; echo "$m $url" >> "$d/requests"
+  case $url in
+    https://api.github.com/*) c=$(cat "$d/api.code" 2>/dev/null || echo 200); [ "$c" = timeout ] && exit 28
+      cat "$d/api.json" 2>/dev/null; [ -n "$wo" ] && printf '\n%s' "$c"; exit 0 ;;
+    https://github.com/*) printf '302 %s/%s' "$(cat "$d/redirect" 2>/dev/null || echo https://release-assets.githubusercontent.com/x)" "${url##*/}"; exit 0 ;;
+  esac
+  [ -f "$d/redirect2" ] && { printf '302 https://objects.githubusercontent.com/y/%s' "${url##*/}"; exit 0; }
+  f=$d/dl/${url##*/}; [ -f "$f" ] || { printf '404 '; exit 0; }
+  [ -f "$d/cut" ] && { head -c 100 "$f" > "$out"; exit 18; }
+  cp "$f" "$out"; printf '200 '; exit 0 ;;
+esac
+for s in codex claude openrouter; do
+  b=$(eval echo "\${SIDEKICK_QUOTA_API_$(echo $s | tr a-z A-Z):-}")
+  [ -n "$b" ] && [ "${url#"$b"}" != "$url" ] || continue
+  mkdir -p "$FAKE_ROOT/quota"; echo "$m ${url#"$b"}$hn" >> "$FAKE_ROOT/quota/requests"
+  c=$(cat "$FAKE_ROOT/quota/$s.code" 2>/dev/null || echo 200)
+  [ "$c" = timeout ] && exit 28
+  cat "$FAKE_ROOT/quota/$s.json" 2>/dev/null; [ -n "$wo" ] && printf '\n%s' "$c"
+  exit 0
+done
+m=${url##*/} tok=${url%/*}; tok=${tok##*/bot}
+[ "$tok" = 123:good ] || { echo '{"ok":false,"error_code":401}'; exit 0; }
+case $m in
+  getMe) echo '{"ok":true,"result":{"username":"fake_bot"}}' ;;
+  getUpdates) cat "$FAKE_TG/updates" 2>/dev/null || echo '{"ok":true,"result":[]}' ;;
+  sendMessage) n=$(ls "$FAKE_TG" | grep -c '^sent-'); { echo "chat $chat"; cat "$txt"; } > "$FAKE_TG/sent-$(printf %04d $n)"; echo '{"ok":true}' ;;
+esac

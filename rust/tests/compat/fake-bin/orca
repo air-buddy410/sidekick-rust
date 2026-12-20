@@ -1,0 +1,5 @@
+#!/bin/bash
+# Fake orca for board tests: prints $FAKE_ROOT/orca.json; "$FAKE_ROOT/orca.sleep" = seconds to hang first.
+[ -f "$FAKE_ROOT/orca.sleep" ] && sleep "$(cat "$FAKE_ROOT/orca.sleep")"
+[ "$*" = "agent list --json" ] && exec cat "$FAKE_ROOT/orca.json"
+exit 1

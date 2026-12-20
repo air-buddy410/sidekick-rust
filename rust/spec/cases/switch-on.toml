@@ -1,0 +1,5 @@
+bin.name = "sidekick"
+args = ["switch", "w1", "on"]
+status.code = 0
+fs.sandbox = true
+env.add.SIDEKICK_HOME = "home"

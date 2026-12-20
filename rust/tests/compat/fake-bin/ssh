@@ -1,0 +1,24 @@
+#!/bin/bash
+# Fake ssh for tests: the host name is a folder under $FAKE_ROOT. "$FAKE_ROOT/<host>.down" = unreachable,
+# "$FAKE_ROOT/<host>.load" = 1-minute load reported by sysctl.
+# -G: real ssh resolves the alias from the test's own $HOME/.ssh/config (find-vpn reads HostName/User/IdentityFile).
+if [ "${1:-}" = -G ]; then c="$HOME/.ssh/config"; [ -f "$c" ] || c=/dev/null; exec /usr/bin/ssh -F "$c" "$@"; fi
+ARGV=("$@")
+while [ $# -gt 0 ]; do
+  case $1 in -o | -i | -F | -p | -l) shift 2 ;; -*) shift ;; *) break ;; esac
+done
+h=$1; shift
+# v1.3.5: "$FAKE_ROOT/ssh.log" (when it exists) gets "<host> <ConnectTimeout>" per call; <host>.flaky = fail that many
+# calls, then answer; <host>.noresolve = the name does not resolve (away from the LAN).
+[ -f "$FAKE_ROOT/ssh.log" ] && echo "$h $(printf '%s\n' "${ARGV[@]}" | sed -n 's/^ConnectTimeout=//p' | head -1)" >> "$FAKE_ROOT/ssh.log"
+[ -f "$FAKE_ROOT/$h.noresolve" ] && { echo "ssh: Could not resolve hostname $h.local: nodename nor servname provided, or not known" >&2; exit 255; }
+if [ -f "$FAKE_ROOT/$h.flaky" ]; then
+  n=$(cat "$FAKE_ROOT/$h.flaky"); if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_ROOT/$h.flaky"; echo "ssh: connect to host $h port 22: Operation timed out" >&2; exit 255; fi
+fi
+[ -f "$FAKE_ROOT/$h.down" ] && exit 255
+[ -f "$FAKE_ROOT/$h.locked" ] && { echo "This system is locked. To unlock it, use a local account name and password." >&2; echo "Permission denied (publickey,password,keyboard-interactive)." >&2; exit 255; }
+# healthfail: ssh answers, only the health reader fails (its last line is read=1).
+[ -f "$FAKE_ROOT/$h.healthfail" ] && case "$*" in (*read=1*) exit 1 ;; esac
+mkdir -p "$FAKE_ROOT/$h"
+load=$(cat "$FAKE_ROOT/$h.load" 2>/dev/null || echo 1.00)
+cd "$FAKE_ROOT/$h" && HOME="$FAKE_ROOT/$h" exec /bin/bash -c "sysctl() { case \"\$*\" in *kern.boottime*) printf '{ sec = %s, usec = 0 }\n' \"\$(cat \"\$HOME/.boot\" 2>/dev/null || echo 700000000)\" ;; *) echo '{ $load 0.00 0.00 }' ;; esac; }; caffeinate() { shift; \"\$@\"; }; $*"
