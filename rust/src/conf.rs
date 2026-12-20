@@ -201,12 +201,16 @@ impl Conf {
             "quota.minutes must be 5-1440",
         )?;
         bad("quota.lowPct", &range(0, 99), "quota.lowPct must be 0-99")?;
-        if self
-            .list("quota.exclude")
-            .iter()
-            .any(|x| !matches!(x.as_str(), "codex" | "claude" | "openrouter"))
-        {
-            return Err("config: quota.exclude entries must be codex, claude or openrouter".into());
+        if self.list("quota.exclude").iter().any(|x| {
+            !matches!(
+                x.as_str(),
+                "codex" | "claude" | "openrouter" | "antigravity"
+            )
+        }) {
+            return Err(
+                "config: quota.exclude entries must be codex, claude, openrouter or antigravity"
+                    .into(),
+            );
         }
         bad(
             "quota.claudeConfigDir",
@@ -230,6 +234,37 @@ impl Conf {
             &range(5, 720),
             "web.sessionMinutes must be 5-720",
         )?;
+        // v1.4 BSD 12.1
+        bad(
+            "board.toWorkers",
+            &boolean,
+            "board.toWorkers must be true or false",
+        )?;
+        bad(
+            "heavy.cpuPct",
+            &range(10, 3200),
+            "heavy.cpuPct must be 10-3200",
+        )?;
+        bad(
+            "heavy.minutes",
+            &range(0, 1440),
+            "heavy.minutes must be 0-1440",
+        )?;
+        if let Some(x) = at(&self.v, "heavy.exclude").filter(|x| !x.is_null()) {
+            let ok = x.as_array().is_some_and(|a| {
+                a.iter().all(|n| {
+                    n.as_str().is_some_and(|n| {
+                        (1..=255).contains(&n.chars().count())
+                            && !n.chars().any(|c| c == '/' || c.is_control())
+                    })
+                })
+            });
+            if !ok {
+                return Err(
+                    "config: heavy.exclude must be a list of program names without a path".into(),
+                );
+            }
+        }
         // BSD 8.1: {"<profile>": "<username>"}
         if let Some(b) = at(&self.v, "board.bots").filter(|b| !b.is_null()) {
             let ok = b.as_object().is_some_and(|o| {
@@ -377,8 +412,9 @@ mod tests {
         );
         assert_eq!(
             err(r#","quota":{"exclude":["9router"]}"#),
-            "config: quota.exclude entries must be codex, claude or openrouter"
+            "config: quota.exclude entries must be codex, claude, openrouter or antigravity"
         );
+        assert_eq!(err(r#","quota":{"exclude":["antigravity"]}"#), "");
         assert_eq!(
             err(r#","quota":{"claudeConfigDir":"rel/path"}"#),
             "config: quota.claudeConfigDir must be an absolute path"
@@ -402,5 +438,42 @@ mod tests {
             err(r#","worker":{"disableSleep":"x"}"#),
             "config: worker.disableSleep must be true or false"
         );
+        // v1.4: the bad values of v14.sh AC106
+        let heavy = "config: heavy.exclude must be a list of program names without a path";
+        for (bad, msg) in [
+            (
+                r#","heavy":{"cpuPct":5}"#,
+                "config: heavy.cpuPct must be 10-3200",
+            ),
+            (
+                r#","heavy":{"cpuPct":4000}"#,
+                "config: heavy.cpuPct must be 10-3200",
+            ),
+            (
+                r#","heavy":{"minutes":-1}"#,
+                "config: heavy.minutes must be 0-1440",
+            ),
+            (
+                r#","heavy":{"minutes":2000}"#,
+                "config: heavy.minutes must be 0-1440",
+            ),
+            (r#","heavy":{"exclude":"node"}"#, heavy),
+            (r#","heavy":{"exclude":["a/b"]}"#, heavy),
+            (r#","heavy":{"exclude":[""]}"#, heavy),
+            (r#","heavy":{"exclude":["a\u0007"]}"#, heavy),
+            (
+                r#","board":{"toWorkers":"yes"}"#,
+                "config: board.toWorkers must be true or false",
+            ),
+        ] {
+            assert_eq!(err(bad), msg, "{bad}");
+        }
+        assert_eq!(
+            err(
+                r#","heavy":{"cpuPct":100,"minutes":0,"exclude":["skylight","é"],"x":null},"board":{"toWorkers":false}"#
+            ),
+            ""
+        );
+        assert_eq!(err(r#","heavy":{"exclude":null}"#), "");
     }
 }

@@ -1,14 +1,15 @@
 # Decisions — Sidekick Rust v1
 
-Parity target: bash Sidekick 1.3.6 (`cli/sidekick`), the commands `run claim release switch check status`
-and the config checks. Same state files, same JSON shapes, same messages and exit codes, so the macOS app
-and the bash harness (`tests/compat/cli.sh`) can drive either CLI.
+Parity target: bash Sidekick 1.4.5 (`cli/sidekick` at tag `v1.4.5`), the commands `run claim release switch
+check status` and the config checks. Same state files, same JSON shapes, same messages and exit codes, so the
+macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied from v1.4.5) can drive either CLI.
 
 ## Scope
 
 1. **Not ported commands** (`tools files board usage quota health clean watch telegram update awake stats mcp
    doctor ssh-test find-cable find-vpn remount config app`): `sidekick: <cmd> is not ported to Rust yet (v1)`
-   on stderr, exit 2, before the config is read.
+   on stderr, exit 2, before the config is read. `auto` and `web` (new in 1.4) are not ported either; they get
+   the usage text, exit 2, as before (adding them to the list would change the usage text the spec pins).
 2. **Worker role**: the bash role gate as is. `status` (metrics, `awake.json`, the host's
    `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`) and `run` (runs locally, `pick: "local"`,
    no fallback) work on a worker; every other command exits 2 with `'<cmd>' needs role host`. Rejecting `run`
@@ -18,7 +19,15 @@ and the bash harness (`tests/compat/cli.sh`) can drive either CLI.
    cap over vpn (`SIDEKICK_TIMEOUT`, else perl alarm). The harness has 15 checks on it and `run` is in scope.
 4. **All `load_conf` checks are ported** (web, clean, quota, board, update, telegram keys too), not only the
    minimum: the harness checks them through `check`, and a config the bash CLI refuses must not run here.
-5. **`version`** prints the crate version (`sidekick 1.0.0`), not 1.3.6: this is a different program.
+5. **`version`** prints the crate version (`sidekick 1.0.0`), not 1.4.5: this is a different program.
+6. **1.4 in `run`**: `run --auto` as the shims call it (U119, K36 Q72): `SIDEKICK_AUTO_REAL` (the real program,
+   never passed on), `.sidekick-local` and outside dataRoot = the real program here with `SIDEKICK_AUTO=0`, no
+   job line; `"auto":true` on the start line; never the host while a worker is up (queue 0 = exit 4
+   `queue disabled`, too big for vpn = exit 1, failed send = exit 1, `queue expired` said on stderr). Every job
+   gets `SIDEKICK_JOB=<id>` (host and worker). `prune` keeps the last 2000 lines and every line of the last 8
+   days. `auto on|off|status` itself (the shims) is not ported.
+7. **1.4 in `status`**: the metrics ssh is capped at 20 s (`cap 20`). The board copy it carries in bash
+   (`bput`, `board-sent`) is not ported (the board is not in v1).
 
 ## Differences from bash, on purpose
 
@@ -26,6 +35,8 @@ and the bash harness (`tests/compat/cli.sh`) can drive either CLI.
 - JSON strings escape every control character (bash `js` escaped only `\ " \n \t \r`; its `shortcut:` said a
   command with other control characters made that jobs.jsonl line invalid).
 - `--pid` and `--exit` are written as JSON numbers (`007` was copied verbatim by bash: invalid JSON).
+- `claim --pid 0` is refused (`claim: pid 0 is not running`, exit 2): bash took it (`kill -0 0` signals its
+  own group and succeeds), and a lock owned by pid 0 was never freed.
 - The helper ssh calls (`sysctl`, `mkdir`, the running.json push) read `/dev/null`, so they never eat the
   stdin of a command run on the host. The job itself still runs with `ssh -n`, as in bash.
 - `switch <w> off` tells the worker through a detached copy of itself (`sidekick switch-notify <w>`, an
@@ -33,9 +44,12 @@ and the bash harness (`tests/compat/cli.sh`) can drive either CLI.
 - Signals: INT/TERM/HUP are counted (signal-hook) from the queue wait and from the job's start on, and
   handled at the same points as the bash traps (ticket removed + 130 while queued; worker job stopped,
   partial results pulled, copy cleaned, `interrupted` + 130). Before that a signal still kills the process.
-- A job's output is copied to the terminal and `logs/<id>.log` by threads; after the command ends run waits
-  at most 0.5 s for the rest of the output, so a background process that keeps the pipe open (bash: `tee` in
-  a process substitution) does not hold run.
+- A job's output is copied to the terminal and `logs/<id>.log` by threads (bash `logcap`: the log stops at 50 MB
+  and then keeps the last 1 MB of each stream after a marker line). A reader that goes away (`| head`) ends the
+  copy and closes the pipe, so the command gets SIGPIPE as under bash. After the command ends run waits for the
+  rest of its output for as long as it still flows (a slow reader gets every byte, and so does the log); only a
+  pipe that a background process keeps open with nothing new for 0.5 s is left behind, so that process does
+  not hold run. Bash does not wait for its copies at all: their output can come after run has exited.
 
 ## Crates
 
@@ -47,6 +61,8 @@ and the bash harness (`tests/compat/cli.sh`) can drive either CLI.
   `localtime_r` (local time with its offset, bash `date +%z`); std has none of them. Each `unsafe` block is
   one call with a `SAFETY:` comment. `signal-hook` already depends on it.
 - `md5` is the macOS `md5 -q -s` command, as in bash (one call per run; not worth a crate).
+- `heavy.exclude` names: "no control character" is `char::is_control` (Unicode Cc), which is what jq 1.8's
+  `[:cntrl:]` matched on this Mac.
 
 ## Known gaps (from bash, kept)
 

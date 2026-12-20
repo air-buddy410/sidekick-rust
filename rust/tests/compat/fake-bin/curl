@@ -30,7 +30,7 @@ case $url in https://api.github.com/* | https://github.com/* | https://*.githubu
   [ -f "$d/cut" ] && { head -c 100 "$f" > "$out"; exit 18; }
   cp "$f" "$out"; printf '200 '; exit 0 ;;
 esac
-for s in codex claude openrouter; do
+for s in codex claude openrouter antigravity; do
   b=$(eval echo "\${SIDEKICK_QUOTA_API_$(echo $s | tr a-z A-Z):-}")
   [ -n "$b" ] && [ "${url#"$b"}" != "$url" ] || continue
   mkdir -p "$FAKE_ROOT/quota"; echo "$m ${url#"$b"}$hn" >> "$FAKE_ROOT/quota/requests"

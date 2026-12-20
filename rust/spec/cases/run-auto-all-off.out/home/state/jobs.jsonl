@@ -1,0 +1,2 @@
+{"id":"[..]","event":"start","ts":"[..]","cmd":"pwd","dir":"[..]","machine":"host","fallback":true,"pick":"all-off","label":null,"kind":"run","quiet":false,"path":null,"auto":true}
+{"id":"[..]","event":"end","ts":"[..]","exit":0,"durationMs":[..],"status":"ok"}

@@ -2,19 +2,22 @@
 
 `sidekick` hands heavy, rerunnable jobs from one Mac (the host) to worker Macs over ssh, with slots per
 worker, a queue when every slot is taken, and the host itself when every worker is off. v1 is the core CLI
-of the bash Sidekick 1.3.6 (`cli/sidekick`), ported to Rust with the same files, state and output, so the
+of the bash Sidekick 1.4.5 (`cli/sidekick`), ported to Rust with the same files, state and output, so the
 app and the existing harness keep working. The user runs it in a project folder inside `dataRoot`; the app
 and other tools call `claim`, `release`, `switch`, `check` and `status`.
 
 ## Inputs
 
 - Arguments:
-  - `run [--on <worker>] [--tag <tag>] [--label <t>] [--] <command...>`: run the command for the
-    current folder; `SIDEKICK_LABEL` is the default label.
+  - `run [--on <worker>] [--tag <tag>] [--label <t>] [--auto] [--] <command...>`: run the command for the
+    current folder; `SIDEKICK_LABEL` is the default label. `--auto` is how the 1.4 shims call it: outside
+    dataRoot or in a folder with `.sidekick-local` it runs the real program here (`SIDEKICK_AUTO_REAL`, else
+    the command; with `SIDEKICK_AUTO=0`, no job line); otherwise it never runs on the host while a worker is
+    up (`queue disabled` exit 4, too big for vpn or a failed send exit 1) and its start line has `"auto":true`.
   - `claim <worker|host> --label <t> [--cmd <t>] [--quiet] [--pid <n>] [--wait] [--exclusive]`
     (`--pid` defaults to the caller).
   - `release <id> [--exit <n>]`, `switch <worker> on|off`, `check [<worker>]`, `status [--json]`, `version`.
-- Environment: `SIDEKICK_HOME` (default `~/Library/Application Support/Sidekick`), `SIDEKICK_CONFIG`
+- Environment: `SIDEKICK_AUTO_REAL` (`run --auto`), `SIDEKICK_HOME` (default `~/Library/Application Support/Sidekick`), `SIDEKICK_CONFIG`
   (default `$SIDEKICK_HOME/config.json`), `SIDEKICK_LABEL`, `SIDEKICK_QUEUE_POLL` (seconds between queue
   polls, default 2), `SIDEKICK_TIMEOUT` (the 120 s cap for a send over vpn, default `/usr/bin/timeout`).
 - Files: `config.json` (`version`, `role` host|worker, `dataRoot`, `workers[]` with `name`, `lan`,
@@ -37,7 +40,11 @@ and other tools call `claim`, `release`, `switch`, `check` and `status`.
 - `status`: one JSON line: `ts, role, dataRoot, dataFreeBytes, host{kind, metrics}, workers[]{name, kind,
   switch, reason, since, path, latencyMs, metrics, awake, busy, running, maxJobs, waiting}, queue[], jobs[]`.
   A metric that cannot be read is `null`. On a worker: `ts, role, metrics, awake, jobs`.
-- State files, the same as bash 1.3.6: `jobs.jsonl` (start and end lines), `running/<id>`, `lock/<worker>[.<k>]`
+- Every job runs with `SIDEKICK_JOB=<id>`, on the host and on a worker. Its output goes to the terminal whole
+  and to `logs/<id>.log` (cut at 50 MB, then the last 1 MB of each stream after a marker line); a reader that
+  goes away stops the job with SIGPIPE.
+- State files, the same as bash 1.4.5: `jobs.jsonl` (start and end lines; pruned past 1 MB to the last 2000
+  lines and every line of the last 8 days), `running/<id>`, `lock/<worker>[.<k>]`
   (symlink to the owner pid), `queue/<epoch>-<pid>-<id>`, `switch/<worker>`, `path/<worker>`,
   `cable/<worker>`, `cleanup/<worker>`, `claim-busy.log`, `logs/<id>.log`; on a worker
   `~/.sidekick/running.json` and `~/.sidekick/switch.json`.

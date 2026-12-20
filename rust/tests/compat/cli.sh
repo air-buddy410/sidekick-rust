@@ -6,7 +6,7 @@ SK="$HERE/../sidekick"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 export SIDEKICK_HOME="$T/home" FAKE_ROOT="$T/remote" FAKE_TG="$T/tg" PATH="$HERE/fake-bin:$PATH"
 # IPD v1.3: provider addresses are always made up, so even a real curl reached by mistake never calls a provider.
-export SIDEKICK_QUOTA_API_CODEX=https://codex.invalid SIDEKICK_QUOTA_API_CLAUDE=https://claude.invalid SIDEKICK_QUOTA_API_OPENROUTER=https://openrouter.invalid
+export SIDEKICK_QUOTA_API_CODEX=https://codex.invalid SIDEKICK_QUOTA_API_CLAUDE=https://claude.invalid SIDEKICK_QUOTA_API_OPENROUTER=https://openrouter.invalid SIDEKICK_QUOTA_API_ANTIGRAVITY=https://antigravity.invalid
 # v1.3.3: watch now runs `update sync`; no test may read or write the real /Applications (here or on a fake worker).
 export SIDEKICK_APP="$T/noapp/Sidekick.app" SIDEKICK_APP_REMOTE=Applications
 mkdir -p "$SIDEKICK_HOME" "$FAKE_ROOT" "$FAKE_TG" "$T/data/proj"
@@ -139,6 +139,12 @@ t "SIDEKICK_CONFIG points doctor at a draft" [ "$(plutil -extract ok raw -o - "$
 t "ssh-test ok" [ $rc = 0 -a "$(plutil -extract ok raw -o - "$T/st.json")" = true ]
 touch "$FAKE_ROOT/w1.down"; "$SK" ssh-test w1 > "$T/st.json"; rc=$?; mv "$FAKE_ROOT/w1.down" "$T/w1.was-down"
 t "ssh-test down gives a user fix" [ $rc = 1 -a "$(plutil -extract fix raw -o - "$T/st.json" | cut -c1-6)" = "(user)" ]
+# U139: a cable alias has no HostName of its own; the test uses the saved Thunderbolt address like run/check do
+jq '.workers[0].cable = "w1c"' "$C" > "$T/c.cable" && cp "$C" "$T/c.nocable" && cp "$T/c.cable" "$C"
+mkdir -p "$SIDEKICK_HOME/state/cable"; echo 169.254.1.1 > "$SIDEKICK_HOME/state/cable/w1"; touch "$FAKE_ROOT/w1c.noresolve"
+"$SK" ssh-test w1c > "$T/st.json"; rc=$?
+t "ssh-test on a cable alias uses the saved Thunderbolt address" [ $rc = 0 -a "$(plutil -extract ok raw -o - "$T/st.json")" = true ]
+rm -f "$FAKE_ROOT/w1c.noresolve" "$SIDEKICK_HOME/state/cable/w1"; cp "$T/c.nocable" "$C"
 "$SK" switch w2 off >/dev/null
 t "tools --json: one entry per worker, off has no list" [ "$("$SK" tools --json | jq -c '[.workers[] | [.name, (.missing | type)]]')" = '[["w1","object"],["w2","null"]]' ]
 "$SK" switch w2 on >/dev/null
@@ -261,7 +267,11 @@ t "MCP refusal says why and exit 3" eval "has 4 'outside dataRoot' && has 4 'exi
 
 t "MCP run timeout" has 5 'timed out after 1s'
 t "MCP bad arguments -> -32602" [ "$(r 6 .error.code)" = -32602 ]
-t "locks released after MCP timeout" [ -z "$(ls -A "$SIDEKICK_HOME/state/lock")" ]
+# A lock is a pid symlink and a dead pid's link counts as free (locked()), so "released" = no live holder. CI failed
+# 2/2 on 1b64443 with the old empty-folder check; poll 5 s for the killed job's trap on a slow runner.
+live_lock() { local l; for l in "$SIDEKICK_HOME/state/lock"/*; do [ -L "$l" ] && kill -0 "$(readlink "$l")" 2>/dev/null && return 0; done; return 1; }
+no_live_lock() { local i; for i in 1 2 3 4 5 6 7 8 9 10; do live_lock || return 0; sleep 0.5; done; return 1; }
+t "locks released after MCP timeout" no_live_lock
 
 # T13 notify (AC10-AC12, R24-R26, R31): fake Telegram = fake-bin/curl, fake Keychain = fake-bin/security.
 W="$SIDEKICK_HOME/state/watch"
@@ -367,12 +377,24 @@ for p in p1 secret; do sqlite3 "$B/.hermes/profiles/$p/state.db" "create table s
   insert into sessions values ('s_ask', 'telegram', 'Owner', 'Asks a question', $((N - 900)), null, 's_prev'),
    ('s_talk', 'telegram', 'Owner', 'Talking now', $((N - 900)), null, null),
    ('s_quiet', 'telegram', 'Owner', 'Answered long ago', $((N - 9000)), null, null),
-   ('s_cron', 'cron', null, 'A cron run', $((N - 60)), null, null);
+   ('s_cron', 'cron', null, 'A cron run', $((N - 60)), null, null),
+   ('s_lead', 'telegram', 'Owner', 'Delegates work', $((N - 3000)), null, null),
+   ('s_k1', 'subagent', null, 'Sub busy', $((N - 600)), null, 's_lead'), ('s_k2', 'subagent', null, 'Sub ended', $((N - 600)), $((N - 30)), 's_lead'),
+   ('s_k3', 'subagent', null, 'Sub stale', $((N - 9000)), null, 's_lead');
   insert into messages (session_id, role, tool_calls, tool_call_id, timestamp) values
    ('s_ask', 'assistant', '[{\"id\":\"c1\",\"function\":{\"name\":\"clarify\"}}]', null, $((N - 3000))),
    ('s_quiet', 'assistant', '[{\"id\":\"c2\",\"function\":{\"name\":\"clarify\"}}]', null, $((N - 5000))),
    ('s_quiet', 'tool', null, 'c2', $((N - 4900))),
-   ('s_talk', 'user', null, null, $((N - 60))), ('s_cron', 'assistant', null, null, $((N - 30)))"; done
+   ('s_talk', 'user', null, null, $((N - 60))), ('s_cron', 'assistant', null, null, $((N - 30))),
+   ('s_lead', 'assistant', null, null, $((N - 2000))), ('s_k1', 'assistant', null, null, $((N - 90))),
+   ('s_k2', 'assistant', null, null, $((N - 60))), ('s_k3', 'assistant', null, null, $((N - 8000)))"; done
+# U143: a Kanban worker (p1 only) whose prompt starts with a preloaded skill, then the task header; one busy sub-agent.
+sqlite3 "$B/.hermes/profiles/p1/state.db" "alter table messages add column content;
+  insert into sessions values ('s_kw', 'kanban', null, 'Add tests', $((N - 900)), null, null),
+   ('s_kws', 'subagent', null, 'Sub of worker', $((N - 300)), null, 's_kw');
+  insert into messages (session_id, role, content, timestamp) values
+   ('s_kw', 'user', '[IMPORTANT: skill preloaded] # Kanban task t_run: Add tests', $((N - 900))),
+   ('s_kws', 'assistant', null, $((N - 45)))"
 cc="$B/.claude/projects/-w-docs"
 { echo '{"type":"custom-title","customTitle":"<script>alert(1)</script> \"; rm -rf ~"}'
   echo "{\"type\":\"assistant\",\"sessionId\":\"cc-ask\",\"cwd\":\"/w/docs\",\"timestamp\":\"$(iso $((N - 600)))\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"tool_use\",\"name\":\"AskUserQuestion\",\"id\":\"q1\"}]}}"; } > "$cc/cc-ask.jsonl"
@@ -384,6 +406,13 @@ printf '%s\n' '{"type":"title","title":""}' "{\"type\":\"session\",\"id\":\"omp-
   "{\"type\":\"message\",\"timestamp\":\"$(iso $((N - 20)))\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\"}}" > "$om/a.jsonl"
 printf '%s\n' '{"type":"title","title":"Fix button spacing"}' "{\"type\":\"session\",\"id\":\"omp-solo\",\"cwd\":\"/w/solo\",\"timestamp\":\"$(iso $((N - 300)))\"}" \
   "{\"type\":\"message\",\"timestamp\":\"$(iso $((N - 20)))\",\"message\":{\"role\":\"toolResult\"}}" > "$om/b.jsonl"
+# U142: omp tasks of the Orca-owned session a: two busy (one nested), one finished, one session_exit, one old, the file log.
+mkdir -p "$om/a/Pages" "$om/b"; busy='{"type":"message","message":{"role":"assistant","stopReason":"toolUse"}}'
+echo "$busy" > "$om/a/Review.jsonl"; echo "$busy" > "$om/a/Pages/Pages.Inv.jsonl"; echo "$busy" > "$om/a/changes.jsonl"
+echo '{"type":"message","message":{"role":"assistant","stopReason":"stop"}}' > "$om/a/Done.jsonl"
+echo '{"type":"custom","customType":"session_exit"}' > "$om/a/Exit.jsonl"
+echo "$busy" > "$om/a/Old.jsonl"; touch -t "$(date -v-60M +%Y%m%d%H%M)" "$om/a/Old.jsonl"
+echo "$busy" > "$om/b/Lint.jsonl"
 printf '%s\n' "{\"type\":\"session_meta\",\"timestamp\":\"$(iso $((N - 300)))\",\"payload\":{\"id\":\"cx-1\",\"cwd\":\"/w/billing\"}}" \
   "{\"type\":\"event_msg\",\"timestamp\":\"$(iso $((N - 290)))\",\"payload\":{\"type\":\"user_message\",\"message\":\"Refactor billing\"}}" \
   "{\"type\":\"event_msg\",\"timestamp\":\"$(iso $((N - 280)))\",\"payload\":{\"type\":\"task_started\"}}" > "$B/.codex/sessions/2026/11/29/rollout-cx-1.jsonl"
@@ -408,6 +437,10 @@ t "U9 decide: oldest first, before every other state" eval '[ "$(jq -r ".cards[0
 t "AC14 orca waiting -> decide with worktree activate" eval '[ "$(st orca:o-1)" = "decide needs_input" ] && jq -e ".cards[] | select(.id == \"orca:o-1\") | .open[2] == \"activate\"" <<< "$b" >/dev/null'
 t "spec §7 omp transcript inside an Orca folder is dropped, the other stays" eval '[ -z "$(st omp:omp-orca)" -a "$(st omp:omp-solo)" = "working null" ]'
 t "AC14 hermes chat: open clarify decide (continued session too), talk working, cron hidden" eval '[ "$(st hermes-chat:p1/s_ask)" = "decide needs_input" -a "$(st hermes-chat:p1/s_talk)" = "working null" -a -z "$(st hermes-chat:p1/s_quiet)$(st hermes-chat:p1/s_cron)" ]'
+sb() { jq -r --arg i "$1" '.cards[] | select(.id == $i) | .subs' <<< "$b"; }
+t "U142 omp tasks: busy ones (nested too) count, done/exit/old/changes do not; an Orca-owned session's go to the Orca card" eval '[ "$(sb orca:o-1)" = 2 -a "$(sb omp:omp-solo)" = 1 -a -z "$(st omp:omp-orca)" ]'
+t "U143 Kanban worker sub-agent counts on its task card, the worker session gets no chat card" eval '[ "$(sb hermes-kanban:t_run)" = 1 -a "$(sb hermes-kanban:t_dec)" = null -a -z "$(st hermes-chat:p1/s_kw)" ]'
+t "U141 sub-agents: busy one counts on its quiet parent, ended and stale ones do not, no card of their own" eval '[ "$(st hermes-chat:p1/s_lead)" = "working null" -a "$(sb hermes-chat:p1/s_lead)" = 1 -a "$(sb hermes-chat:p1/s_talk)" = null -a -z "$(st hermes-chat:p1/s_k1)" ]'
 t "AC14 claude: unanswered AskUserQuestion decide, end_turn done, 2 h silent stuck" eval '[ "$(st claude-code:cc-ask)" = "decide needs_input" -a "$(st claude-code:cc-done)" = "done null" -a "$(st claude-code:cc-sil)" = "stuck silent" ]'
 t "AC14 codex task_started working, opencode running question decide, child session hidden" eval '[ "$(st codex:cx-1)" = "working null" -a "$(st opencode:oc-ask)" = "decide needs_input" -a "$(st opencode:oc-done)" = "done null" -a -z "$(st opencode:oc-kid)" ]'
 t "AC14 antigravity: fresh conversation file = working" [ "$(st antigravity:ag000001)" = "working null" ]
@@ -416,10 +449,10 @@ t "AC14 fixture databases unchanged (sha256)" [ "$(dbsum)" = "$sum0" ]
 jq '.board.exclude = ["hermes-chat:secret", "antigravity"]' "$SIDEKICK_HOME/config.json" > "$T/c3.json"
 b=$(HOME="$B" SIDEKICK_CONFIG="$T/c3.json" "$SK" board --json 2>/dev/null)
 t "U15 board.exclude drops a source and one agent, keeps the rest" eval '[ -z "$(st hermes-chat:secret/s_talk)$(st antigravity:ag000001)" -a -n "$(st hermes-chat:p1/s_talk)" ]'
-echo garbage > "$B/.local/share/opencode/opencode.db"; echo 3 > "$FAKE_ROOT/orca.sleep"
+echo garbage > "$B/.local/share/opencode/opencode.db"; echo 20 > "$FAKE_ROOT/orca.sleep"
 s0=$(date +%s); b=$(HOME="$B" SIDEKICK_BOARD_TIMEOUT=1 "$SK" board --json 2>/dev/null); rc=$?; s1=$(date +%s)
 t "AC14 broken and hung sources fail softly, the rest still show" eval '[ $rc = 0 ] && jq -e "(.sources[] | select(.name == \"opencode\") | .ok == false and (.error | length) > 0) and (.sources[] | select(.name == \"orca\") | .error == \"timed out after 1 s\") and ([.cards[] | select(.source == \"hermes-kanban\")] | length) == 6" <<< "$b" >/dev/null'
-t "R33 a hung source costs its timeout, not more" [ $((s1 - s0)) -le 3 ]
+t "R33 a hung source costs its timeout, not more" [ $((s1 - s0)) -le 10 ]   # the source sleeps 20 s: a slow runner passes, a missing timeout does not
 rm -f "$FAKE_ROOT/orca.sleep"; rm -rf "$B/.gemini" "$B/.codex"
 t "a source not on this Mac is left out of sources[]" eval '! bd | jq -e ".sources[] | select(.name == \"antigravity\" or .name == \"codex\")" >/dev/null'
 rm -f "$SIDEKICK_HOME/state/board.json"; HOME="$B" "$SK" watch --once >/dev/null 2>&1
@@ -447,7 +480,8 @@ sqlite3 "$KD" "create table tasks (id, title, assignee, status, block_kind, crea
    ('t_blk', 'No API key', 'backend', 'blocked', 'transient', $((N - 900)), null, null, null),
    ('t_par', 'Parent', 'backend', 'blocked', 'needs_input', $((N - 900)), null, null, null),
    ('t_kid', 'Child', 'backend', 'running', null, $((N - 900)), null, null, $((N - 30))),
-   ('t_run', 'Busy', 'backend', 'running', null, $((N - 300)), null, null, $((N - 30)));
+   ('t_run', 'Busy', 'backend', 'running', null, $((N - 300)), null, null, $((N - 30))),
+   ('t_sch', 'Parked until later', 'backend', 'scheduled', null, $((N - 300)), null, null, null);
   insert into task_events (task_id, kind, payload, created_at) values
    ('t_ask', 'blocked', '{\"reason\":\"Palette A or B?\"}', $((N - 700))),
    ('t_ans', 'blocked', '{\"reason\":\"Font?\"}', $((N - 700))), ('t_old', 'blocked', null, $((N - 29 * 86400)));
@@ -460,6 +494,7 @@ kc() { jq -c --arg i "hermes-kanban:$1" ".cards[] | select(.id == \$i) | $2" <<<
 t "v1.2 board: ask from the last blocked event, actions answer+close" [ "$(kc t_ask '[.ask, .actions, .answered]')" = '["Palette A or B?",["answer","close"],false]' ]
 t "v1.2 board: owner comment after the block = answered, actions resume+close" [ "$(kc t_ans '[.answered, .actions]')" = '[true,["resume","close"]]' ]
 t "v1.2 board: other block = resume+close; running = no actions" [ "$(kc t_blk .actions)$(kc t_run .actions)" = '["resume","close"][]' ]
+t "v1.4 board: a scheduled card waits in Working, no actions" [ "$(kc t_sch '[.state, .reason, .actions]')" = '["working","scheduled",[]]' ]
 t "v1.2 board: stale after board.staleDays" [ "$(kc t_old .stale)$(kc t_ask .stale)" = truefalse ]
 t "v1.2 board: chat link only for a bot in board.bots" [ "$(kc t_ask .chat)$(kc t_blk .chat)" = '"https://t.me/design_test_bot?text=t_ask%20"null' ]
 b=$(HOME="$KH" SIDEKICK_CONFIG="$T/c6.json" SIDEKICK_HERMES_PATHS="$T/none" PATH="/usr/bin:/bin:/usr/sbin:/sbin" "$SK" board --json 2>/dev/null)
@@ -588,7 +623,7 @@ for _ in $(seq 40); do /usr/bin/curl -s -o /dev/null "http://127.0.0.1:$WP/" && 
 code() { /usr/bin/curl -s -o /dev/null -m 3 -w '%{http_code}' --path-as-is "http://$1:$WP/$2"; }
 t "U8 web: index.html and board.json answer 200 on 127.0.0.1" eval '[ "$(code 127.0.0.1 "")" = 200 -a "$(code 127.0.0.1 board.json)" = 200 ]'
 t "R35 symlinked CLI serves the real web/index.html" cmp -s "$HERE/../web/index.html" "$SIDEKICK_HOME/state/web/index.html"
-t "U8 web: board.json is the board watch wrote, minus ask/actions/chat (AC41) and quota (U53)" eval '[ "$(jq -c ".cards |= map(del(.ask, .actions, .chat)) | del(.quota)" "$bj")" = "$(jq -c . "$SIDEKICK_HOME/state/web/board.json")" ]'
+t "U8 web: board.json is the board watch wrote, minus ask/actions/chat (AC41), quota (U53) and session names (U128)" eval '[ "$(jq -c ".cards |= map(del(.ask, .actions, .chat)) | del(.quota, .sessions)" "$bj")" = "$(jq -c . "$SIDEKICK_HOME/state/web/board.json")" ]'
 t "U8 web: ../ outside state/web is refused" eval '[ "$(code 127.0.0.1 ../board.json)" != 200 -a "$(code 127.0.0.1 ../../config.json)" != 200 ]'
 lan=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null)
 t "U8 web: not reachable on the LAN address" eval '[ -z "$lan" ] || [ "$(code "$lan" "")" = 000 ]'
@@ -625,6 +660,14 @@ t "clean: project-cache stage protected (.next and build patterns in the block)"
 echo "$D/elsewhere/.next/cache" > "$CH/.fm/extra"   # under no path the dry run listed
 skc run host 2> "$T/cr3.err"; rc=$?; rm -f "$CH/.fm/extra"
 t "clean run: a path removed but not in the dry run = exit 1, reported" eval '[ $rc = 1 ] && grep -q "did not list" "$T/cr3.err"'
+# Mole 1.75+: owner cache commands and a file born after the dry run next to a listed cache file are not divergences
+mkdir -p "$CH/Library/Caches/app"; printf '%s\n' "$CH/.npm (owner command: npm cache)" "$CH/.cache/uv (owner command: uv cache)" "$CH/Library/pnpm/store/v10 (owner command: pnpm cache)" "$CH/Library/Caches/new-after-dry.log" "brew cleanup (owner command: 15.3MB)" > "$CH/.fm/extra"
+skc run host 2> "$T/cr4.err"; rc=$?
+t "clean run: owner cache commands + new file beside a listed cache = ok" eval '[ $rc = 0 ] && ! grep -q "did not list\|outside known" "$T/cr4.err"'
+t "v1.4.5 U144: a pathless owner command label (brew cleanup) is not counted as a path" eval '[ $rc = 0 ]'
+echo "$CH/Documents (owner command: rogue)" > "$CH/.fm/extra"
+skc run host 2> "$T/cr5.err"; rc=$?; rm -f "$CH/.fm/extra"
+t "clean run: owner command outside known caches = exit 1" eval '[ $rc = 1 ] && grep -q "outside known caches" "$T/cr5.err"'
 skc check w1 > /dev/null; rc=$?
 t "clean check worker: over ssh, worker HOME" [ $rc = 0 -a "$(jq -r '.auto.items' "$SIDEKICK_HOME/state/clean/w1.json")" = 1 ]
 c=$("$SK" claim w1 --label busy --pid $$); skc run w1 2>/dev/null; rc=$?; "$SK" release "$c"
@@ -821,7 +864,7 @@ reqs() { grep -c . "$QR/requests" 2>/dev/null || echo 0; }
 date -v+10y +%s > "$QS/watch/quota-at"   # watch must not start its own quota run in the middle of these checks
 skq quota --json > "$T/q0.json"; rc=$?
 t "AC45 no login anywhere: exit 0, host has no sources, no request" eval '[ $rc = 0 ] && [ "$(jq -c ".machines[0] | [.name, .sources]" "$T/q0.json")" = "[\"host\",[]]" ] && [ "$(reqs)" = 0 ]'
-TOKX=tok-codex-made-up-1 TOKC=tok-claude-made-up-2 TOKK=tok-claude-keychain-3
+TOKX=tok-codex-made-up-1 TOKC=tok-claude-made-up-2 TOKK=tok-claude-keychain-3 TOKA=tok-antigravity-made-up-4
 printf '{"auth_mode":"chatgpt","last_refresh":"2026-11-20T00:00:00Z","tokens":{"access_token":"%s","account_id":"acct-made-up","refresh_token":"rt-made-up"}}' "$TOKX" > "$QH/.codex/auth.json"
 chmod 600 "$QH/.codex/auth.json"
 printf '{"plan_type":"example","email":"someone@example.com","user_id":"user-made-up","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_after_seconds":18000,"reset_at":%s},"secondary_window":{"used_percent":64,"limit_window_seconds":604800,"reset_at":%s}},"credits":{"has_credits":false,"balance":"0"},"model_usage":{"m":{"available_at":1}}}' \
@@ -852,6 +895,24 @@ t "A28 --keychain reads the item once, Keychain token is newer: claude ok" eval 
 t "A28 --keychain turns quota.keychain on" [ "$(plutil -extract quota.keychain raw -o - "$CQ")" = true ]
 t "BSD 9.2 claude map: utilization, resets_at to local ISO, null kept; limits and extra_usage dropped" eval '[ "$(jq -c ".machines[0].sources[] | select(.name == \"claude\") | [.windows[] | [.usedPct, .resetAt]]" "$T/q4.json")" = "[[20,\"$(iso8 $((E0 + 3600)))\"],[50.5,null],[5,\"$(iso8 $((E0 + 86400)))\"]]" ] && ! grep -q "extra_usage\|limits" "$QS/quota.json"'
 t "AC47 claude: GET with bearer, beta and version headers" grep -qx "GET /api/oauth/usage Authorization anthropic-beta anthropic-version" "$QR/requests"
+# U137: the live payload (10-12) has five_hour null, a seven_day_breakdown object without utilization, and limits[]
+cp "$QR/claude.json" "$T/claude.old"
+printf '{"five_hour":null,"seven_day":{"utilization":100.0,"resets_at":"%s"},"seven_day_breakdown":{"as_of":"x","rows":[],"window_started_at":"y"},"limits":[{"kind":"weekly_all","percent":100,"percent_precise":100.0,"resets_at":"%s","is_active":true},{"kind":"weekly_scoped","percent":40,"resets_at":null,"scope":{"model":{"display_name":"Fable"}},"is_active":false}]}' \
+  "$(iso8 $((E0 + 2 * 86400)))" "$(iso8 $((E0 + 2 * 86400)))" > "$QR/claude.json"
+rm -f "$QS/quota.json"; skq quota --json > "$T/qreal.json"
+t "U137 claude live shape: limits become 7d and 7d fable, seven_day_breakdown ignored" jq -e '[.machines[0].sources[] | select(.name == "claude") | (.state == "ok" and ([.windows[] | [.name, .usedPct]] == [["7d",100],["7d fable",40]]))] | all' "$T/qreal.json"
+cp "$T/claude.old" "$QR/claude.json"
+# U138: Cloud Code (Antigravity / Gemini Code Assist CLI): oauth_creds.json, POST, buckets -> windows.
+mkdir -p "$QH/.gemini"
+printf '{"access_token":"%s","expiry":"%s"}' "$TOKA" "$(date -u -r $((E0 + 3600)) +%Y-%m-%dT%H:%M:%SZ)" > "$QH/.gemini/oauth_creds.json"
+printf '{"buckets":[{"modelId":"gemini-3-pro","remainingFraction":0.75,"resetTime":"%s"},{"modelId":"claude-sonnet","remainingFraction":0.2,"resetTime":null}]}' \
+  "$(date -u -r $((E0 + 86400)) +%Y-%m-%dT%H:%M:%SZ)" > "$QR/antigravity.json"
+rm -f "$QS/quota.json"; skq quota --json > "$T/qag.json"
+t "U138 antigravity: buckets become windows, usedPct from remainingFraction" jq -e '[.machines[0].sources[] | select(.name == "antigravity") | (.state == "ok" and ([.windows[] | [.name, .usedPct]] == [["claude-sonnet",80],["gemini-3-pro",25]]))] | all' "$T/qag.json"
+t "U138 antigravity: one POST to the quota method with bearer and JSON type" grep -qx "POST /v1internal:retrieveUserQuota Authorization Content-Type" "$QR/requests"
+echo 403 > "$QR/antigravity.code"; rm -f "$QS/quota.json"; skq quota --json > "$T/qag2.json"
+t "U138 antigravity 403 (no licence): error http 403, not login" [ "$(jq -c '.machines[0].sources[] | select(.name == "antigravity") | [.state, .error]' "$T/qag2.json")" = '["error","http 403"]' ]
+rm -f "$QR/antigravity.code" "$QH/.gemini/oauth_creds.json"
 printf '{"claudeAiOauth":{"accessToken":"%s","expiresAt":%s000}}' "$TOKK" $((E0 - 120)) > "$KCC"
 rm -f "$QS/quota.json"; n=$(grep -c oauth "$QR/requests"); skq quota --json > "$T/q5.json"
 t "AC44 both expired: login and no request (U52)" eval '[ "$(jq -r ".machines[0].sources[] | select(.name == \"claude\") | .state" "$T/q5.json")" = login ] && [ "$(grep -c oauth "$QR/requests")" = "$n" ]'
@@ -884,9 +945,9 @@ jq 'del(.quota.exclude)' "$CQ" > "$CQ.t" && mv "$CQ.t" "$CQ"
 for x in '.quota.minutes = 4' '.quota.minutes = 1441' '.quota.lowPct = 100' '.quota.lowPct = -1' '.quota.auto = "yes"' '.quota.keychain = 1' '.quota.exclude = ["9router"]'; do
   jq "$x" "$CQ" | skq config set >/dev/null 2>&1; [ $? = 2 ] || echo "accepted: $x"; done > "$T/badq"
 t "BSD 9.1 bad quota.* config rejected, exit 2" [ ! -s "$T/badq" ]
-t "AC47 every provider request was a GET to a quota path" eval '[ -z "$(grep -vE "^GET (/wham/usage|/api/oauth/usage|/api/v1/key) " "$QR/requests")" ]'
+t "AC47 every provider request was a GET to a quota path, except the Cloud Code POST (U138)" eval '[ -z "$(grep -vE "^GET (/wham/usage|/api/oauth/usage|/api/v1/key) |^POST /v1internal:retrieveUserQuota " "$QR/requests")" ]'
 t "AC47 Keychain: only reads of the Claude item, never a write" eval '! grep -q "write Claude\|other" "$FAKE_TG/kc.log"'
-t "AC46 made-up login tokens not in curl argv or under state/" [ -z "$(grep -rlF -e "$TOKX" -e "$TOKC" -e "$TOKK" "$FAKE_TG/argv" "$QS" 2>/dev/null)" ]
+t "AC46 made-up login tokens not in curl argv or under state/" [ -z "$(grep -rlF -e "$TOKX" -e "$TOKC" -e "$TOKK" -e "$TOKA" "$FAKE_TG/argv" "$QS" 2>/dev/null)" ]
 
 # T43 openrouter (R67): key from stdin only, checked with the provider, kept in Sidekick's Keychain.
 KOR=sk-or-v1-madeup0123456789abcdef
@@ -1510,6 +1571,13 @@ hset w1 1.3.5; hset w2 1.3.5; rel 1.3.6; us update > "$T/s4.out" 2>&1; rc=$?
 t "R99 sidekick update on the host: installs, then one sync round" eval '[ $rc = 0 ] && [ "$(wapp w1)" = 1.3.6 ] && grep -q "w1: pushed" "$T/s4.out"'
 jq '.update.syncWorkers = false' "$UPH/config.json" > "$T/uc" && mv "$T/uc" "$UPH/config.json"; hset w1 1.3.6; hset w2 1.3.6; rel 1.3.7; p1=$(pushes)
 us update > /dev/null 2>&1; t "Q50 syncWorkers false: sidekick update installs, no app push" eval '[ "$(uappver "$APPT")" = 1.3.7 ] && [ $(pushes) = $p1 ]'
+# U129 (1.4): update back puts Sidekick.app.old back in place and drops the newer app
+rel 1.3.8; us update > /dev/null 2>&1
+us update back > "$T/ub.out" 2>&1; rc=$?
+t "U129 update back: the older app is the app again, the newer one is gone" eval '[ $rc = 0 ] && [ "$(uappver "$APPT")" = 1.3.7 ] && [ ! -e "$APPT.new" ] && [ ! -e "$APPT.old" ]'
+rel 1.3.9; us update > /dev/null 2>&1; rm -rf "$APPT.old"
+us update back > "$T/ub2.out" 2>&1; rc=$?
+t "U129 update back with no older app: exit 4, app untouched" eval '[ $rc = 4 ] && [ "$(uappver "$APPT")" = 1.3.9 ]'
 unset -f defaults pgrep codesign uappver
 
 # v1.3.3 T71 (AC76; TRD U92): --ok and --caution in the light and dark blocks of the web page, same values as Theme.swift

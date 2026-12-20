@@ -18,6 +18,6 @@ case "$*" in
     exit "$(cat ~/.fm/dryrc 2>/dev/null || echo 0)" ;;
   clean) echo "clean $(date +%s)" >> ~/.fm/log; mkdir -p ~/Library/Logs/mole
     { grep -E '^/' ~/.config/mole/clean-list.txt | grep -v "counted under" | sed 's/  #.*//'; cat ~/.fm/extra 2>/dev/null; } \
-      | while IFS= read -r p; do echo "[t] [clean] REMOVED $p (1KB)"; done >> ~/Library/Logs/mole/operations.log ;;
+      | while IFS= read -r p; do case $p in *")") echo "[t] [clean] REMOVED $p" ;; *) echo "[t] [clean] REMOVED $p (1KB)" ;; esac; done >> ~/Library/Logs/mole/operations.log ;;
   *) echo "fake mo: $*" >> ~/.fm/log; exit 2 ;;
 esac

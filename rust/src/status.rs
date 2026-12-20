@@ -1,5 +1,6 @@
 //! `sidekick status [--json]`: the host's view of every worker, the queue and the running jobs.
 use crate::node::{Ctx, sput};
+use crate::run::cap;
 use crate::{iso, js, jsn, now_s, num, sq};
 use serde_json::Value;
 use std::fs;
@@ -114,13 +115,23 @@ fn wjson(ctx: &Ctx, i: usize) -> String {
             if u == 0 {
                 ctx.wcleanup(&c, n); // U98: folders a run left while this worker was away
             }
-            // U77 + K31 U94: the metrics ssh also says the switch is on, rewrites running.json, reads awake.json
-            let out = c.out(&format!(
-                "{} {} printf 'awake=%s\\n' \"$(cat ~/.sidekick/awake.json 2>/dev/null)\"; {}",
-                sput("on"),
-                ctx.wput(n),
-                metrics_cmd(ctx)
-            ));
+            // U77 + K31 U94: the metrics ssh also says the switch is on, rewrites running.json, reads awake.json;
+            // v1.4 U113: cap 20 bounds a remote that hangs while ssh still answers.
+            let out = cap(Some(20), "ssh")
+                .args(c.opts())
+                .arg(&c.host)
+                .arg(format!(
+                    "{} {} printf 'awake=%s\\n' \"$(cat ~/.sidekick/awake.json 2>/dev/null)\"; {}",
+                    sput("on"),
+                    ctx.wput(n),
+                    metrics_cmd(ctx)
+                ))
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            let out = out
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
             let mut g = Command::new("ssh");
             g.arg("-G");
             if let Some(ip) = &c.ip {

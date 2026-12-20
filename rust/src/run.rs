@@ -1,13 +1,16 @@
 //! `sidekick run`: pick a worker, send the folder, run there, pull the results back; or run on the host.
 use crate::node::{Conn, Ctx, REMOTE_ENV, entries, mtime_ms, quiet};
 use crate::{clean_label, die, intr, iso, js, jsn, now_ms, now_s, sq, term, usage, uuid, writable};
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio, exit};
-use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 /// A worker choice: idx None = the host. `why` is jobs.jsonl "pick"; `cands`/`pwhy` are what the queue waits for.
@@ -167,11 +170,11 @@ fn vsize(ctx: &Ctx, src: &str, ex: &[String]) -> Option<u64> {
         .ok()
 }
 
-/// `cap 120 <prog>`: /usr/bin/timeout (or $SIDEKICK_TIMEOUT); without it perl's alarm (exit 142 instead of 124).
-fn cap(on: bool, prog: &str) -> Command {
-    if !on {
+/// `cap <secs> <prog>`: /usr/bin/timeout (or $SIDEKICK_TIMEOUT); without it perl's alarm (exit 142 instead of 124).
+pub fn cap(secs: Option<u32>, prog: &str) -> Command {
+    let Some(secs) = secs else {
         return Command::new(prog);
-    }
+    };
     let t = std::env::var("SIDEKICK_TIMEOUT").unwrap_or_else(|_| "/usr/bin/timeout".into());
     let exe = fs::metadata(&t).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
     let mut c = if exe {
@@ -181,7 +184,7 @@ fn cap(on: bool, prog: &str) -> Command {
         c.args(["-e", "alarm shift; exec @ARGV or exit 127"]);
         c
     };
-    c.arg("120").arg(prog);
+    c.arg(secs.to_string()).arg(prog);
     c
 }
 
@@ -189,8 +192,37 @@ fn code(s: ExitStatus) -> i32 {
     s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))
 }
 
-/// Copies a child's output to ours and to the job log.
-fn tee(mut r: impl Read + Send + 'static, log: &Path, err: bool, done: mpsc::Sender<()>) {
+/// A command that could not start: bash's messages and exit codes.
+fn not_run(p: &str, e: &std::io::Error) -> i32 {
+    if e.kind() == ErrorKind::NotFound {
+        eprintln!("sidekick: {p}: command not found");
+        return 127;
+    }
+    eprintln!("sidekick: {p}: {e}");
+    126
+}
+
+/// What the output copies of one step are doing: chunks read so far, copies in the middle of a write.
+#[derive(Default)]
+struct Flow {
+    reads: AtomicU64,
+    writing: AtomicUsize,
+}
+
+const LOG_MAX: u64 = 52_428_800;
+const LOG_KEEP: usize = 1_048_576;
+
+/// T103 U127 (bash `logcap`): copies a child's output to ours and to the job log. The terminal gets every byte;
+/// the log stops growing at 50 MB (stdout and stderr share the file, so its size is read from disk) and then keeps
+/// the last 1 MB of each stream after a marker line. A reader that went away (EPIPE) ends the copy and closes the
+/// pipe, so the command gets SIGPIPE, as when the bash copy dies of it.
+fn logcap(
+    mut r: impl Read + Send + 'static,
+    log: &Path,
+    err: bool,
+    flow: Arc<Flow>,
+    done: mpsc::Sender<()>,
+) {
     let mut f = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -198,20 +230,43 @@ fn tee(mut r: impl Read + Send + 'static, log: &Path, err: bool, done: mpsc::Sen
         .ok();
     std::thread::spawn(move || {
         let _done = done;
-        let mut b = [0u8; 8192];
-        while let Ok(n) = r.read(&mut b) {
-            if n == 0 {
-                break;
-            }
-            if let Some(f) = f.as_mut() {
-                let _ = f.write_all(&b[..n]);
-            }
-            let _ = if err {
-                std::io::stderr().lock().write_all(&b[..n])
+        let (mut b, mut tail, mut cut) = (vec![0u8; 65536], VecDeque::new(), false);
+        loop {
+            let n = match r.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            flow.reads.fetch_add(1, Ordering::SeqCst);
+            flow.writing.fetch_add(1, Ordering::SeqCst);
+            let w = if err {
+                std::io::stderr().write_all(&b[..n])
             } else {
                 let mut o = std::io::stdout().lock();
                 o.write_all(&b[..n]).and_then(|()| o.flush())
             };
+            let gone = w.is_err_and(|e| e.kind() == ErrorKind::BrokenPipe);
+            if let (false, Some(f)) = (gone, f.as_mut()) {
+                if !cut && f.metadata().is_ok_and(|m| m.len() < LOG_MAX) {
+                    let _ = f.write_all(&b[..n]);
+                } else {
+                    cut = true;
+                    tail.extend(&b[..n]);
+                    tail.drain(..tail.len().saturating_sub(LOG_KEEP));
+                }
+            }
+            flow.writing.fetch_sub(1, Ordering::SeqCst);
+            if gone {
+                return; // drops r: the read end closes
+            }
+        }
+        if let (true, Some(f)) = (cut, f.as_mut()) {
+            let (a, z) = tail.as_slices();
+            let _ = f
+                .write_all(b"\nsidekick: log cut at 50 MB; the last 1 MB of this stream follows\n")
+                .and_then(|()| f.write_all(a))
+                .and_then(|()| f.write_all(z));
         }
     });
 }
@@ -225,23 +280,16 @@ fn bgw(mut cmd: Command, log: Option<&Path>, stoppable: bool, stop: &dyn Fn()) -
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => {
-            let p = cmd.get_program().to_string_lossy().into_owned();
-            if e.kind() == std::io::ErrorKind::NotFound {
-                eprintln!("sidekick: {p}: command not found");
-                return 127;
-            }
-            eprintln!("sidekick: {p}: {e}");
-            return 126;
-        }
+        Err(e) => return not_run(&cmd.get_program().to_string_lossy(), &e),
     };
     let (tx, rx) = mpsc::channel();
+    let flow = Arc::new(Flow::default());
     if let Some(l) = log {
         if let Some(o) = child.stdout.take() {
-            tee(o, l, false, tx.clone());
+            logcap(o, l, false, flow.clone(), tx.clone());
         }
         if let Some(e) = child.stderr.take() {
-            tee(e, l, true, tx.clone());
+            logcap(e, l, true, flow.clone(), tx.clone());
         }
     }
     drop(tx);
@@ -263,8 +311,16 @@ fn bgw(mut cmd: Command, log: Option<&Path>, stoppable: bool, stop: &dyn Fn()) -
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    // The rest of its output; not a background process that keeps the pipe open.
-    let _ = rx.recv_timeout(Duration::from_millis(500));
+    // The rest of its output, however slow the reader. Only a pipe a background process keeps open with nothing
+    // new for 0.5 s (bash: the copy in a process substitution, not waited for) is left behind.
+    let mut seen = flow.reads.load(Ordering::SeqCst);
+    while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(500)) {
+        let now = flow.reads.load(Ordering::SeqCst);
+        if now == seen && flow.writing.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        seen = now;
+    }
     st.map_or(1, code)
 }
 
@@ -298,14 +354,32 @@ impl Job<'_> {
     }
 }
 
+/// BSD 12.4: the last 2000 lines AND every line of the last 8 days (`cut` = YYYY-MM-DD), so `stats` week never
+/// loses the running week. A line's day is the 10 characters after its first `"ts":"` that starts a date (bash awk).
+fn pruned(s: &str, cut: &str) -> String {
+    let l: Vec<&str> = s.lines().collect();
+    let n = l.len().saturating_sub(2000);
+    fn day(x: &str) -> Option<&[u8]> {
+        let b = x.as_bytes();
+        x.match_indices("\"ts\":\"")
+            .map(|(i, _)| i + 6)
+            .find(|&i| b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'-'))
+            .map(|i| &b[i..b.len().min(i + 10)])
+    }
+    l.iter()
+        .enumerate()
+        .filter(|&(i, x)| i >= n || day(x).is_some_and(|d| d >= cut.as_bytes()))
+        .map(|(_, x)| format!("{x}\n"))
+        .collect()
+}
+
 fn prune(ctx: &Ctx) {
     let j = ctx.st.join("jobs.jsonl");
     if fs::metadata(&j).is_ok_and(|m| m.len() > 1_048_576)
         && let Ok(s) = fs::read_to_string(&j)
     {
-        let l: Vec<&str> = s.lines().collect();
         let tmp = j.with_extension("jsonl.tmp");
-        if fs::write(&tmp, l[l.len().saturating_sub(2000)..].join("\n") + "\n").is_ok() {
+        if fs::write(&tmp, pruned(&s, &iso(now_s() - 8 * 86_400)[..10])).is_ok() {
             let _ = fs::rename(&tmp, &j);
         }
     }
@@ -323,7 +397,7 @@ fn md5_8(s: &str) -> String {
 }
 
 pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
-    let (mut on, mut tag) = (None, None);
+    let (mut on, mut tag, mut auto) = (None, None, false);
     let mut label = std::env::var("SIDEKICK_LABEL").unwrap_or_default();
     let mut k = 0;
     while let Some(a) = args.get(k) {
@@ -336,6 +410,10 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
                     _ => label = v,
                 }
                 k += 2;
+            }
+            "--auto" => {
+                auto = true;
+                k += 1;
             }
             "--" => {
                 k += 1;
@@ -361,6 +439,17 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
     let mut t0 = now_ms();
     let root = fs::canonicalize(&ctx.conf.data).map(|r| r.display().to_string());
     let inside = root.is_ok_and(|r| format!("{src}/").starts_with(&format!("{r}/")));
+    // v1.4 U119: an automatic job outside dataRoot or in a .sidekick-local folder is the real program, here, unlogged.
+    let areal = std::env::var("SIDEKICK_AUTO_REAL").unwrap_or_default();
+    if auto && (!inside || !writable(&srcp) || srcp.join(".sidekick-local").exists()) {
+        let x = if areal.is_empty() { &argv[0] } else { &areal };
+        let e = Command::new(x)
+            .args(&argv[1..])
+            .env("SIDEKICK_AUTO", "0")
+            .env_remove("SIDEKICK_AUTO_REAL")
+            .exec();
+        exit(not_run(x, &e));
+    }
     if !inside || !writable(&srcp) {
         ctx.rec(&format!(
             "{{\"id\":{},\"event\":\"end\",\"ts\":{},\"cmd\":{},\"dir\":{},\"machine\":null,\"exit\":3,\"durationMs\":0,\"status\":\"rejected\"}}",
@@ -433,6 +522,14 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
             p.why = "vpn-large".into();
         }
     }
+    // K36 Q72: an automatic job never takes the host while a worker is up: queue 0 = exit 4, too big for vpn = exit 1.
+    const VPN_BIG: &str = "too big to send over vpn (run.vpnMaxMB), not run";
+    if auto && p.why == "all-busy" && ctx.qmin() == 0 {
+        die(4, "queue disabled");
+    }
+    if auto && p.why == "vpn-large" {
+        die(1, VPN_BIG);
+    }
     let mut qat = None;
     if p.why == "all-busy" && ctx.qmin() != 0 {
         // R85: wait for a slot instead of the host
@@ -460,10 +557,16 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
                     ctx.unlock(&p.slot, me());
                     (p.idx, p.why) = (None, "vpn-large".into());
                     p.slot.clear();
+                    if auto {
+                        die(1, VPN_BIG);
+                    }
                 }
             }
             Err((4, at)) => {
                 ctx.qexpired("run", &label, &cmdline, &qn, &job, at);
+                if auto {
+                    eprintln!("sidekick: queue expired");
+                }
                 exit(4);
             }
             Err((_, at)) => {
@@ -515,7 +618,7 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
             .status()
             .is_ok_and(|s| s.success())
         {
-            let mut r = cap(capped, "rsync");
+            let mut r = cap(capped.then_some(120), "rsync");
             r.args(["-a", "--delete"])
                 .args(&ex)
                 .arg("-e")
@@ -540,6 +643,14 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
             // R115: a failed send leaves no copy behind
             ctx.unlock(&p.slot, me());
             clean(&rp);
+            if auto {
+                die(
+                    1,
+                    &format!(
+                        "sync failed to {machine}, not run (automatic jobs never fall back to this Mac while a worker is up)"
+                    ),
+                );
+            }
             (machine, p.idx) = ("host".into(), None);
             p.slot.clear();
             if capped && (x == 124 || x == 142) {
@@ -592,6 +703,9 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
             t0 - at
         );
     }
+    if auto {
+        start += ",\"auto\":true";
+    }
     ctx.rec(&format!("{start}}}"));
     // BSD §2: the app needs startedAt; slot: TRD U63
     let running = format!(
@@ -616,12 +730,16 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
             // U98: the job writes its pid next to the run folder (not in it, so it is never pulled), then becomes the command.
             let words: Vec<String> = argv.iter().map(|a| sq(a)).collect();
             let remote = format!(
-                "{} cd ~/{rp} && {REMOTE_ENV} caffeinate -i /bin/sh -c 'echo $$ > \"$0\"; exec \"$@\"' ~/{rp}.pid {}",
+                "{} cd ~/{rp} && {REMOTE_ENV} SIDEKICK_JOB={job} caffeinate -i /bin/sh -c 'echo $$ > \"$0\"; exec \"$@\"' ~/{rp}.pid {}",
                 ctx.wput(&machine),
                 words.join(" ")
             );
             let mut s = Command::new("ssh");
-            s.arg("-n").args(c.opts()).arg(&c.host).arg(remote);
+            s.arg("-n")
+                .args(c.opts())
+                .arg(&c.host)
+                .arg(remote)
+                .env_remove("SIDEKICK_AUTO_REAL");
             // R115 Q65: run stopped while the job runs = stop it on the worker first (it and its direct children).
             // shortcut: grandchildren of the job are not followed; a process group needs setsid (not on macOS).
             let jobstop = || {
@@ -657,8 +775,18 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
             }
         }
         _ => {
-            let mut c = Command::new(&argv[0]);
-            c.args(&argv[1..]).current_dir(&srcp).env("PWD", &src);
+            // U119: SIDEKICK_JOB stops a shim inside the job from sending it again; an automatic job runs the real program.
+            let prog = if auto && !areal.is_empty() {
+                &areal
+            } else {
+                &argv[0]
+            };
+            let mut c = Command::new(prog);
+            c.args(&argv[1..])
+                .current_dir(&srcp)
+                .env("PWD", &src)
+                .env("SIDEKICK_JOB", &job)
+                .env_remove("SIDEKICK_AUTO_REAL");
             rc = bgw(c, Some(&log), false, &|| {});
             st = if rc == 0 { "ok" } else { "failed" };
         }
@@ -675,4 +803,26 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
     ));
     j.finish(true);
     rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pruned;
+
+    #[test]
+    fn prune_keeps_2000_lines_and_the_last_8_days() {
+        let line = |i: usize, d: &str| format!(r#"{{"id":"p{i}","ts":"{d}T10:00:00+07:00"}}"#);
+        let mut s: String = (0..10).map(|i| line(i, "2026-12-15") + "\n").collect();
+        // the day is the first "ts" that starts a date: q is recent, r is old
+        s += "{\"id\":\"q\",\"ts\":\"x\",\"y\":{\"ts\":\"2026-12-15\"}}\n";
+        s += "{\"id\":\"r\",\"ts\":\"2026-01-01\",\"y\":{\"ts\":\"2026-12-15\"}}\n";
+        s += &(12..3000)
+            .map(|i| line(i, "2026-01-01") + "\n")
+            .collect::<String>();
+        let out = pruned(&s, "2026-12-12");
+        let ids: Vec<&str> = out.lines().map(|l| &l[7..l.find("\",").unwrap()]).collect();
+        assert_eq!(ids.len(), 11 + 2000);
+        assert_eq!(&ids[9..12], ["p9", "q", "p1000"]);
+        assert_eq!(ids.last(), Some(&"p2999"));
+    }
 }

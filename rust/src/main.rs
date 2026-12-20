@@ -1,4 +1,4 @@
-//! sidekick v1 (Rust): the core CLI of Sidekick 1.3.6 — run, claim, release, switch, check, status.
+//! sidekick v1 (Rust): the core CLI of Sidekick 1.4.5 — run, claim, release, switch, check, status.
 //! Behavior follows the bash original (`cli/sidekick`); see DECISIONS.md for where it differs.
 use std::process::exit;
 use std::sync::LazyLock;
