@@ -122,6 +122,7 @@ fn cksum(s: &str) -> String {
 /// v1.4 U113: the filtered board copy rides the status ssh only when it changed; false removes it.
 fn bput(ctx: &Ctx, n: &str, bq: &str, bs: &str) -> String {
     if ctx.conf.get("board.toWorkers").as_deref() == Some("false") {
+        let _ = fs::remove_file(ctx.st.join("board-sent").join(n));
         return "rm -f ~/.sidekick/board.json 2>/dev/null;".into();
     }
     if bq.is_empty() {

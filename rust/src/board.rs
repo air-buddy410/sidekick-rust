@@ -1,10 +1,10 @@
 //! `board [--json]` and board actions, plus the hidden `board-adaptor <source>` child (BSD §6.4, §8.5).
 use crate::node::{Ctx, entries, json_file};
-use crate::{day0, die, iso, iso_epoch, now_ms, now_s, qnow, sql_json, truthy};
+use crate::{day0, die, iso, iso_epoch, now_s, qnow, sql_json, truthy};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1948,6 +1948,37 @@ fn val_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
+fn private_file(path: &Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .ok()
+}
+
+/// SIGTERM the adaptor's group, wait briefly, then SIGKILL the group and reap.
+fn stop_group(child: &mut std::process::Child, pid: u32) {
+    // SAFETY: negative pid signals the process group started for this adaptor.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGTERM);
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(200) {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    // SAFETY: kill remaining group members, including grandchildren still ignoring SIGTERM.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
 struct SourceDoc {
     name: String,
     ok: bool,
@@ -1960,9 +1991,9 @@ fn run_adaptors(to_raw: &str, to_secs: f64) -> Vec<SourceDoc> {
     let tmp = std::env::temp_dir().join(format!(
         "sidekick-board-{}-{}",
         std::process::id(),
-        now_ms()
+        uuid::Uuid::new_v4()
     ));
-    let _ = std::fs::create_dir_all(&tmp);
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&tmp);
     struct Job {
         child: Option<std::process::Child>,
         pid: u32,
@@ -1975,8 +2006,8 @@ fn run_adaptors(to_raw: &str, to_secs: f64) -> Vec<SourceDoc> {
     for name in BOARD_SRCS {
         let out = tmp.join(format!("{name}.out"));
         let err = tmp.join(format!("{name}.err"));
-        let of = std::fs::File::create(&out).ok();
-        let ef = std::fs::File::create(&err).ok();
+        let of = private_file(&out);
+        let ef = private_file(&err);
         let child = match (of, ef) {
             (Some(of), Some(ef)) => Command::new(&exe)
                 .args(["board-adaptor", name])
@@ -2042,11 +2073,7 @@ fn run_adaptors(to_raw: &str, to_secs: f64) -> Vec<SourceDoc> {
                     continue;
                 }
                 if let Some(c) = j.child.as_mut() {
-                    // SAFETY: kill(2) with a negative pid signals the process group started for this adaptor.
-                    unsafe {
-                        libc::kill(-(j.pid as i32), libc::SIGTERM);
-                    }
-                    let _ = c.wait();
+                    stop_group(c, j.pid);
                 }
                 j.rc = Some(124);
                 j.timed_out = true;
@@ -2062,8 +2089,7 @@ fn run_adaptors(to_raw: &str, to_secs: f64) -> Vec<SourceDoc> {
             Some(r) => r,
             None => {
                 if let Some(c) = j.child.as_mut() {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    stop_group(c, j.pid);
                 }
                 124
             }

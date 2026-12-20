@@ -2,7 +2,7 @@
 //! Behavior follows the bash original (`cli/sidekick`); see DECISIONS.md for where it differs.
 use std::process::exit;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod app;
@@ -360,6 +360,117 @@ pub fn alive(pid: i64) -> bool {
 pub fn term(pid: u32) {
     // SAFETY: sends SIGTERM to a child we spawned; no memory is touched.
     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+}
+
+static GOT_SIG: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_sig(sig: libc::c_int) {
+    GOT_SIG.store(sig, Ordering::SeqCst);
+}
+
+/// A terminal set to no-echo for one secret line; Drop restores the flags and signal handlers.
+struct QuietTty {
+    restore: Option<libc::termios>,
+    old: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl QuietTty {
+    fn new(tty: bool) -> Self {
+        let mut restore = None;
+        let mut old = Vec::new();
+        if tty {
+            GOT_SIG.store(0, Ordering::SeqCst);
+            // SAFETY: zeroed termios is a valid POD value for tcgetattr.
+            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: orig is a valid out pointer for tcgetattr on fd 0.
+            if unsafe { libc::tcgetattr(0, &mut orig) } == 0 {
+                let mut quiet = orig;
+                quiet.c_lflag &= !libc::ECHO;
+                // SAFETY: quiet is an initialized termios for fd 0.
+                if unsafe { libc::tcsetattr(0, libc::TCSANOW, &quiet) } == 0 {
+                    restore = Some(orig);
+                }
+            }
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: zeroed sigaction plus the handler/mask fields is valid; sigaction fills prev.
+                unsafe {
+                    let mut act: libc::sigaction = std::mem::zeroed();
+                    act.sa_sigaction = note_sig as *const () as libc::sighandler_t;
+                    libc::sigemptyset(&mut act.sa_mask);
+                    act.sa_flags = 0;
+                    let mut prev: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, &act, &mut prev) == 0 {
+                        old.push((sig, prev));
+                    }
+                }
+            }
+        }
+        Self { restore, old }
+    }
+}
+
+impl Drop for QuietTty {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.restore {
+            // SAFETY: orig came from tcgetattr on fd 0.
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, orig);
+            }
+        }
+        for (sig, act) in &self.old {
+            // SAFETY: act was returned by sigaction for sig.
+            unsafe {
+                libc::sigaction(*sig, act, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// One line from stdin, without echo on a terminal, restored on EOF, error or SIGINT/TERM/HUP.
+pub fn read_secret_line(prompt: &str) -> String {
+    use std::io::Write;
+    // SAFETY: isatty only reads the descriptor's terminal flag.
+    let tty = unsafe { libc::isatty(0) } == 1;
+    let guard = QuietTty::new(tty);
+    if tty {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+    }
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        // SAFETY: reads one byte into a valid buffer from fd 0.
+        let n = unsafe { libc::read(0, b.as_mut_ptr().cast(), 1) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                if GOT_SIG.load(Ordering::SeqCst) != 0 {
+                    break;
+                }
+                continue;
+            }
+            break;
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+        line.push(b[0]);
+    }
+    let sig = GOT_SIG.swap(0, Ordering::SeqCst);
+    drop(guard);
+    if tty {
+        eprintln!();
+    }
+    if sig != 0 {
+        // SAFETY: Drop restored the previous disposition; raising it ends the process as the shell expects.
+        unsafe {
+            libc::raise(sig);
+        }
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 /// `[ -w <path> ]`.

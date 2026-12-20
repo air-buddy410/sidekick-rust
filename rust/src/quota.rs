@@ -3,7 +3,7 @@
 use crate::node::{Ctx, conf_paths};
 use crate::{die, iso, iso_epoch, qnow, truthy};
 use serde_json::{Map, Value};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
@@ -68,19 +68,7 @@ fn scalar_text(v: Option<&Value>) -> String {
 }
 
 fn read_key_line(prompt: &str) -> String {
-    // SAFETY: isatty only reads the descriptor's terminal flag.
-    let tty = unsafe { libc::isatty(0) } == 1;
-    if tty {
-        eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
-    }
-    let mut s = String::new();
-    let _ = std::io::stdin().read_to_string(&mut s);
-    let line = s.split('\n').next().unwrap_or("").to_string();
-    if tty {
-        eprintln!();
-    }
-    line
+    crate::read_secret_line(prompt)
 }
 
 fn security_present(service: &str, account: Option<&str>) -> bool {

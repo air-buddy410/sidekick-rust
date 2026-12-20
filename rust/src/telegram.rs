@@ -2,7 +2,7 @@
 use crate::node::{Ctx, conf_paths};
 use crate::{config::save_valid, die};
 use serde_json::Value;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::process::{Command, Stdio};
 
 const KC: &str = "io.github.sidekick";
@@ -90,17 +90,9 @@ fn kc_put(tok: &str) -> bool {
     c.wait().is_ok_and(|s| s.success())
 }
 
-/// One line from stdin; a terminal gets the prompt on stderr first.
+/// One line from stdin; a terminal gets the prompt on stderr first and no echo.
 fn read_secret(prompt: &str) -> String {
-    // SAFETY: isatty only reads the descriptor's terminal flag.
-    let tty = unsafe { libc::isatty(0) } == 1;
-    if tty {
-        eprint!("{prompt}");
-        let _ = std::io::stderr().flush();
-    }
-    let mut s = String::new();
-    let _ = std::io::stdin().read_to_string(&mut s);
-    s.split('\n').next().unwrap_or("").to_string()
+    crate::read_secret_line(prompt)
 }
 
 fn json_text(v: Option<&Value>) -> String {

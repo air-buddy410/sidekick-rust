@@ -109,7 +109,9 @@ The five data/operations commands of bash 1.4.5 are ported with the same output,
 - `board [--json]` and `board answer|resume|close <id> [--json]`: the nine sources (sidekick, hermes-kanban,
   orca, hermes-chat, claude-code, omp, codex, opencode, antigravity) run as hidden `sidekick board-adaptor
   <source>` children in their own process group with one shared timeout (`SIDEKICK_BOARD_TIMEOUT`, default 5 s;
-  a hung source is killed and reported `timed out after <n> s`). SQLite is read with `sqlite3 -json` and the
+  a hung source gets SIGTERM, then after 200 ms SIGKILL to its whole group and is reaped, reported
+  `timed out after <n> s`). Its temp folder is unique mode 0700 and adaptor output files are 0600 from creation
+  (SATURN C1 #2/#3). SQLite is read with `sqlite3 -json` and the
   same `mode=ro` / 0.2 s retry / `immutable=1` fallback as bash `sq`. JSON filtering, dedup, silence check,
   exclusions, sorting, machine summary from `status --json`, host `sessions` hints, actions (`hermes kanban`
   argv, `actions.jsonl` mode 600) and `board.bots` chat links follow the bash jq program. Board needs no `jq`
@@ -129,10 +131,13 @@ The five data/operations commands of bash 1.4.5 are ported with the same output,
   Rust. Host busy and the `--auto` load check use `bash -c` for `sysctl` so exported test functions work.
 - `telegram set|link|test`: token/chat from stdin to `security -i` and `config set`, `getMe`/`getUpdates`/
   `sendMessage` through `curl -K -` with the token only on stdin, private-chat selection, `telegram.lang` test
-  text and one temp file removed afterwards.
+  text and one temp file removed afterwards. `telegram set` and `quota set openrouter` read one line without
+  echo on a tty (termios ECHO off, restored on EOF, error and INT/TERM/HUP by a Drop guard), stop at the
+  newline instead of waiting for EOF, and keep piped stdin working (SATURN C1 #1).
 - `status` carries the v1.4 U113 board copy (`bput`): when `state/board-worker.json` changed (cksum) it is
   written to the worker as `~/.sidekick/board.json` (mode 600, folder 700) in the metrics ssh and
-  `state/board-sent/<worker>` marks the acknowledgement; `board.toWorkers: false` removes the worker copy.
+  `state/board-sent/<worker>` marks the acknowledgement; `board.toWorkers: false` removes the worker copy
+  and its local sent mark (SATURN C1 #4), so turning it back on resends.
   The allow-list builder of `state/board-worker.json` lives in bash `watch`, which stays out of Rust v1.
 
 Version compare (`vcmp`) ports macOS `sort -V` (FreeBSD sort `vsort.c` vcmp): digit runs numerically, non-digit
@@ -153,4 +158,5 @@ bash only when the two disagree.
 - `dataFreeBytes` is `null` when dataRoot is on the root volume (`/` never prefixes `<dataRoot>/` as `//`).
 - `watch` is not ported, so the filtered `state/board-worker.json` writer and the watch-driven parts of
   `usage`/`quota`/`clean` (`board.json` snapshots, automatic quota/clean runs, Telegram notices) stay with
-  the bash CLI until watch lands.
+  the bash CLI until watch lands. SATURN C1 risks #5-#7 (Mole/symlink fail-closed, clean `--auto` cooldown
+  in watch, board-worker allow-list/cap in watch) remain before cutover.
