@@ -1,5 +1,6 @@
 //! SATURN 2026-12-20 wave C2a blockers: `update --check` without an app uses the bash-compatible 1.4.5,
-//! and `mcp` answers -32700 to a non-UTF-8 line, then keeps serving.
+//! `mcp` answers -32700 to a non-JSON line (lossy UTF-8 like jq), then keeps serving, and a valid request
+//! with an invalid byte inside a string is still answered under its own id.
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -108,5 +109,29 @@ fn mcp_invalid_utf8_line_answers_parse_error_and_continues() {
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
         "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}\n{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{}}\n"
+    );
+}
+
+#[test]
+fn mcp_invalid_byte_in_string_answers_under_its_id() {
+    let mut c = Command::new(BIN)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\",\"x\":\"\xff\"}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\"}\n",
+        )
+        .unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}\n"
     );
 }

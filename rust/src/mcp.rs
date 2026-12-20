@@ -297,9 +297,7 @@ pub fn mcp(_args: &[String]) -> i32 {
         if buf.is_empty() {
             continue;
         }
-        let parsed = std::str::from_utf8(&buf)
-            .map_err(|_| ())
-            .and_then(|line| serde_json::from_str::<Value>(line).map_err(|_| ()));
+        let parsed = serde_json::from_str::<Value>(&String::from_utf8_lossy(&buf)).map_err(|_| ());
         let req = match parsed {
             Ok(v) if v.is_object() => v,
             _ => {
