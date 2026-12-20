@@ -105,6 +105,12 @@ Version compare (`vcmp`) ports macOS `sort -V` (FreeBSD sort `vsort.c` vcmp): di
 runs by its `cmp_chars` order, byte order on ties. `tools sync` streams the ssh fixes like bash, and `stats`
 `longest` takes the last job on equal durations (jq `max_by`).
 
+`doctor` "port N" (SATURN N1, approved by Rex 2026-12-20): bash 1.4.5 tests `[ kv port$p = 1 ]` and then checks
+`$?` of the `if`, so over cable/LAN the row is always `ok` and over vpn (no Tailscale address) always FAIL. Rust
+reports the real `nc` result from the worker (`port$p=1`), so a closed forwarded port shows as FAIL on cable and
+LAN too. Kept on purpose: a diagnostic that is right beats one that copies a `$?` bug; exit code differs from
+bash only when the two disagree.
+
 ## Known gaps (from bash, kept)
 
 - Two runs clearing the same stale lock at once can both win (bash `shortcut:`; needs a crashed run first).
