@@ -2,12 +2,14 @@
 //! fake dscl and fake sidekick CLI on 127.0.0.1 with a free port. No real dscl, Keychain, LaunchAgent,
 //! config or outside network is touched.
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +18,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_sidekick");
 const FAKE_DSCL: &str = r#"#!/bin/bash
 printf '%s\n' "$*" >> "$DS_ROOT/dscl.log"
 cat > "$DS_ROOT/dscl.got"
+if [ -f "$DS_ROOT/dscl.sleep" ]; then sleep "$(cat "$DS_ROOT/dscl.sleep")"; fi
 if [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; then echo tty >> "$DS_ROOT/dscl.log"; fi
 if [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ]; then echo own-pgroup >> "$DS_ROOT/dscl.log"; fi
 if cmp -s "$DS_ROOT/dscl.got" "$DS_ROOT/dscl.want"; then exit 0; fi
@@ -48,11 +51,45 @@ exit 2
 "#;
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Stay below the OS ephemeral range so a client socket cannot steal a reserved test port
+    // between this probe and web-serve binding it.
+    static NEXT: Mutex<u16> = Mutex::new(0);
+    let mut slot = NEXT.lock().unwrap();
+    if *slot == 0 {
+        *slot = 20000 + (std::process::id() as u16 % 10000) * 2;
+    }
+    loop {
+        let port = *slot;
+        *slot = if port >= 40000 { 20000 } else { port + 1 };
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// One short request to `/`; true only when this Env's own web-serve answers with its index.
+fn probe_index(port: u16, want: &[u8]) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(100)) else {
+        return false;
+    };
+    if s.set_read_timeout(Some(Duration::from_millis(500)))
+        .is_err()
+    {
+        return false;
+    }
+    let raw = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if s.write_all(raw.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if s.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    buf[pos + 4..] == *want
 }
 
 fn now() -> i64 {
@@ -72,7 +109,7 @@ struct Env {
     index: PathBuf,
     cli: PathBuf,
     cli_dir: PathBuf,
-    port: u16,
+    port: Cell<u16>,
 }
 
 impl Env {
@@ -86,7 +123,10 @@ impl Env {
         let index = root.join("index.html");
         fs::write(
             &index,
-            "<!doctype html>\n<title>sidekick test</title>\n<p>page</p>\n",
+            format!(
+                "<!doctype html>\n<title>sidekick test</title>\n<p>page {}</p>\n",
+                root.display()
+            ),
         )
         .unwrap();
         let dscl = root.join("fake-dscl");
@@ -101,7 +141,7 @@ impl Env {
             index,
             cli,
             cli_dir: root.join("cli"),
-            port: free_port(),
+            port: Cell::new(free_port()),
             root,
         }
     }
@@ -111,54 +151,77 @@ impl Env {
     }
 
     fn start_with(&self, idle: &str, user: Option<&str>) -> Srv {
-        let port = self.port.to_string();
+        let index_bytes = fs::read(&self.index).unwrap();
+        let err_path = self.root.join("server.err");
         let state = self.state.to_string_lossy().into_owned();
         let cli = self.cli.to_string_lossy().into_owned();
         let index = self.index.to_string_lossy().into_owned();
-        let mut c = Command::new(BIN);
-        c.args(["web-serve", &port, &state, &cli, &index])
-            .env("SIDEKICK_DSCL", self.root.join("fake-dscl"))
-            .env("SIDEKICK_WEB_IDLE", idle)
-            .env("DS_ROOT", &self.root)
-            .env("CLI_DIR", &self.cli_dir)
-            .env("HOME", self.root.join("home"))
-            .env("SIDEKICK_CONFIG", self.root.join("absent-config.json"))
-            .env("SIDEKICK_HOME", self.root.join("absent-home"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match user {
-            Some(u) => {
-                c.env("SIDEKICK_WEB_USER", u);
+        let mut last_err = String::new();
+        for attempt in 0..10 {
+            let port = if attempt == 0 {
+                self.port.get()
+            } else {
+                let p = free_port();
+                self.port.set(p);
+                p
+            };
+            let port_s = port.to_string();
+            let mut c = Command::new(BIN);
+            c.args(["web-serve", &port_s, &state, &cli, &index])
+                .env("SIDEKICK_DSCL", self.root.join("fake-dscl"))
+                .env("SIDEKICK_WEB_IDLE", idle)
+                .env("DS_ROOT", &self.root)
+                .env("CLI_DIR", &self.cli_dir)
+                .env("HOME", self.root.join("home"))
+                .env("SIDEKICK_CONFIG", self.root.join("absent-config.json"))
+                .env("SIDEKICK_HOME", self.root.join("absent-home"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&err_path).unwrap());
+            match user {
+                Some(u) => {
+                    c.env("SIDEKICK_WEB_USER", u);
+                }
+                None => {
+                    c.env_remove("SIDEKICK_WEB_USER");
+                }
             }
-            None => {
-                c.env_remove("SIDEKICK_WEB_USER");
+            let mut child = c.spawn().expect("spawn sidekick web-serve");
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(Some(st)) = child.try_wait() {
+                    last_err = format!(
+                        "web-serve exited before listening on 127.0.0.1:{port}: {st}: {}",
+                        fs::read_to_string(&err_path).unwrap_or_default()
+                    );
+                    break;
+                }
+                if probe_index(port, &index_bytes) {
+                    return Srv { child, port };
+                }
+                if Instant::now() >= end {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "web-serve did not listen on 127.0.0.1:{port}: {}",
+                        fs::read_to_string(&err_path).unwrap_or_default()
+                    );
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if !last_err.contains("Address already in use") {
+                panic!("{last_err}");
             }
         }
-        let mut child = c.spawn().expect("spawn sidekick web-serve");
-        let end = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(Some(st)) = child.try_wait() {
-                panic!("web-serve exited before listening: {st}");
-            }
-            let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-                return Srv {
-                    child,
-                    port: self.port,
-                };
-            }
-            if Instant::now() >= end {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("web-serve did not listen on 127.0.0.1:{}", self.port);
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        panic!("web-serve could not bind a free port: {last_err}");
     }
 
     fn dscl_want(&self, pw: &str) {
         fs::write(self.root.join("dscl.want"), format!("{pw}\n")).unwrap();
+    }
+
+    fn dscl_sleep(&self, secs: &str) {
+        fs::write(self.root.join("dscl.sleep"), format!("{secs}\n")).unwrap();
     }
 
     fn dscl_log(&self) -> String {
@@ -332,12 +395,39 @@ fn request(
     }
     s.flush().unwrap();
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).unwrap();
+    if let Err(e) = s.read_to_end(&mut buf) {
+        panic!("read {method} {path} ({} bytes so far): {e}", buf.len());
+    }
     parse_response(&buf)
 }
 
 fn get(port: u16, path: &str, headers: &[(&str, &str)]) -> Resp {
     request(port, "GET", path, headers, None)
+}
+
+fn send_raw(port: u16, raw: &[u8], shutdown_write: bool) -> Resp {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .unwrap_or_else(|e| panic!("connect 127.0.0.1:{port}: {e}"));
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(raw).unwrap();
+    s.flush().unwrap();
+    if shutdown_write {
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match s.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset && !buf.is_empty() => {
+                break;
+            }
+            Err(e) => panic!("read after raw request: {e}"),
+        }
+    }
+    parse_response(&buf)
 }
 
 fn post(port: u16, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
@@ -1524,6 +1614,154 @@ fn session_idle_zero_expires_and_os_user_is_the_default() {
         env2.dscl_log()
     );
     drop(srv2);
+}
+
+#[test]
+fn parallel_failed_logins_are_serialized_and_lock_after_five() {
+    let env = Env::new("loginrace");
+    let srv = env.start();
+    let p = srv.port;
+    env.dscl_want("pw");
+    env.dscl_sleep("0.2");
+    let origin = format!("http://127.0.0.1:{p}");
+    let host = format!("127.0.0.1:{p}");
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let origin = origin.clone();
+        let host = host.clone();
+        handles.push(thread::spawn(move || {
+            login_post(p, &origin, &host, "tester", "wrong")
+        }));
+    }
+    let statuses: Vec<u16> = handles
+        .into_iter()
+        .map(|h| h.join().unwrap().status)
+        .collect();
+    let wrong = statuses.iter().filter(|s| **s == 401).count();
+    let locked = statuses.iter().filter(|s| **s == 429).count();
+    assert!(wrong <= 5, "{statuses:?}");
+    assert_eq!(wrong + locked, 8, "{statuses:?}");
+    let fails = fs::read_to_string(env.state.join("watch/login-fails")).unwrap();
+    assert_eq!(fails.lines().count(), wrong, "{fails}");
+    assert!(fails.lines().count() <= 5, "{fails}");
+    assert_eq!(env.dscl_calls(), wrong);
+    let r = login_post(p, &origin, &host, "tester", "pw");
+    assert_eq!(r.status, 429);
+    assert_eq!(r.text(), r#"{"error":"locked"}"#);
+    assert!(r.header("retry-after").is_some());
+    drop(srv);
+}
+
+#[test]
+fn strict_body_framing_and_content_length_required() {
+    let env = Env::new("framing");
+    let srv = env.start();
+    let p = srv.port;
+    env.dscl_want("pw");
+    let origin = format!("http://127.0.0.1:{p}");
+    let host = format!("127.0.0.1:{p}");
+    let short_body = login_json("tester", "pw");
+    let head = |extra: &str| {
+        format!(
+            "POST /login HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: owner@example.com\r\nOrigin: {origin}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\n\r\n"
+        )
+    };
+
+    // Content-Length says 9000 but only a short body arrives before EOF.
+    let raw = format!("{}{}", head("Content-Length: 9000\r\n"), short_body);
+    let r = send_raw(p, raw.as_bytes(), true);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.text(), r#"{"error":"body"}"#);
+    r.assert_security_headers();
+
+    // Content-Length 9000 and no body at all; the reply must not wait for 9000 bytes.
+    let r = send_raw(p, head("Content-Length: 9000\r\n").as_bytes(), false);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.text(), r#"{"error":"body"}"#);
+
+    // No Content-Length on a POST body is refused rather than guessed.
+    let raw = format!("{}{}", head(""), short_body);
+    let r = send_raw(p, raw.as_bytes(), true);
+    assert_eq!(r.status, 400);
+    assert_eq!(r.text(), r#"{"error":"body"}"#);
+
+    for cl in ["-1", "abc", "12x", ""] {
+        let raw = format!(
+            "{}{}",
+            head(&format!("Content-Length: {cl}\r\n")),
+            short_body
+        );
+        let r = send_raw(p, raw.as_bytes(), true);
+        assert_eq!(r.status, 400, "Content-Length {cl:?}");
+        assert_eq!(r.text(), r#"{"error":"body"}"#, "Content-Length {cl:?}");
+    }
+    assert_eq!(env.dscl_calls(), 0, "framing errors must not reach dscl");
+
+    // A correct Content-Length and body still succeeds.
+    let r = login_post(p, &origin, &host, "tester", "pw");
+    assert_eq!(r.status, 204);
+    assert_eq!(env.dscl_calls(), 1);
+
+    // A valid JSON body of 8193 bytes is refused before dscl.
+    let mut big = short_body.clone().into_bytes();
+    big.resize(8193, b' ');
+    let r = post(
+        p,
+        "/login",
+        &[
+            ("Tailscale-User-Login", "owner@example.com"),
+            ("Origin", &origin),
+            ("Host", &host),
+            ("Content-Type", "application/json"),
+        ],
+        &big,
+    );
+    assert_eq!(r.status, 400);
+    assert_eq!(r.text(), r#"{"error":"body"}"#);
+    assert_eq!(env.dscl_calls(), 1);
+    drop(srv);
+}
+
+#[test]
+fn head_size_limit_is_enforced_before_terminator_and_parsing() {
+    let env = Env::new("headlimit");
+    let srv = env.start();
+    let p = srv.port;
+
+    let r = get(p, "/session", &[("X-Pad", "small")]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), r#"{"user":null}"#);
+
+    let head_of_len = |total: usize| -> Vec<u8> {
+        let prefix = format!("GET /session HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nX-Pad: ");
+        let suffix = "\r\n\r\n";
+        let pad = total - prefix.len() - suffix.len();
+        let mut raw = prefix.into_bytes();
+        raw.resize(raw.len() + pad, b'a');
+        raw.extend_from_slice(suffix.as_bytes());
+        assert_eq!(raw.len(), total);
+        raw
+    };
+
+    let r = send_raw(p, &head_of_len(65535), false);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), r#"{"user":null}"#);
+
+    for total in [65536, 65537] {
+        let r = send_raw(p, &head_of_len(total), false);
+        assert_eq!(r.status, 431, "head {total}");
+        assert_eq!(r.text(), r#"{"error":"head"}"#, "head {total}");
+        r.assert_security_headers();
+    }
+
+    let huge = format!(
+        "GET /session HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nX-Pad: {}\r\n\r\n",
+        "a".repeat(65536)
+    );
+    let r = send_raw(p, huge.as_bytes(), false);
+    assert_eq!(r.status, 431);
+    assert_eq!(r.text(), r#"{"error":"head"}"#);
+    drop(srv);
 }
 
 #[test]

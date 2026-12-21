@@ -18,6 +18,8 @@ use uuid::Uuid;
 const WINDOW: i64 = 15 * 60;
 const LIMIT: usize = 5;
 const ABS: i64 = 12 * 3600;
+const BODY_MAX: usize = 8192;
+const HEAD_MAX: usize = 64 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -176,6 +178,7 @@ struct Server {
     sessions: Mutex<HashMap<String, Session>>,
     files: Mutex<()>,
     act: Mutex<()>,
+    login: Mutex<()>,
 }
 
 fn tailnet(req: &Req) -> String {
@@ -263,7 +266,7 @@ fn json_body(req: &Req) -> Option<Map<String, Value>> {
     if !ct.starts_with("application/json") {
         return None;
     }
-    if req.body.len() > 8192 {
+    if req.body.len() > BODY_MAX {
         return None;
     }
     match serde_json::from_slice::<Value>(&req.body).ok()? {
@@ -466,6 +469,7 @@ impl Server {
             Err(r) => return r,
         };
         let who = tailnet(req);
+        let _login = lock(&self.login);
         let wait = self.locked_for();
         if wait > 0 {
             self.log_action(
@@ -688,28 +692,36 @@ impl Server {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Req> {
+fn read_request(stream: &mut TcpStream) -> Result<Req, Reply> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if i + 4 >= HEAD_MAX {
+                return Err(Reply::json(431, &err("head")));
+            }
             break i;
         }
-        if buf.len() > 64 * 1024 {
-            return None;
+        if buf.len() >= HEAD_MAX {
+            return Err(Reply::json(431, &err("head")));
         }
-        let n = stream.read(&mut tmp).ok()?;
-        if n == 0 {
-            return None;
-        }
+        let n = match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => return Err(Reply::json(400, &err("head"))),
+            Ok(n) => n,
+        };
         buf.extend_from_slice(&tmp[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..head_end]);
     let mut lines = head.split("\r\n");
-    let mut first = lines.next()?.split_whitespace();
-    let method = first.next()?.to_string();
-    let target = first.next()?;
+    let Some(first_line) = lines.next() else {
+        return Err(Reply::json(400, &err("head")));
+    };
+    let mut first = first_line.split_whitespace();
+    let (Some(method), Some(target)) = (first.next(), first.next()) else {
+        return Err(Reply::json(400, &err("head")));
+    };
+    let method = method.to_string();
     let path = target
         .split(['?', '#'])
         .next()
@@ -721,27 +733,42 @@ fn read_request(stream: &mut TcpStream) -> Option<Req> {
             headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
-    let cl = headers
+    let cl_headers: Vec<&str> = headers
         .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let want = cl.min(1024 * 1024);
+        .filter(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.trim())
+        .collect();
+    let cl = match cl_headers.as_slice() {
+        [] => None,
+        [v] if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => match v.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => return Err(Reply::json(400, &err("body"))),
+        },
+        _ => return Err(Reply::json(400, &err("body"))),
+    };
+    let want = match cl {
+        Some(n) if n > BODY_MAX => return Err(Reply::json(400, &err("body"))),
+        Some(n) => n,
+        None if method == "POST" => {
+            return Err(Reply::json(400, &err("body")));
+        }
+        None => 0,
+    };
     let mut body = buf[head_end + 4..].to_vec();
     if body.len() > want {
         body.truncate(want);
     }
     while body.len() < want {
         let n = match stream.read(&mut tmp) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => return Err(Reply::json(400, &err("body"))),
             Ok(n) => n,
         };
         body.extend_from_slice(&tmp[..n]);
+        if body.len() > want {
+            body.truncate(want);
+        }
     }
-    if body.len() > want {
-        body.truncate(want);
-    }
-    Some(Req {
+    Ok(Req {
         method,
         path,
         headers,
@@ -760,6 +787,7 @@ fn reason(code: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -847,6 +875,7 @@ pub fn serve(args: &[String]) -> i32 {
         sessions: Mutex::new(HashMap::new()),
         files: Mutex::new(()),
         act: Mutex::new(()),
+        login: Mutex::new(()),
     });
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
@@ -855,9 +884,21 @@ pub fn serve(args: &[String]) -> i32 {
         let srv = Arc::clone(&srv);
         std::thread::spawn(move || {
             let mut stream = stream;
-            if let Some(req) = read_request(&mut stream) {
-                let reply = srv.handle(&req);
-                let _ = write_reply(&mut stream, &reply);
+            let reply = match read_request(&mut stream) {
+                Ok(req) => srv.handle(&req),
+                Err(reply) => reply,
+            };
+            let _ = write_reply(&mut stream, &reply);
+            // Send FIN, then drain briefly so unread request bytes do not turn close() into a RST.
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut sink = [0u8; 4096];
+            let mut drained = 0usize;
+            while drained < 64 * 1024 {
+                match stream.read(&mut sink) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
             }
         });
     }

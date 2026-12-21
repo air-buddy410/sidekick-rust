@@ -304,6 +304,16 @@ state files and log lines as `rust/web/server.rb` (the behavior reference):
   (`Connection: close`), `Content-Length` bodies and cookies as curl/browsers send them (no keep-alive or
   chunked bodies); dscl runs under `setsid()` (own process group and no controlling terminal); random
   tokens are two UUIDv4 hex strings (64 lowercase hex); the server exits 0 on INT/TERM like `server.rb`.
+- Deliberate differences (security fixes, not in `server.rb`): one `login` mutex serializes every `POST
+  /login` from lock check through dscl and fail/session recording (the Ruby reference has a race where
+  parallel failures all pass the lock check; slow dscl runs inside the mutex, so at most 5 failures are
+  recorded and later parallel attempts get 429 + `Retry-After`). The request parser enforces framing: the
+  head (request line + headers + terminator) must stay below 64 KiB (431 `{"error":"head"}`, checked
+  before parsing); a POST requires a valid non-negative `Content-Length` (400
+  `{"error":"body"}` instead of guessing), declared length above 8192 is rejected without waiting for the
+  body, and the body must arrive in full (EOF/error/read timeout before `Content-Length` bytes is 400
+  `{"error":"body"}`). Normal routes and replies are unchanged. After each reply the server sends FIN and
+  drains briefly so closing with unread request bytes cannot turn into a RST over the reply.
 
 - Harness flake (bash 1.4.5 test, not edited): `tests/compat/cli.sh:1460` forces the digest prefix with
   `sed -i '' 's/^./0/' SHA256SUMS`; when the zip's sha256 already starts with `0` (1/16, e.g. `01cc0b91`)
