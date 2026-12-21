@@ -2,6 +2,7 @@
 pub mod board;
 pub mod config;
 pub mod demo;
+pub mod forms;
 pub mod glyph;
 pub mod live;
 pub mod model;
