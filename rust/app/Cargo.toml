@@ -14,6 +14,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "libc", "objc2-core-foundation", "objc2-core-graphics",
     "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSBox", "NSButtonCell", "NSCell", "NSClipView", "NSImageView", "NSMenu", "NSMenuItem", "NSParagraphStyle", "NSPasteboard", "NSProgressIndicator", "NSScrollView", "NSSegmentedControl", "NSWorkspace",
     "NSButton", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSImageRep", "NSPanel",
+    "NSOpenPanel", "NSPopUpButton", "NSSavePanel", "NSSecureTextField", "NSStepper",
     "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSText",
     "NSTextField", "NSTextView", "NSView", "NSWindow",
 ] }

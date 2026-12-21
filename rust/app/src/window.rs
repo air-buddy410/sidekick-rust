@@ -1,5 +1,6 @@
 //! Main window (`MainWindow` in Window.swift): sidebar pages, S3 Overview, S4 History, the D4a
-//! pages (pages.rs) and the S20 sheet (update.rs). Tools, Settings and Setup are D4b placeholders.
+//! pages (pages.rs), the D4b pages S5 Tools, S6 Settings and S7 Setup (screens.rs) and the S20
+//! sheet (update.rs).
 use crate::canvas::{Flip, Root, accent_fill};
 use crate::panel::{fix_button, release_confirm, services, topology};
 use crate::ui::{
@@ -59,6 +60,8 @@ pub struct Win {
     side: Retained<Flip>,
     scroll: Retained<NSScrollView>,
     doc: Retained<Flip>,
+    /// S6/S7 button bar under the scrolling form (Save, Continue)
+    foot: Retained<Flip>,
     /// size of the last layout: a resize to another size lays out again
     size: Cell<(f64, f64)>,
     /// S20 sheet window and its content
@@ -94,10 +97,14 @@ fn create(st: &Store) -> Win {
     scroll.setDrawsBackground(true);
     let doc = Flip::new(mtm);
     scroll.setDocumentView(Some(&doc));
+    let foot = Flip::new(mtm);
     root.addSubview(&head);
     root.addSubview(&side);
     root.addSubview(&scroll);
+    root.addSubview(&foot);
     win.setContentView(Some(&root));
+    // Tab walks the form fields of S6/S7, which are rebuilt with every render
+    win.setAutorecalculatesKeyViewLoop(true);
     win.center();
     let srect = NSRect::new(
         NSPoint::new(0.0, 0.0),
@@ -119,6 +126,7 @@ fn create(st: &Store) -> Win {
         side,
         scroll,
         doc,
+        foot,
         size: Cell::new((0.0, 0.0)),
         sheet,
         sheet_doc,
@@ -235,12 +243,21 @@ fn key(code: u16) -> bool {
 }
 
 fn escape() {
-    if UI.with_borrow(|u| u.as_ref().is_some_and(|u| u.w_releasing.is_some())) {
+    let (releasing, setup) = UI
+        .with_borrow(|u| {
+            u.as_ref()
+                .map(|u| (u.w_releasing.is_some(), u.page == Page::Setup))
+        })
+        .unwrap_or_default();
+    if releasing {
         perform(Surface::Window, Act::Cancel);
+    } else if setup {
+        crate::screens::perform(crate::screens::Op::Cancel);
     }
 }
 
 fn layout(u: &mut Ui) {
+    crate::screens::harvest(u);
     let acts = {
         let u: &Ui = u;
         let Some(wn) = &u.win else { return };
@@ -255,19 +272,55 @@ fn layout(u: &mut Ui) {
         clear(&wn.side);
         frame(&wn.side, 0.0, head_h, 201.0, h - head_h);
         sidebar(&mut cx, &wn.side, h - head_h, u.page);
-        frame(&wn.scroll, 201.0, head_h, w - 201.0, h - head_h);
-        wn.scroll.setBackgroundColor(&color(cx.th.canvas));
-        clear(&wn.doc);
         let dw = w - 201.0;
+        // S6/S7 keep their buttons in a bar under the form (Settings footer, Setup button row)
+        let foot_h = if crate::screens::has_footer(u) {
+            53.0
+        } else {
+            0.0
+        };
+        let body_h = h - head_h - foot_h;
+        frame(&wn.scroll, 201.0, head_h, dw, body_h);
+        wn.scroll.setBackgroundColor(&color(cx.th.canvas));
+        clear(&wn.foot);
+        frame(&wn.foot, 201.0, head_h + body_h, dw, foot_h);
+        if foot_h > 0.0 {
+            crate::screens::footer(&mut cx, &wn.foot, dw, u);
+        }
+        // the field being typed in stays on the page, so its editor (cursor, IME) survives
+        let fields = u.fields.borrow().clone();
+        let editing = fields
+            .values()
+            .map(|(f, _)| f)
+            .find(|f| f.currentEditor().is_some())
+            .cloned();
+        for s in wn.doc.subviews().iter() {
+            let keep = editing.as_deref().is_some_and(|e| {
+                let e: &NSView = e;
+                std::ptr::eq(e, &*s)
+            });
+            if !keep {
+                s.removeFromSuperview();
+            }
+        }
         let ch = match u.page {
             Page::Overview => overview(&mut cx, &wn.doc, dw, u.w_releasing.as_deref()),
             Page::History => history(&mut cx, &wn.doc, dw, u.filter, u.sel.as_deref()),
             Page::Board => crate::pages::board(&mut cx, &wn.doc, dw, u.all_done, u.stale),
             Page::Quota => crate::pages::quota(&mut cx, &wn.doc, dw),
             Page::Workers => crate::pages::workers(&mut cx, &wn.doc, dw),
-            p => placeholder(&cx, &wn.doc, p),
+            Page::Tools => crate::screens::tools(&mut cx, &wn.doc, dw, &u.forms.tools),
+            Page::Settings => crate::screens::settings(&mut cx, &wn.doc, dw, &u.forms),
+            Page::Setup => crate::screens::setup(&mut cx, &wn.doc, dw, &u.forms),
         };
-        frame(&wn.doc, 0.0, 0.0, dw, ch.max(h - head_h));
+        frame(&wn.doc, 0.0, 0.0, dw, ch.max(body_h));
+        // fields this render did not place leave the page and the cache
+        for (k, (f, _)) in &fields {
+            if !cx.used.contains(k) {
+                f.removeFromSuperview();
+                u.fields.borrow_mut().remove(k);
+            }
+        }
         // the page heading is in the content (DBD §5); the title stays for Mission Control and VoiceOver
         wn.win.setTitle(&ns(&u.page.title()));
         // S20 over the main window (Window.swift `.sheet`)
@@ -379,15 +432,6 @@ fn sidebar(cx: &mut Cx, side: &NSView, h: f64, page: Page) {
         }
         y += 30.0;
     }
-}
-
-fn placeholder(cx: &Cx, doc: &NSView, p: Page) -> f64 {
-    let l = cx.label(&p.title(), &font(22.0, Wt::Semibold), cx.th.text);
-    put(doc, &l, 24.0, 24.0, 600.0, 28.0);
-    // D3 scope: this page is built in wave D4
-    let d = cx.label("D4", &font(13.0, Wt::Regular), cx.th.text2);
-    put(doc, &d, 24.0, 64.0, 600.0, 17.0);
-    120.0
 }
 
 /// S3 Overview: headline, things to look at, topology, services, jobs, live log.

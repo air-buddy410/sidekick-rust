@@ -2,28 +2,31 @@
 //! `Store`. The poll thread and every action work on the shared Store and hand a copy back through the
 //! main dispatch queue; the views are rebuilt from that copy, on the main thread only.
 use crate::canvas::{Canvas, accent_fill};
-use crate::{canvas, pages, panel, update, window};
+use crate::{canvas, pages, panel, screens, update, window};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionCredits, NSAccessibility, NSApplication, NSApplicationActivationPolicy,
     NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
-    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
-    NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle,
-    NSPanel, NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString,
+    NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+    NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView,
+    NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
+    NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
     NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
-    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
-    NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace,
+    NSSecureTextField, NSStatusBar, NSStatusItem, NSStepper, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSObject, NSPoint,
     NSRange, NSRect, NSSize, NSString, NSURL,
 };
+use sidekick_app::forms::{Fk, Form, Forms};
 use sidekick_app::glyph;
 use sidekick_app::model::{Problem, hm};
 use sidekick_app::platform::post_notification;
@@ -34,7 +37,7 @@ use sidekick_app::view::{
     Entry, Filter, Page, REFRESH, claim_pending, fix_key, pick_default, visible_selection,
 };
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -62,6 +65,47 @@ define_class!(
             act_tag(tag);
         }
 
+        // SAFETY: NSControl's text delegate method: takes the notification, returns nothing.
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_changed(&self, _note: &AnyObject) {
+            // the next render reads the field into its draft (`screens::harvest`)
+            window::render_if_visible();
+        }
+
+        // SAFETY: an action method: takes the sender, returns nothing.
+        #[unsafe(method(value:))]
+        fn value(&self, sender: Option<&AnyObject>) {
+            let Some(s) = sender else { return };
+            // SAFETY: steppers, pop-ups and segmented controls are wired to value:; each answers
+            // tag and the selector checked with respondsToSelector: before it is sent.
+            let v: isize = unsafe {
+                if msg_send![s, respondsToSelector: sel!(selectedSegment)] {
+                    msg_send![s, selectedSegment]
+                } else if msg_send![s, respondsToSelector: sel!(indexOfSelectedItem)] {
+                    msg_send![s, indexOfSelectedItem]
+                } else {
+                    msg_send![s, integerValue]
+                }
+            };
+            // SAFETY: as above, every sender is an NSControl.
+            let tag: isize = unsafe { msg_send![s, tag] };
+            if let Some(Act::Screen(op)) = win_act(tag) {
+                screens::value(op, v as i64);
+            }
+        }
+    }
+
+    // SAFETY: NSObject's protocol is implemented by the NSObject superclass.
+    unsafe impl NSObjectProtocol for Target {}
+
+    // SAFETY: the protocols' methods are all optional; controlTextDidChange: above keeps the
+    // delegate signature.
+    unsafe impl NSControlTextEditingDelegate for Target {}
+
+    // SAFETY: as above, every NSTextFieldDelegate method is optional.
+    unsafe impl NSTextFieldDelegate for Target {}
+
+    impl Target {
         // SAFETY: an action method: takes the sender, returns nothing.
         #[unsafe(method(filter:))]
         fn filter(&self, sender: Option<&AnyObject>) {
@@ -158,6 +202,8 @@ pub enum Act {
     UpdateClose(bool),
     Install,
     CancelInstall,
+    // D4b: S5 Tools, S6 Settings, S7 Setup
+    Screen(screens::Op),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +211,9 @@ pub enum Surface {
     Panel,
     Window,
 }
+
+/// Text fields by form and value, with the text each had at the last render.
+pub type Fields = BTreeMap<(Form, Fk), (Retained<NSTextField>, String)>;
 
 pub const PANEL_BASE: isize = 1_000;
 pub const WINDOW_BASE: isize = 100_000;
@@ -205,6 +254,11 @@ pub struct Ui {
     pub stale: bool,
     /// S20 over the main window
     pub update_sheet: bool,
+    /// S5/S6/S7 page state and drafts
+    pub forms: Forms,
+    /// text fields of the last render with the text they had then; reused so the one being typed
+    /// in keeps its editor
+    pub fields: RefCell<Fields>,
 }
 
 impl Ui {
@@ -290,6 +344,7 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     let (poke, rx) = mpsc::channel::<()>();
     // readInstallResult found a result: S20 shows it once (Update.swift)
     let update_sheet = store.show_update;
+    let no_setup = store.demo.is_some() || store.paths.config().exists();
     let copy = store.clone();
     let shared = Arc::new(Mutex::new(store));
     let poll = shared.clone();
@@ -315,6 +370,8 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         all_done: false,
         stale: false,
         update_sheet,
+        forms: Forms::default(),
+        fields: RefCell::new(BTreeMap::new()),
     }));
     UI.with_borrow(|u| u.as_ref().map(update_item));
     // Store.refresh on pollSeconds; while `sidekick update` runs, poll_install reads the stage
@@ -380,6 +437,8 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu|update` opens that surface at launch
     DispatchQueue::main().exec_async(move || match open.as_deref() {
         None if update_sheet => window::open(None),
+        // AFD §4: no config = S7 at once
+        None if !no_setup => window::open(Some(Page::Setup)),
         None => {}
         Some("menu") => panel::toggle(),
         Some("about") => about(self::mtm()),
@@ -400,6 +459,9 @@ fn show(mut copy: Store) {
             visible_selection(&u.store.history, u.filter, u.sel.as_deref())
         };
         u.sel = sel;
+        if u.page == Page::Settings {
+            screens::settings_follow(u);
+        }
         update_item(u);
     });
     render_all();
@@ -468,6 +530,36 @@ fn bg_min(
     });
 }
 
+/// `bg` whose job returns a result: `done` gets it on the main thread before the copy is shown.
+pub fn bg_then<R: Send + 'static>(
+    key: String,
+    job: impl FnOnce(&mut Store) -> R + Send + 'static,
+    done: impl FnOnce(R) + Send + 'static,
+) {
+    let Some(shared) = UI.with_borrow_mut(|u| {
+        let u = u.as_mut()?;
+        if !claim_pending(&mut u.pending, &key) {
+            return None;
+        }
+        Some(u.shared.clone())
+    }) else {
+        return;
+    };
+    render_all();
+    std::thread::spawn(move || {
+        let mut s = lock(&shared);
+        let r = job(&mut s);
+        prep(&mut s);
+        let copy = s.clone();
+        DispatchQueue::main().exec_async(move || {
+            UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
+            done(r);
+            show(copy);
+        });
+        drop(s);
+    });
+}
+
 /// History opened: failures count as seen, on the copy now and on the shared Store.
 pub fn mark_failures_seen() {
     let shared = UI.with_borrow_mut(|u| {
@@ -499,8 +591,17 @@ fn act_tag(tag: isize) {
     }
 }
 
-fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+pub fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     UI.with_borrow_mut(|u| u.as_mut().map(f))
+}
+
+fn win_act(tag: isize) -> Option<Act> {
+    UI.with_borrow(|u| {
+        u.as_ref()?
+            .win_acts
+            .get(usize::try_from(tag - WINDOW_BASE).ok()?)
+            .cloned()
+    })
 }
 
 fn switch_key(name: &str, on: bool) -> String {
@@ -571,6 +672,9 @@ pub fn load_page(p: Page) {
         Page::Board => bg("board".into(), |s| s.load_board(true, false), None),
         Page::Quota => bg("quota".into(), |s| s.load_quota(false), None),
         Page::Workers => bg("health".into(), |s| s.load_health(true), None),
+        Page::Tools => screens::tools_open(),
+        Page::Settings => screens::settings_open(),
+        Page::Setup => screens::setup_open(),
         _ => {}
     }
 }
@@ -741,6 +845,7 @@ pub fn perform(s: Surface, a: Act) {
         Act::OpenLog(path) => {
             NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&ns(&path)));
         }
+        Act::Screen(op) => screens::perform(op),
     }
 }
 
@@ -1004,6 +1109,9 @@ pub struct Cx<'a> {
     pending: &'a BTreeSet<String>,
     pub acts: Vec<Act>,
     base: isize,
+    fields: &'a RefCell<Fields>,
+    /// text fields this render placed; the window drops the others afterwards
+    pub used: Vec<(Form, Fk)>,
 }
 
 impl<'a> Cx<'a> {
@@ -1019,7 +1127,112 @@ impl<'a> Cx<'a> {
             pending: &u.pending,
             acts: Vec::new(),
             base,
+            fields: &u.fields,
+            used: Vec::new(),
         }
+    }
+
+    /// Text field `key`, reused from the last render. The one being typed in is left as it is;
+    /// the others get the text `sync` asks for (a Revert, a moved worker). Whatever changes the
+    /// text (keys, paste, VoiceOver) is read back before the next render (`screens::harvest`).
+    pub fn field(
+        &mut self,
+        key: (Form, Fk),
+        placeholder: &str,
+        ax: &str,
+        f: &NSFont,
+        secure: bool,
+        sync: impl FnOnce(&str) -> Option<String>,
+    ) -> Retained<NSTextField> {
+        let cached = self.fields.borrow().get(&key).map(|(f, _)| f.clone());
+        let fld = cached.unwrap_or_else(|| {
+            let fld: Retained<NSTextField> = if secure {
+                Retained::into_super(NSSecureTextField::new(self.mtm))
+            } else {
+                NSTextField::new(self.mtm)
+            };
+            fld.setPlaceholderString(Some(&ns(placeholder)));
+            fld.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            if let Some(c) = fld.cell() {
+                c.setScrollable(true);
+            }
+            // SAFETY: the target lives in UI for the whole run, longer than any field.
+            unsafe { fld.setDelegate(Some(ProtocolObject::from_ref(self.target))) };
+            fld
+        });
+        if fld.currentEditor().is_none()
+            && let Some(s) = sync(&fld.stringValue().to_string())
+        {
+            fld.setStringValue(&ns(&s));
+        }
+        fld.setFont(Some(f));
+        fld.setAccessibilityLabel(Some(&ns(ax)));
+        self.fields
+            .borrow_mut()
+            .insert(key, (fld.clone(), fld.stringValue().to_string()));
+        self.used.push(key);
+        fld
+    }
+
+    /// Pop-up menu (`Picker` in a Form); the picked index goes to `a` through `value:`.
+    pub fn popup(
+        &mut self,
+        items: &[String],
+        sel: usize,
+        ax: &str,
+        a: Act,
+    ) -> Retained<NSPopUpButton> {
+        let p = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(self.mtm),
+            NSRect::ZERO,
+            false,
+        );
+        for i in items {
+            p.addItemWithTitle(&ns(i));
+        }
+        p.selectItemAtIndex(sel as isize);
+        p.setAccessibilityLabel(Some(&ns(ax)));
+        self.wire_sel(&p, a, sel!(value:));
+        p
+    }
+
+    /// `Stepper` from `min` to `max`; the new value goes to `a` through `value:`. VoiceOver reads
+    /// `ax` and `said` (the value with its unit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stepper(
+        &mut self,
+        min: i64,
+        max: i64,
+        step: i64,
+        v: i64,
+        ax: &str,
+        said: &str,
+        a: Act,
+    ) -> Retained<NSStepper> {
+        let s = NSStepper::new(self.mtm);
+        s.setMinValue(min as f64);
+        s.setMaxValue(max as f64);
+        s.setIncrement(step as f64);
+        s.setValueWraps(false);
+        s.setIntegerValue(v as isize);
+        s.setAccessibilityLabel(Some(&ns(ax)));
+        s.setAccessibilityValueDescription(Some(&ns(said)));
+        self.wire_sel(&s, a, sel!(value:));
+        s
+    }
+
+    /// Segmented picker whose picked segment goes to `a` through `value:`.
+    pub fn picker(
+        &mut self,
+        labels: &[String],
+        selected: usize,
+        ax: &str,
+        a: Act,
+    ) -> Retained<objc2_app_kit::NSSegmentedControl> {
+        let c = self.segmented(labels, selected);
+        c.setAccessibilityLabel(Some(&ns(ax)));
+        self.wire_sel(&c, a, sel!(value:));
+        c
     }
 
     pub fn busy(&self, key: &str) -> bool {
@@ -1031,13 +1244,17 @@ impl<'a> Cx<'a> {
         self.pending.iter().any(|k| k.starts_with(prefix))
     }
 
-    pub fn wire(&mut self, c: &NSButton, a: Act) {
+    pub fn wire(&mut self, c: &NSControl, a: Act) {
+        self.wire_sel(c, a, sel!(act:));
+    }
+
+    fn wire_sel(&mut self, c: &NSControl, a: Act, action: Sel) {
         self.acts.push(a);
         c.setTag(self.base + self.acts.len() as isize - 1);
-        // SAFETY: the target lives in UI for the whole run; act: takes the sender.
+        // SAFETY: the target lives in UI for the whole run; each of its actions takes the sender.
         unsafe {
             c.setTarget(Some(self.target));
-            c.setAction(Some(sel!(act:)));
+            c.setAction(Some(action));
         }
     }
 
