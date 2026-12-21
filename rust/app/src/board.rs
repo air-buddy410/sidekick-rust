@@ -1,5 +1,5 @@
 //! Board (BSD §6.4, §8.2, §9.3): `state/board.json` or `sidekick board --json`.
-use crate::model::serde_ts;
+use crate::model::{Queued, serde_ts};
 use crate::quota::Quota;
 use crate::strings::{t, tf};
 use serde::Deserialize;
@@ -41,6 +41,8 @@ pub struct Card {
     pub actions: Option<Vec<String>>,
     pub stale: Option<bool>,
     pub chat: Option<String>,
+    /// U141 (BSD 12.11): busy sub-agents of a Hermes chat
+    pub subs: Option<i64>,
 }
 
 impl Card {
@@ -72,6 +74,70 @@ pub struct WorkerEntry {
     pub title: Option<String>,
     pub kind: Option<String>,
     pub up: Option<String>,
+    pub switch: Option<String>,
+    pub reason: Option<String>,
+    pub path: Option<String>,
+}
+
+/// v1.4 U128: a long open Telegram session (host copy only).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Session {
+    pub profile: String,
+    pub alias: Option<String>,
+    pub chat: Option<String>,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub messages: Option<i64>,
+    pub link: Option<String>,
+}
+
+/// One job of machines[] (BSD 12.2).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineJob {
+    pub id: Option<String>,
+    pub label: Option<String>,
+    pub cmd: Option<String>,
+    #[serde(default, deserialize_with = "serde_ts::opt")]
+    pub since: Option<i64>,
+    pub auto: Option<bool>,
+}
+
+/// One heavy process group of machines[].heavy.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Heavy {
+    pub name: String,
+    pub cpu_pct: Option<f64>,
+    #[serde(default, deserialize_with = "serde_ts::opt")]
+    pub since: Option<i64>,
+    pub pgid: Option<i64>,
+}
+
+/// machines[] (BSD 12.2): host first, then workers in config order.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Machine {
+    pub name: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub role: Option<String>,
+    pub up: Option<String>,
+    pub switch: Option<String>,
+    pub reason: Option<String>,
+    pub path: Option<String>,
+    pub latency_ms: Option<f64>,
+    pub iface: Option<String>,
+    #[serde(default, deserialize_with = "serde_ts::opt")]
+    pub since: Option<i64>,
+    pub load: Option<f64>,
+    pub cpu_pct: Option<f64>,
+    pub mem_free_pct: Option<f64>,
+    pub running: Option<i64>,
+    pub max_jobs: Option<i64>,
+    pub waiting: Option<i64>,
+    pub jobs: Option<Vec<MachineJob>>,
+    pub heavy: Option<Vec<Heavy>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -104,6 +170,16 @@ pub struct Board {
     pub quota: Option<Quota>,
     pub stale_days: Option<i64>,
     pub hermes: Option<bool>,
+    pub wait_minutes: Option<i64>,
+    pub machines: Option<Vec<Machine>>,
+    #[serde(default, deserialize_with = "serde_ts::opt")]
+    pub machines_at: Option<i64>,
+    pub queue: Option<Vec<Queued>>,
+    /// v1.4 BSD 12.3: the copy on a worker
+    pub read_only: Option<bool>,
+    pub truncated: Option<bool>,
+    /// v1.4 BSD 12.5: host only, never on a worker copy
+    pub sessions: Option<Vec<Session>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +205,25 @@ impl Dev {
 impl Board {
     pub fn decode(d: &[u8]) -> Result<Board, String> {
         serde_json::from_slice(d).map_err(|e| e.to_string())
+    }
+
+    /// v1.4 U113: the host's filtered copy on a worker. Not readOnly = not a copy; what a copy
+    /// may not carry is dropped again (Machines.swift:36-41).
+    pub fn worker_copy(d: Option<&[u8]>) -> Option<Board> {
+        let mut b = Board::decode(d?).ok()?;
+        if b.read_only != Some(true) {
+            return None;
+        }
+        for c in &mut b.cards {
+            c.open = None;
+            c.actions = None;
+            c.chat = None;
+            c.ask = None;
+        }
+        b.usage = None;
+        b.quota = None;
+        b.sessions = None;
+        Some(b)
     }
 
     /// Decide oldest first (U9), the rest newest first; the CLI already sorts, the app does not rely on it.
@@ -291,6 +386,157 @@ mod tests {
         assert!(bad.usage.is_some());
         assert!(bad.usage.as_ref().unwrap().rows.is_none());
         assert!(bad.workers.is_none());
+    }
+
+    #[test]
+    fn board_v14_fields_decode_and_worker_copy_filters() {
+        use crate::model::parse_ts;
+        let raw = br#"{
+          "ts":"2026-12-07T14:32:00+08:00",
+          "host":{"title":"Mac mini","kind":"mini"},
+          "sources":[],
+          "cards":[{"id":"hermes-kanban:t_1","source":"hermes-kanban","harness":"Hermes","agent":"backend","machine":"host","title":"T","state":"decide","since":"2026-12-07T14:00:00+08:00","reason":null,"exit":null,"open":["hermes"],"ask":"?","answered":null,"actions":["answer"],"stale":false,"chat":"https://t.me/x","subs":2}],
+          "workers":[{"name":"a","title":"A","kind":"laptop","up":"off","switch":"on","reason":"locked","path":"wifi"}],
+          "usage":{"since":null,"rows":[{"provider":"p","model":"m","requests":1,"input":10,"cached":2,"output":5}]},
+          "quota":{"ts":"2026-12-07T14:30:00+08:00","minutes":5,"lowPct":10,"machines":[]},
+          "staleDays":7,"hermes":true,"waitMinutes":60,
+          "machinesAt":"2026-12-07T14:32:00+08:00",
+          "machines":[
+            {"name":"host","title":"Mac mini","kind":"mini","role":"host","load":4.1,"cpuPct":41,"memFreePct":38,"running":1,"maxJobs":2,"waiting":0,
+             "jobs":[{"id":"j1","label":"render","cmd":"ffmpeg","since":"2026-12-07T14:30:00+08:00","auto":true}],
+             "heavy":[{"name":"node","cpuPct":180,"since":"2026-12-07T14:31:00+08:00","pgid":7}]},
+            {"name":"a","role":"worker","up":"off","switch":"on","reason":"locked","path":"wifi","latencyMs":12.5,"iface":"Wi-Fi"}
+          ],
+          "queue":[{"id":"q1","kind":"run","label":null,"cmd":"make","workers":["a"],"since":"2026-12-07T14:05:00+08:00","pos":1}],
+          "readOnly":true,"truncated":true,
+          "sessions":[{"profile":"enterprise","alias":"Nova","chat":"PerumNet Enterprise Agents","kind":"group","title":"Kanban","messages":336,"link":null}]
+        }"#;
+        let b = Board::decode(raw).unwrap();
+        assert_eq!(
+            (b.wait_minutes, b.read_only, b.truncated),
+            (Some(60), Some(true), Some(true))
+        );
+        assert_eq!(b.cards[0].subs, Some(2));
+        let w = &b.workers.as_ref().unwrap()[0];
+        assert_eq!(
+            (w.switch.as_deref(), w.reason.as_deref(), w.path.as_deref()),
+            (Some("on"), Some("locked"), Some("wifi"))
+        );
+        assert_eq!(
+            b.machines_at,
+            Some(parse_ts("2026-12-07T14:32:00+08:00").unwrap())
+        );
+        let m = &b.machines.as_ref().unwrap()[0];
+        assert_eq!(
+            (
+                m.name.as_str(),
+                m.role.as_deref(),
+                m.load,
+                m.cpu_pct,
+                m.mem_free_pct,
+                m.running,
+                m.max_jobs,
+                m.waiting
+            ),
+            (
+                "host",
+                Some("host"),
+                Some(4.1),
+                Some(41.0),
+                Some(38.0),
+                Some(1),
+                Some(2),
+                Some(0)
+            )
+        );
+        let mj = &m.jobs.as_ref().unwrap()[0];
+        assert_eq!(
+            (
+                mj.id.as_deref(),
+                mj.label.as_deref(),
+                mj.cmd.as_deref(),
+                mj.auto
+            ),
+            (Some("j1"), Some("render"), Some("ffmpeg"), Some(true))
+        );
+        assert_eq!(
+            mj.since,
+            Some(parse_ts("2026-12-07T14:30:00+08:00").unwrap())
+        );
+        let hv = &m.heavy.as_ref().unwrap()[0];
+        assert_eq!(
+            (hv.name.as_str(), hv.cpu_pct, hv.pgid),
+            ("node", Some(180.0), Some(7))
+        );
+        assert_eq!(
+            hv.since,
+            Some(parse_ts("2026-12-07T14:31:00+08:00").unwrap())
+        );
+        let m2 = &b.machines.as_ref().unwrap()[1];
+        assert_eq!(
+            (m2.latency_ms, m2.iface.as_deref()),
+            (Some(12.5), Some("Wi-Fi"))
+        );
+        let q = &b.queue.as_ref().unwrap()[0];
+        assert_eq!((q.id.as_str(), q.pos), ("q1", 1));
+        assert_eq!(q.workers, ["a"]);
+        let s = &b.sessions.as_ref().unwrap()[0];
+        assert_eq!(
+            (
+                s.profile.as_str(),
+                s.alias.as_deref(),
+                s.chat.as_deref(),
+                s.kind.as_deref(),
+                s.title.as_deref(),
+                s.messages,
+                s.link.as_deref()
+            ),
+            (
+                "enterprise",
+                Some("Nova"),
+                Some("PerumNet Enterprise Agents"),
+                Some("group"),
+                Some("Kanban"),
+                Some(336),
+                None
+            )
+        );
+        // worker copy: readOnly required; strips action fields, usage, quota, sessions
+        let wc = Board::worker_copy(Some(raw)).unwrap();
+        assert_eq!((wc.read_only, wc.truncated), (Some(true), Some(true)));
+        assert!(
+            wc.cards[0].open.is_none()
+                && wc.cards[0].actions.is_none()
+                && wc.cards[0].chat.is_none()
+                && wc.cards[0].ask.is_none()
+        );
+        assert_eq!(wc.cards[0].subs, Some(2));
+        assert!(wc.usage.is_none() && wc.quota.is_none() && wc.sessions.is_none());
+        assert!(wc.machines.is_some() && wc.queue.is_some());
+        let no_ro = String::from_utf8(raw.to_vec())
+            .unwrap()
+            .replace(r#""readOnly":true,"#, "");
+        assert!(Board::worker_copy(Some(no_ro.as_bytes())).is_none());
+        assert!(
+            Board::worker_copy(Some(
+                br#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[],"readOnly":false}"#
+            ))
+            .is_none()
+        );
+        assert!(Board::worker_copy(None).is_none());
+        assert!(Board::worker_copy(Some(b"{")).is_none());
+        // an older board without v1.4 fields still decodes
+        let old = Board::decode(br#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[]}"#)
+            .unwrap();
+        assert!(
+            old.read_only.is_none()
+                && old.truncated.is_none()
+                && old.machines.is_none()
+                && old.machines_at.is_none()
+                && old.queue.is_none()
+                && old.sessions.is_none()
+                && old.wait_minutes.is_none()
+        );
     }
 
     #[test]
