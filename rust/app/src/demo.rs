@@ -1364,6 +1364,13 @@ const BOARD_JSON: &str = r#"{"ts":"2026-11-29T14:32:00+08:00","staleDays":7,"her
   {"id":"hermes-kanban:t_ex04","source":"hermes-kanban","harness":"Hermes","agent":"backend","machine":"host","title":"No test API key yet","state":"stuck","since":"2026-11-20T12:40:00+08:00","reason":"blocked","open":["hermes","kanban","show","t_ex04"],"actions":["resume","close"],"answered":null,"stale":true,"ask":"I need a test API key for the payment sandbox before I can go on.","chat":null},
   {"id":"claude-code:ex-docs-1","source":"claude-code","harness":"Claude Code","agent":"docs","machine":"host","title":"Translate the user guide","state":"stuck","since":"2026-11-29T11:50:00+08:00","reason":"silent","open":null}],
  "workers":[{"name":"macbook-pro","title":"MacBook Pro","kind":"laptop","switch":"on","path":"cable","busy":true,"up":"up"},{"name":"mac-studio","title":"Mac Studio","kind":"studio","switch":"on","path":"lan","busy":true,"up":"up"},{"name":"macbook-air","title":"MacBook Air","kind":"laptop","switch":"off","path":"vpn","busy":false,"up":"off"}],
+ "machinesAt":"2026-11-29T14:32:00+08:00",
+ "machines":[
+  {"name":"host","title":"Mac mini","kind":"mini","role":"host","load":4.14,"cpuPct":41,"memFreePct":38,"jobs":[],"heavy":[]},
+  {"name":"macbook-pro","title":"MacBook Pro","kind":"laptop","role":"worker","up":"up","switch":"on","path":"cable","latencyMs":0.4,"iface":"Thunderbolt Bridge","load":2.3,"cpuPct":23,"memFreePct":46,"running":1,"maxJobs":2,"waiting":0,"jobs":[{"id":"j_ex11","label":"render promo","cmd":"npx hyperframes render .","since":"2026-11-29T14:28:00+08:00"}],"heavy":[]},
+  {"name":"mac-studio","title":"Mac Studio","kind":"studio","role":"worker","up":"up","switch":"on","path":"lan","latencyMs":0.9,"iface":"Ethernet","load":3.2,"cpuPct":61,"memFreePct":44,"running":1,"maxJobs":2,"waiting":0,"jobs":[{"id":"j_ex12","label":"render villa","cmd":"blender -b scene.blend -a","since":"2026-11-29T14:17:00+08:00"}],"heavy":[]},
+  {"name":"macbook-air","title":"MacBook Air","kind":"laptop","role":"worker","up":"off","switch":"off","reason":"manual","path":"vpn","load":null,"cpuPct":null,"memFreePct":null,"running":0,"maxJobs":2,"waiting":0,"jobs":[],"heavy":[]}
+ ],
  "usage":{"since":"2026-11-29T00:00:00+08:00","rows":[{"provider":"provider-1","model":"model-a-large","requests":214,"input":1240000,"cached":610000,"output":98400},{"provider":"provider-1","model":"model-b-fast","requests":156,"input":402000,"cached":120000,"output":41200},{"provider":"provider-2","model":"model-c-mini","requests":42,"input":88100,"cached":0,"output":12600}]}}
 "#;
 
@@ -1497,9 +1504,18 @@ mod tests {
 
     #[test]
     fn demo_board_quota_health_stats_update_tools_config_doctor() {
-        let bd = Demo::board().unwrap();
+        let bd = Demo::board_for("3w-normal").unwrap();
         assert_eq!(bd.cards.len(), 22);
         assert_eq!(bd.stale_days(), 7);
+        assert_eq!(bd.machines_at, Some(bd.ts));
+        let cells = bd.cells();
+        assert_eq!(cells.len(), 4);
+        assert_eq!(cells[0].cpu_pct, Some(41.0));
+        assert_eq!(cells[0].mem_free_pct, Some(38.0));
+        assert_eq!(cells[1].cpu_pct, Some(23.0));
+        assert_eq!(cells[1].mem_free_pct, Some(46.0));
+        assert_eq!(cells[2].cpu_pct, Some(61.0));
+        assert_eq!(cells[2].mem_free_pct, Some(44.0));
         assert_eq!(Demo::board_for("v13").unwrap().cards.len(), 23);
         let qd = Demo::quota(false).unwrap();
         assert_eq!(qd.machines.len(), 4);
