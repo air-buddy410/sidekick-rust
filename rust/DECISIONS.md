@@ -594,3 +594,17 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   line, else 1. The opt-in `SIDEKICK_RUBY` swap override in `update.rs` (C2a compat hook, CLI logic untouched
   and not a web-server path) stays.
 
+## Release channel: air-buddy410/sidekick-rust (2026-12-21)
+
+- **New release repo**: `update.rs` `UREPO` is `air-buddy410/sidekick-rust`, so the default check (API
+  `releases/latest`), release download base and install URL all use the new repo. The app demo's update
+  notes/tag URLs point there too. Download link: `https://github.com/air-buddy410/sidekick-rust/releases/latest`
+  (README names it the release page; no tag or release is created by this change).
+- **Compat harness deviation**: `rust/tests/compat/cli.sh` stays the unchanged 1.4.5 harness and still asserts
+  the old `air-buddy410/sidekick` URL in two tests ("BSD 10.3 notes ... url built from the version" and "U81
+  one GET to releases/latest"). Running `env -u CODEX_HOME /bin/bash rust/tests/compat/cli.sh` once gave
+  **565 ok / 8 FAIL** (brief expected 566/7; the second URL assertion is the extra delta): the two URL tests
+  plus the six pre-existing AC76 `Theme.swift` tests (the harness reads `rust/app/Sources/Theme.swift`, which
+  the Rust app replaces). `rust/tests/compat/v14.sh` gave **129 ok / 3 FAIL** (pre-existing T97 app-source
+  checks). `rust/spec` and `rust/tests` (outside `tests/compat`) had no old-repo URL to change.
+
