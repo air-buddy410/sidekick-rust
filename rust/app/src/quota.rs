@@ -240,6 +240,90 @@ pub fn reset_lines(r: i64, now: i64) -> (String, String) {
     (tf("resets %@", &[&at]), tf("in %@", &[&left]))
 }
 
+/// A CLI error word in the user's words (Quota.swift `note`, Update.swift `errText`).
+pub fn err_text(e: &str) -> String {
+    match e {
+        "timeout" => t("Timed out."),
+        "network" => t("Network."),
+        "shape" => t("Answer shape changed."),
+        e => format!("{}.", e.replace("http", "HTTP")),
+    }
+}
+
+/// AFD §17: older than 2 × quota.minutes, or from a worker that is off, is old data.
+pub fn is_stale(m: &Machine, s: &Source, minutes: i64, now: i64) -> bool {
+    m.state == "off"
+        || s.ok_at
+            .or(m.ts)
+            .is_some_and(|ts| now - ts > 2 * minutes * 60)
+}
+
+/// D-24 text per state (Quota.swift `SourceRow.note`); `who` = "this Mac" or the worker's name.
+pub fn source_note(s: &Source, st: QState, local: bool, who: &str, minutes: i64) -> Option<String> {
+    let name = source_title(&s.name);
+    match st {
+        QState::Out => {
+            let w = s
+                .wins()
+                .iter()
+                .find(|w| w.used_pct >= 100.0)
+                .or(s.wins().first());
+            w.and_then(|w| w.reset_at)
+                .map(|r| tf("%@ cannot be used until %@.", &[&name, &hm(r)]))
+        }
+        QState::Login => Some(tf(
+            "Open %@ CLI once on %@. Sidekick reads again by itself within %lld min.",
+            &[&name, &who, &minutes],
+        )),
+        QState::Permit if local => Some(t(
+            "The Claude Code login on this Mac is in the Keychain. macOS asks once; Sidekick only reads the quota.",
+        )),
+        QState::Permit => Some(tf(
+            "The login is in the Keychain of %@. Allow it from Sidekick on that Mac.",
+            &[&who],
+        )),
+        QState::Error => {
+            let next = s.retry_at.or(s.checked_at.map(|c| c + minutes * 60));
+            let parts = [
+                Some(err_text(s.error.as_deref().unwrap_or(""))),
+                s.ok_at.map(|o| tf("Numbers from %@.", &[&hm(o)])),
+                next.map(|n| tf("Trying again %@.", &[&hm(n)])),
+            ];
+            Some(parts.into_iter().flatten().collect::<Vec<_>>().join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// Right-hand state word of a source row: symbol, token colour, text (Quota.swift `stateLine`).
+pub fn state_line(
+    st: QState,
+    s: &Source,
+    ts: Option<i64>,
+    dark: bool,
+) -> Option<(&'static str, u32, String)> {
+    let k = crate::theme::tokens(dark);
+    let at = |v: Option<i64>| v.map_or_else(|| "?".to_string(), hm);
+    Some(match st {
+        QState::Ok => return None,
+        QState::Low => ("exclamationmark.triangle.fill", k.warn, t("Almost used up")),
+        QState::Out => ("xmark.octagon.fill", k.fail, t("Used up")),
+        QState::Login => (
+            "person.crop.circle.badge.exclamationmark",
+            k.warn,
+            t("Needs login"),
+        ),
+        QState::Permit => ("key", k.warn, t("Needs Keychain access")),
+        QState::Error => (
+            "exclamationmark.circle",
+            k.fail,
+            tf("Read failed %@", &[&at(s.checked_at)]),
+        ),
+        QState::Stale => ("clock", k.text2, tf("Old data · %@", &[&at(ts)])),
+        QState::Reading => ("arrow.triangle.2.circlepath", k.text2, t("Reading…")),
+    })
+}
+
 /// Sources that need a look (D-20 sidebar count): low, out, login, permit, error.
 pub fn quota_problems(q: Option<&Quota>, quota_low: i64) -> usize {
     let Some(q) = q else { return 0 };
@@ -298,6 +382,42 @@ mod tests {
         mb.sources[0].windows.as_mut().unwrap()[0].used_pct = 90.0;
         assert!(!mb.same_as(Some(qh)));
         assert_eq!(full.state(10, false, true), QState::Reading);
+
+        // notes and state words per state (Quota.swift SourceRow)
+        let now = qh.ts.unwrap();
+        assert!(!is_stale(qh, &qh.sources[0], 5, now));
+        assert!(is_stale(qh, &qh.sources[0], 5, now + 11 * 60));
+        let mut off = qh.clone();
+        off.state = "off".into();
+        assert!(is_stale(&off, &off.sources[0], 5, now));
+        let r = full.wins()[0].reset_at.unwrap();
+        assert_eq!(
+            source_note(&full, QState::Out, true, "this Mac", 5),
+            Some(format!("Codex cannot be used until {}.", hm(r)))
+        );
+        assert_eq!(source_note(&full, QState::Ok, true, "this Mac", 5), None);
+        assert!(
+            source_note(&full, QState::Permit, false, "Studio", 5)
+                .unwrap()
+                .contains("Studio")
+        );
+        let mut err = full.clone();
+        err.error = Some("http 503".into());
+        err.ok_at = None;
+        err.retry_at = None;
+        err.checked_at = Some(now);
+        assert_eq!(
+            source_note(&err, QState::Error, true, "this Mac", 5),
+            Some(format!("HTTP 503. Trying again {}.", hm(now + 300)))
+        );
+        assert_eq!(err_text("timeout"), "Timed out.");
+        assert!(state_line(QState::Ok, &full, None, false).is_none());
+        let (_, c, w) = state_line(QState::Out, &full, None, false).unwrap();
+        assert_eq!((c, w.as_str()), (crate::theme::LIGHT.fail, "Used up"));
+        assert_eq!(
+            state_line(QState::Stale, &full, None, true).unwrap().2,
+            "Old data · ?"
+        );
     }
 
     #[test]

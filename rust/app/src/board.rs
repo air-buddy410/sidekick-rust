@@ -1,5 +1,5 @@
 //! Board (BSD §6.4, §8.2, §9.3): `state/board.json` or `sidekick board --json`.
-use crate::model::{Queued, serde_ts};
+use crate::model::{Queued, fmt_days, fmt_wait, hm, serde_ts};
 use crate::quota::Quota;
 use crate::strings::{t, tf};
 use serde::Deserialize;
@@ -340,6 +340,151 @@ pub fn action_note(r: &str, a: &str, agent: &str) -> Note {
     }
 }
 
+/// Column heading of S8 (Board.swift `name`).
+pub fn column_title(s: &str) -> String {
+    t(match s {
+        "decide" => "Needs your decision",
+        "working" => "Working",
+        "done" => "Done today",
+        _ => "Stuck or missed",
+    })
+}
+
+/// Empty column text (Board.swift `empty`).
+pub fn column_empty(s: &str) -> String {
+    t(match s {
+        "decide" => "Nothing is waiting for you.",
+        "working" => "No agent or job is working.",
+        "done" => "Nothing finished today yet.",
+        _ => "Nothing is stuck.",
+    })
+}
+
+/// A card's time or reason line and its tone (Board.swift `when` + sub-agents); None = text2.
+pub fn card_when(c: &Card, ts: i64) -> (String, Option<Tone>) {
+    let t0 = c.since.unwrap_or(ts);
+    let (w, tone) = if c.stale == Some(true) {
+        (
+            tf("Stale · waiting %@", &[&fmt_days(ts - t0)]),
+            Some(Tone::Warn),
+        )
+    } else {
+        match c.state.as_str() {
+            "decide" => (tf("waiting %@", &[&fmt_wait(ts - t0)]), Some(Tone::Warn)),
+            "working" => (tf("since %@", &[&hm(t0)]), None),
+            "done" => (tf("done %@", &[&hm(t0)]), None),
+            _ => match c.reason.as_deref() {
+                Some("failed") => (
+                    tf("Failed · exit %lld", &[&c.exit.unwrap_or(1)]),
+                    Some(Tone::Fail),
+                ),
+                // D-35: never ran, warn
+                Some("expired") => (tf("Expired %@", &[&hm(t0)]), Some(Tone::Warn)),
+                Some("blocked") => (tf("Blocked since %@", &[&hm(t0)]), Some(Tone::Fail)),
+                Some("triage") => (tf("Bot asked again · %@", &[&hm(t0)]), Some(Tone::Fail)),
+                Some("waiting-bot") => (
+                    tf(
+                        "Unblocked, bot hasn't picked it up · %@",
+                        &[&fmt_wait(ts - t0)],
+                    ),
+                    Some(Tone::Fail),
+                ),
+                _ => (tf("No news since %@", &[&hm(t0)]), Some(Tone::Fail)),
+            },
+        }
+    };
+    match c.subs {
+        Some(n) if n > 0 => (format!("{w} · {}", tf("%lld sub-agents", &[&n])), tone),
+        _ => (w, tone),
+    }
+}
+
+impl Board {
+    /// Working column: one group per machine, host first, then workers in config order, then the
+    /// rest as they come; a machine without cards is left out.
+    pub fn machine_groups<'a>(&self, cs: &[&'a Card]) -> Vec<(String, Vec<&'a Card>)> {
+        let mut order: Vec<String> = vec!["host".into()];
+        let rest = self
+            .workers
+            .iter()
+            .flatten()
+            .map(|w| w.name.clone())
+            .chain(cs.iter().filter_map(|c| c.machine.clone()));
+        for m in rest {
+            if !order.contains(&m) {
+                order.push(m);
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|m| {
+                let g: Vec<&Card> = cs
+                    .iter()
+                    .copied()
+                    .filter(|c| c.machine.as_deref().unwrap_or("host") == m)
+                    .collect();
+                (!g.is_empty()).then_some((m, g))
+            })
+            .collect()
+    }
+
+    /// D-11 S13: stale cards, oldest first.
+    pub fn stale_cards(&self) -> Vec<&Card> {
+        let mut c: Vec<&Card> = self
+            .cards
+            .iter()
+            .filter(|c| c.stale == Some(true))
+            .collect();
+        c.sort_by_key(|c| c.since.unwrap_or(self.ts));
+        c
+    }
+
+    /// Name of a source that could not be read: Hermes chat, else the harness of its cards.
+    pub fn source_name(&self, src: &Source) -> String {
+        if src.name == "hermes-chat" {
+            return t("Hermes chat");
+        }
+        self.cards
+            .iter()
+            .find(|c| c.source == src.name)
+            .map_or_else(|| src.name.clone(), |c| c.harness.clone())
+    }
+}
+
+/// Runs a card's `open` argv straight, never through a shell (AC15); the program must be a bare
+/// name found in the fixed PATH dirs (Board.swift `openCard`).
+pub fn open_card(argv: &[String], home: &std::path::Path) {
+    let Some(exe) = argv.first().filter(|e| !e.is_empty() && !e.contains('/')) else {
+        return;
+    };
+    let dirs = [
+        home.join(".local/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ];
+    let Some(path) = dirs
+        .iter()
+        .map(|d| d.join(exe))
+        .find(|p| crate::workers::is_executable_file(p))
+    else {
+        return;
+    };
+    let path_var = dirs
+        .iter()
+        .map(|d| d.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(":");
+    let _ = std::process::Command::new(path)
+        .args(&argv[1..])
+        .env("PATH", path_var)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,6 +682,73 @@ mod tests {
                 && old.sessions.is_none()
                 && old.wait_minutes.is_none()
         );
+    }
+
+    #[test]
+    fn card_when_groups_and_stale_follow_board_swift() {
+        let bd = Demo::board().unwrap();
+        let ts = bd.ts;
+        let mut c = bd.cards("decide")[0].clone();
+        c.stale = None;
+        c.subs = None;
+        c.since = Some(ts - (3 * 3600 + 10 * 60));
+        assert_eq!(
+            card_when(&c, ts),
+            ("waiting 3 h 10 min".into(), Some(Tone::Warn))
+        );
+        c.stale = Some(true);
+        c.since = Some(ts - 9 * 86400);
+        assert_eq!(card_when(&c, ts).0, "Stale · waiting 9 days");
+        c.stale = None;
+        c.state = "stuck".into();
+        for (reason, tone) in [
+            (Some("failed"), Tone::Fail),
+            (Some("expired"), Tone::Warn),
+            (Some("blocked"), Tone::Fail),
+            (None, Tone::Fail),
+        ] {
+            c.reason = reason.map(String::from);
+            assert_eq!(card_when(&c, ts).1, Some(tone), "{reason:?}");
+        }
+        c.reason = Some("failed".into());
+        c.exit = Some(3);
+        assert_eq!(card_when(&c, ts).0, "Failed · exit 3");
+        c.state = "working".into();
+        c.subs = Some(2);
+        assert_eq!(
+            card_when(&c, ts),
+            (
+                format!("since {} · 2 sub-agents", hm(c.since.unwrap())),
+                None
+            )
+        );
+
+        // working: host first, then workers in config order, empty machines dropped
+        let w = bd.cards("working");
+        let groups = bd.machine_groups(&w);
+        let names: Vec<&str> = groups.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(names.first(), Some(&"host"));
+        assert_eq!(groups.iter().map(|(_, g)| g.len()).sum::<usize>(), w.len());
+        assert!(groups.iter().all(|(_, g)| !g.is_empty()));
+        let cfg: Vec<&str> = bd
+            .workers
+            .iter()
+            .flatten()
+            .map(|w| w.name.as_str())
+            .collect();
+        let pos: Vec<usize> = names[1..]
+            .iter()
+            .filter_map(|n| cfg.iter().position(|c| c == n))
+            .collect();
+        assert!(pos.windows(2).all(|p| p[0] < p[1]));
+
+        let stale = bd.stale_cards();
+        assert!(!stale.is_empty() && stale.iter().all(|c| c.stale == Some(true)));
+        assert!(stale.windows(2).all(|p| p[0].since <= p[1].since));
+        let chat = bd.sources.iter().find(|s| s.name == "hermes-chat").unwrap();
+        assert_eq!(bd.source_name(chat), "Hermes chat");
+        assert_eq!(column_title("stuck"), "Stuck or missed");
+        assert_eq!(column_empty("decide"), "Nothing is waiting for you.");
     }
 
     #[test]
