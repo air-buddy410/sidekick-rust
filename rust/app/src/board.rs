@@ -1,5 +1,5 @@
 //! Board (BSD §6.4, §8.2, §9.3): `state/board.json` or `sidekick board --json`.
-use crate::model::{Queued, fmt_days, fmt_wait, hm, serde_ts};
+use crate::model::{Link, Queued, fmt_days, fmt_wait, hm, link_name, serde_ts};
 use crate::quota::Quota;
 use crate::strings::{t, tf};
 use serde::Deserialize;
@@ -115,7 +115,7 @@ pub struct Heavy {
 }
 
 /// machines[] (BSD 12.2): host first, then workers in config order.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Machine {
     pub name: String,
@@ -180,6 +180,198 @@ pub struct Board {
     pub truncated: Option<bool>,
     /// v1.4 BSD 12.5: host only, never on a worker copy
     pub sessions: Option<Vec<Session>>,
+}
+
+impl Session {
+    /// U128b: who and where, e.g. "Nova (enterprise) · Group: PerumNet Enterprise Agents".
+    pub fn who(&self) -> String {
+        let name = self
+            .alias
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .unwrap_or(&self.profile);
+        let mut who = if name == self.profile {
+            name.to_string()
+        } else {
+            format!("{name} ({})", self.profile)
+        };
+        match self.kind.as_deref() {
+            Some("group") => {
+                who += &format!(" · {}", t("Group"));
+                if let Some(c) = self.chat.as_deref().filter(|c| !c.is_empty()) {
+                    who += &format!(": {c}");
+                }
+            }
+            Some("dm") => who += &format!(" · {}", t("Private chat")),
+            _ => {}
+        }
+        who
+    }
+    /// U128b: the session itself, e.g. "Kanban · 336 messages".
+    pub fn what(&self) -> String {
+        let n = tf("%lld messages", &[&self.messages.unwrap_or(0)]);
+        match self.title.as_deref().filter(|s| !s.is_empty()) {
+            Some(title) => format!("{title} · {n}"),
+            None => n,
+        }
+    }
+    /// U128/BSD 12.7: only https://t.me/<handle>[/<topic>] opens: no userinfo, port, query or
+    /// fragment, a handle of 5+ word characters, a topic of 1-20 digits.
+    pub fn tg_link(&self) -> Option<&str> {
+        let s = self.link.as_deref()?;
+        let rest = s.strip_prefix("https://t.me/")?;
+        let (handle, topic) = rest
+            .split_once('/')
+            .map_or((rest, None), |(h, t)| (h, Some(t)));
+        let ok = handle.len() >= 5
+            && handle
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && topic.is_none_or(|t| {
+                (1..=20).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit())
+            });
+        ok.then_some(s)
+    }
+}
+
+/// State of a machine cell (Machines.swift `St`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MSt {
+    Up,
+    Off,
+    Down,
+    Locked,
+}
+
+impl Machine {
+    pub fn is_host(&self) -> bool {
+        self.role.as_deref() == Some("host") || self.name == "host"
+    }
+    pub fn st(&self) -> MSt {
+        if self.is_host() {
+            MSt::Up
+        } else if self.reason.as_deref() == Some("locked") {
+            MSt::Locked
+        } else {
+            match self.up.as_deref() {
+                Some("up") => MSt::Up,
+                Some("off") => MSt::Off,
+                _ => MSt::Down,
+            }
+        }
+    }
+    /// The switch shows the owner's wish: locked or unreachable stays on (D-40c).
+    pub fn wanted(&self) -> bool {
+        !(self.switch.as_deref() == Some("off") && self.reason.as_deref() == Some("manual"))
+    }
+    pub fn link(&self) -> Option<Link> {
+        match self.path.as_deref()? {
+            "cable" => Some(Link::Cable),
+            "lan"
+                if self
+                    .iface
+                    .as_deref()
+                    .is_some_and(|i| i.to_lowercase().contains("wi-fi")) =>
+            {
+                Some(Link::Wifi)
+            }
+            "lan" => Some(Link::Lan),
+            "wifi" => Some(Link::Wifi),
+            "vpn" => Some(Link::Vpn),
+            _ => None,
+        }
+    }
+    /// "worker · Thunderbolt" without the latency (the role line when the full one does not fit).
+    pub fn role_base(&self) -> String {
+        match self.link() {
+            Some(l) => format!("worker · {}", link_name(l)),
+            None => "worker".into(),
+        }
+    }
+    /// The role line: main Mac, worker · path · latency, switched off, unreachable or locked.
+    pub fn role_text(&self) -> String {
+        if self.is_host() {
+            return t("main Mac");
+        }
+        match self.st() {
+            MSt::Up => match self.latency_ms {
+                Some(l) => format!(
+                    "{} · {} ms",
+                    self.role_base(),
+                    dec(l, usize::from(l < 10.0))
+                ),
+                None => self.role_base(),
+            },
+            MSt::Off => t("worker · switched off"),
+            MSt::Down => match self.since {
+                Some(s) => tf("Unreachable since %@", &[&hm(s)]),
+                None => t("Unreachable"),
+            },
+            MSt::Locked => t("Locked · waiting for password"),
+        }
+    }
+    /// "2 of 2 jobs · full" and "3 waiting" (wrapAtLastDot: the waiting part on its own line).
+    pub fn slot_text(&self) -> (String, Option<String>) {
+        let k = self
+            .running
+            .unwrap_or_else(|| self.jobs.as_ref().map_or(0, |j| j.len() as i64));
+        let mx = self.max_jobs.unwrap_or(0);
+        let mut a = tf("%lld of %lld jobs", &[&k, &mx]);
+        if mx > 0 && k >= mx {
+            a += &format!(" · {}", t("full"));
+        }
+        let w = self
+            .waiting
+            .filter(|w| *w > 0)
+            .map(|w| tf("%lld waiting", &[&w]));
+        (a, w)
+    }
+    /// D-41: biggest CPU first.
+    pub fn heavy_sorted(&self) -> Vec<&Heavy> {
+        let mut h: Vec<&Heavy> = self.heavy.iter().flatten().collect();
+        h.sort_by(|a, b| {
+            b.cpu_pct
+                .unwrap_or(0.0)
+                .total_cmp(&a.cpu_pct.unwrap_or(0.0))
+        });
+        h
+    }
+}
+
+/// "1.8 cores · since 14:31".
+pub fn heavy_detail(h: &Heavy) -> String {
+    tf(
+        "%@ cores · since %@",
+        &[
+            &fmt_cores(h.cpu_pct),
+            &h.since.map_or_else(|| "–".into(), hm),
+        ],
+    )
+}
+
+/// `v` with `frac` decimals in the app language ("4.1" / "4,1").
+pub fn dec(v: f64, frac: usize) -> String {
+    let s = format!("{v:.frac$}");
+    if crate::strings::lang() == "id" {
+        s.replace('.', ",")
+    } else {
+        s
+    }
+}
+
+/// Load with one decimal; None = not read.
+pub fn fmt_load(v: Option<f64>) -> Option<String> {
+    v.map(|v| dec(v, 1))
+}
+
+/// Whole percent; None = not read.
+pub fn fmt_pct(v: Option<f64>) -> Option<String> {
+    v.map(|v| (v.round() as i64).to_string())
+}
+
+/// D-41a: a program's CPU in cores (180 % = 1.8), so it is not read as the machine's CPU percent.
+pub fn fmt_cores(pct: Option<f64>) -> String {
+    dec(pct.unwrap_or(0.0) / 100.0, 1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +618,106 @@ impl Board {
                 (!g.is_empty()).then_some((m, g))
             })
             .collect()
+    }
+
+    /// A board without machines[] (older CLI, first cycle) = host + workers[] with no numbers.
+    pub fn cells(&self) -> Vec<Machine> {
+        if let Some(m) = self.machines.as_ref().filter(|m| !m.is_empty()) {
+            return m.clone();
+        }
+        let host = Machine {
+            name: "host".into(),
+            title: self.host.as_ref().and_then(|h| h.title.clone()),
+            kind: self.host.as_ref().and_then(|h| h.kind.clone()),
+            role: Some("host".into()),
+            ..Machine::default()
+        };
+        std::iter::once(host)
+            .chain(self.workers.iter().flatten().map(|w| Machine {
+                name: w.name.clone(),
+                title: w.title.clone(),
+                kind: w.kind.clone(),
+                role: Some("worker".into()),
+                up: w.up.clone(),
+                switch: w.switch.clone(),
+                reason: w.reason.clone(),
+                path: w.path.clone(),
+                ..Machine::default()
+            }))
+            .collect()
+    }
+
+    /// Host: agent cards working on this Mac (the Working column's group), not Sidekick jobs.
+    pub fn host_agents(&self) -> usize {
+        self.cards
+            .iter()
+            .filter(|c| {
+                c.state == "working"
+                    && c.machine.as_deref().unwrap_or("host") == "host"
+                    && c.source != "sidekick"
+            })
+            .count()
+    }
+
+    /// "1 agent working" / "3 agents working" ("No agent working" when `zero_word`).
+    pub fn agents_text(&self, zero_word: bool) -> String {
+        match self.host_agents() {
+            0 if zero_word => t("No agent working"),
+            1 => t("1 agent working"),
+            n => tf("%lld agents working", &[&n]),
+        }
+    }
+
+    /// How long a machine job runs, counted to machinesAt (else the board time), " · auto" added.
+    pub fn job_dur(&self, j: &MachineJob) -> String {
+        let r = self.machines_at.unwrap_or(self.ts);
+        let d = crate::model::fmt_dur((r - j.since.unwrap_or(r)).max(0));
+        if j.auto == Some(true) {
+            d + &t(" · auto")
+        } else {
+            d
+        }
+    }
+
+    /// VoiceOver value of a machine cell: everything it shows, every heavy mark too (D-41b).
+    pub fn cell_value(&self, m: &Machine) -> String {
+        let mut v = Vec::new();
+        if m.load.is_none() && m.cpu_pct.is_none() && m.mem_free_pct.is_none() {
+            v.push(t("no numbers"));
+        } else {
+            v.push(format!(
+                "{} {}, CPU {}, {} {}",
+                t("Load"),
+                fmt_load(m.load).unwrap_or_else(|| "–".into()),
+                fmt_pct(m.cpu_pct).map_or_else(|| "–".into(), |p| p + "%"),
+                t("Memory free"),
+                fmt_pct(m.mem_free_pct).map_or_else(|| "–".into(), |p| p + "%"),
+            ));
+        }
+        if m.is_host() {
+            v.push(self.agents_text(false));
+        } else if m.st() == MSt::Up && m.max_jobs.is_some() {
+            let (a, w) = m.slot_text();
+            v.push(a);
+            v.extend(w);
+        } else if matches!(m.st(), MSt::Off | MSt::Locked) {
+            v.push(t("Not taking jobs"));
+        }
+        for j in m.jobs.iter().flatten() {
+            let name = j.label.as_deref().or(j.cmd.as_deref()).unwrap_or("");
+            v.push(format!("{name}, {}", self.job_dur(j)));
+        }
+        if m.is_host() {
+            for h in m.heavy_sorted() {
+                v.push(format!(
+                    "{}: {}, {}",
+                    t("Heavy work outside Sidekick"),
+                    h.name,
+                    heavy_detail(h)
+                ));
+            }
+        }
+        v.join(", ")
     }
 
     /// D-11 S13: stale cards, oldest first.
@@ -749,6 +1041,135 @@ mod tests {
         assert_eq!(bd.source_name(chat), "Hermes chat");
         assert_eq!(column_title("stuck"), "Stuck or missed");
         assert_eq!(column_empty("decide"), "Nothing is waiting for you.");
+    }
+
+    #[test]
+    fn machines_sessions_follow_machines_swift() {
+        // U128b (Model.swift selftest): who first, then title and message count
+        let s =
+            |alias: Option<&str>, kind: Option<&str>, chat: Option<&str>, link: Option<&str>| {
+                Session {
+                    profile: "enterprise".into(),
+                    alias: alias.map(String::from),
+                    chat: chat.map(String::from),
+                    kind: kind.map(String::from),
+                    title: Some("Kanban".into()),
+                    messages: Some(336),
+                    link: link.map(String::from),
+                }
+            };
+        let g = s(
+            Some("Nova"),
+            Some("group"),
+            Some("PerumNet Enterprise Agents"),
+            None,
+        );
+        assert_eq!(
+            g.who(),
+            "Nova (enterprise) · Group: PerumNet Enterprise Agents"
+        );
+        assert_eq!(g.what(), "Kanban · 336 messages");
+        assert_eq!(
+            s(None, Some("dm"), None, None).who(),
+            "enterprise · Private chat"
+        );
+        assert_eq!(s(Some(""), None, None, None).who(), "enterprise");
+        let mut no_title = g.clone();
+        no_title.title = None;
+        assert_eq!(no_title.what(), "336 messages");
+        for (link, ok) in [
+            ("https://t.me/nova_bot", true),
+            ("https://t.me/nova_bot/42", true),
+            ("https://t.me/abc", false),
+            ("https://t.me/nova_bot?start=x", false),
+            ("https://t.me/nova_bot#x", false),
+            ("https://t.me/nova_bot/4x", false),
+            ("https://t.me.evil.com/nova_bot", false),
+            ("https://u@t.me/nova_bot", false),
+            ("https://t.me:8443/nova_bot", false),
+            ("http://t.me/nova_bot", false),
+        ] {
+            assert_eq!(
+                s(None, None, None, Some(link)).tg_link().is_some(),
+                ok,
+                "{link}"
+            );
+        }
+
+        // first cycle: no machines[] = host + workers[] without numbers
+        let bd = Demo::board().unwrap();
+        let cells = bd.cells();
+        let names: Vec<&str> = cells.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["host", "macbook-pro", "mac-studio", "macbook-air"]);
+        assert!(cells[0].is_host() && cells[0].title.as_deref() == Some("Mac mini"));
+        assert_eq!(
+            cells.iter().map(Machine::st).collect::<Vec<_>>(),
+            [MSt::Up, MSt::Up, MSt::Up, MSt::Off]
+        );
+        assert_eq!(cells[1].role_text(), "worker · Thunderbolt");
+        assert_eq!(cells[3].role_text(), "worker · switched off");
+        assert_eq!(bd.cell_value(&cells[3]), "no numbers, Not taking jobs");
+        // demo: docs + backend work on the host, the Sidekick job does not count
+        assert_eq!(bd.host_agents(), 2);
+        assert_eq!(bd.agents_text(true), "2 agents working");
+
+        // machines[] wins; state, switch wish, link, slots, VoiceOver value
+        let raw = br#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[],
+          "machinesAt":"2026-12-07T14:32:00+08:00",
+          "machines":[
+            {"name":"host","role":"host","load":4.14,"cpuPct":40.6,"memFreePct":38,
+             "jobs":[{"label":"render","cmd":"ffmpeg","since":"2026-12-07T14:30:00+08:00","auto":true}],
+             "heavy":[{"name":"node","cpuPct":180,"since":"2026-12-07T14:31:00+08:00"},{"name":"cc","cpuPct":320}]},
+            {"name":"a","role":"worker","up":"up","switch":"on","path":"lan","iface":"Wi-Fi","latencyMs":2.46,"running":2,"maxJobs":2,"waiting":3},
+            {"name":"b","role":"worker","up":"down","switch":"off","reason":"locked"},
+            {"name":"c","role":"worker","up":"off","switch":"off","reason":"manual"},
+            {"name":"d","role":"worker","up":"down","switch":"off","reason":"unreachable","since":"2026-12-07T14:00:00+08:00"}
+          ]}"#;
+        let b = Board::decode(raw).unwrap();
+        let c = b.cells();
+        assert_eq!(c.len(), 5);
+        assert_eq!(
+            c.iter().map(Machine::st).collect::<Vec<_>>(),
+            [MSt::Up, MSt::Up, MSt::Locked, MSt::Off, MSt::Down]
+        );
+        assert_eq!(
+            c.iter().map(Machine::wanted).collect::<Vec<_>>(),
+            [true, true, true, false, true]
+        );
+        assert_eq!(c[0].role_text(), "main Mac");
+        assert_eq!(c[1].link(), Some(Link::Wifi));
+        assert_eq!(c[1].role_text(), "worker · Wi-Fi · 2.5 ms");
+        assert_eq!(c[1].role_base(), "worker · Wi-Fi");
+        assert_eq!(c[2].role_text(), "Locked · waiting for password");
+        assert_eq!(
+            c[4].role_text(),
+            format!("Unreachable since {}", hm(c[4].since.unwrap()))
+        );
+        assert_eq!(
+            c[1].slot_text(),
+            ("2 of 2 jobs · full".into(), Some("3 waiting".into()))
+        );
+        assert_eq!(fmt_load(c[0].load).as_deref(), Some("4.1"));
+        assert_eq!(fmt_pct(c[0].cpu_pct).as_deref(), Some("41"));
+        assert_eq!(fmt_cores(Some(180.0)), "1.8");
+        let heavy: Vec<&str> = c[0]
+            .heavy_sorted()
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect();
+        assert_eq!(heavy, ["cc", "node"]);
+        let since = |s: &str| hm(crate::model::parse_ts(s).unwrap());
+        assert_eq!(
+            b.cell_value(&c[0]),
+            format!(
+                "Load 4.1, CPU 41%, Memory free 38%, 0 agents working, render, 2 min 0 s · auto, Heavy work outside Sidekick: cc, 3.2 cores · since –, Heavy work outside Sidekick: node, 1.8 cores · since {}",
+                since("2026-12-07T14:31:00+08:00")
+            )
+        );
+        assert_eq!(
+            b.cell_value(&c[1]),
+            "no numbers, 2 of 2 jobs · full, 3 waiting"
+        );
     }
 
     #[test]

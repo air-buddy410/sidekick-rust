@@ -1,7 +1,8 @@
 //! D4a pages of the main window: S8 Board (Board.swift), S15 Quota (Quota.swift), S16 Workers
 //! (Workers.swift), and the board's answer and close dialogs. Same layout style as window.rs:
 //! flipped views, frames computed top-down, every control wired through `Cx`.
-use crate::canvas::{self, Canvas, Shape};
+use crate::canvas::{self, Canvas, Flip, Shape};
+use crate::panel::release_confirm;
 use crate::ui::{
     Act, Cx, Wt, attributed, bg, color, digits, digits_w, font, frame, mono, mtm, ns, put, runs,
     symbol_image,
@@ -13,18 +14,22 @@ use objc2_app_kit::{
     NSCellImagePosition, NSControlSize, NSScrollView, NSTextAlignment, NSTextField, NSTextView,
     NSView,
 };
-use objc2_foundation::{NSDate, NSDateFormatter, NSLocale, NSPoint, NSRect, NSSize};
-use sidekick_app::board::{
-    Board, Card, Note, STATES, Tone, action_note, card_when, column_empty, column_title,
+use objc2_foundation::{
+    NSDate, NSDateFormatter, NSLocale, NSNumber, NSNumberFormatter, NSNumberFormatterStyle,
+    NSPoint, NSRect, NSSize,
 };
-use sidekick_app::model::{fmt_wait, hm};
+use sidekick_app::board::{
+    Board, Card, MSt, Machine as Cell, MachineJob, Note, STATES, Session, Tone, Usage, UsageRow,
+    action_note, card_when, column_empty, column_title, fmt_load, fmt_pct, heavy_detail,
+};
+use sidekick_app::model::{Link, fmt_tokens, fmt_wait, hm};
 use sidekick_app::quota::{
     Machine, QState, Source, Window, band, is_stale, quota_head, reset_lines, source_note,
     source_title, state_line, window_title,
 };
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
-use sidekick_app::view::{Dev, Rect};
+use sidekick_app::view::{Dev, Rect, in_anchor};
 use sidekick_app::workers::{
     Bars, HCardState, actions_why, card_fixes, day_list, fix_tint, health_cells, worker_sub,
 };
@@ -171,7 +176,14 @@ fn board_kind(b: &Board, m: Option<&str>) -> String {
 
 /// S8: header, note, the four columns (or the stale cards), the sources line. A worker shows the
 /// host's read-only copy, no actions (S22, D-42).
-pub fn board(cx: &mut Cx, doc: &NSView, dw: f64, all_done: bool, stale: bool) -> f64 {
+pub fn board(
+    cx: &mut Cx,
+    doc: &NSView,
+    dw: f64,
+    all_done: bool,
+    stale: bool,
+    releasing: Option<&str>,
+) -> f64 {
     let (th, st) = (cx.th, cx.st);
     let ro = st.role.as_deref() == Some("worker");
     let (x, cw) = (24.0, dw - 48.0);
@@ -324,10 +336,38 @@ pub fn board(cx: &mut Cx, doc: &NSView, dw: f64, all_done: bool, stale: bool) ->
     if let Some(n) = &st.board_note {
         y += note_line(cx, doc, x, y, cw, n) + 16.0;
     }
+    if let Some(ss) = b.sessions.as_deref().filter(|s| !ro && !s.is_empty()) {
+        y += session_rows(cx, doc, x, y, cw, ss) + 16.0;
+    }
     if stale {
         return stale_page(cx, doc, x, y, cw, b) + 8.0;
     }
+    // 16 + 8 = 24 to the columns (D-40a)
+    y += machines_block(cx, doc, x, y, cw, b, ro) + 24.0;
+    if let Some(w) = releasing.and_then(|n| st.status.as_ref()?.worker(n)) {
+        y += release_confirm(cx, doc, x, y, cw, w, None) + 16.0;
+    }
     y += columns(cx, doc, x, y, cw, b, ro, all_done) + 16.0;
+    if ro {
+        // D-42b: the host's queue, its waitMinutes, waiting counted to the copy's time
+        let bg = cx.panel_bg(doc);
+        let title = |n: &str| b.title(Some(n));
+        let h = crate::window::queue_table(
+            cx,
+            doc,
+            x,
+            y,
+            cw,
+            b.queue.as_deref().unwrap_or(&[]),
+            &title,
+            b.wait_minutes.unwrap_or(st.wait_minutes),
+            b.ts,
+        );
+        frame(&bg, x, y, cw, h);
+        y += h + 16.0;
+    } else if let Some(u) = &b.usage {
+        y += usage_panel(cx, doc, x, y, cw, u) + 16.0;
+    }
     let s = format!(
         "{} · {}",
         tf("%lld sources read", &[&b.sources_read()]),
@@ -336,6 +376,584 @@ pub fn board(cx: &mut Cx, doc: &NSView, dw: f64, all_done: bool, stale: bool) ->
     let (l, h) = cx.wrap(&s, &font(12.0, Wt::Regular), th.text2, cw);
     put(doc, &l, x, y, cw, h);
     y + h + 24.0
+}
+
+/// U128: one line per long open Hermes session, same shape as the source note. No actions; a
+/// Telegram link only when the chat handle is public.
+fn session_rows(cx: &mut Cx, doc: &NSView, x: f64, y: f64, cw: f64, ss: &[Session]) -> f64 {
+    let th = cx.th;
+    let h = cx.label(
+        &t("Long Hermes sessions"),
+        &font(12.0, Wt::Semibold),
+        th.text2,
+    );
+    put(doc, &h, x, y, cw, 16.0);
+    let mut cy = y + 16.0 + 6.0;
+    let (l, lh) = cx.wrap(
+        &t("Big by stored message count, not a measure of the model's context."),
+        &font(11.0, Wt::Regular),
+        th.text2,
+        cw,
+    );
+    put(doc, &l, x, cy, cw, lh);
+    cy += lh + 6.0;
+    for s in ss {
+        cx.symbol(doc, "clock", 12.0, th.warn, x, cy + 1.0);
+        let mut tw = cw - 18.0;
+        if let Some(u) = s.tg_link() {
+            let (bt, bw) = link(
+                cx,
+                &t("Telegram"),
+                Act::OpenUrl(u.to_string()),
+                th.text,
+                12.0,
+            );
+            bt.setAccessibilityLabel(Some(&ns(&t("Open in Telegram"))));
+            put(doc, &bt, x + cw - bw, cy + 5.0, bw, 22.0);
+            tw -= bw + 8.0;
+        }
+        let (who, what) = (s.who(), s.what());
+        let a = cx.label(&who, &font(13.0, Wt::Medium), th.text);
+        // one VoiceOver line per session
+        a.setAccessibilityLabel(Some(&ns(&format!("{who}, {what}"))));
+        put(doc, &a, x + 18.0, cy, tw, 17.0);
+        let w = cx.label(&what, &font(11.0, Wt::Regular), th.text2);
+        w.setAccessibilityElement(false);
+        put(doc, &w, x + 18.0, cy + 18.0, tw, 14.0);
+        cy += 32.0 + 6.0;
+    }
+    cy - 6.0 - y
+}
+
+/// S21 Machines block (D-40, D-41): one panel above the four columns, cell i over column i, same
+/// grid as the columns. A worker's switch sits outside its cell's VoiceOver element.
+fn machines_block(cx: &mut Cx, doc: &NSView, x: f64, y: f64, cw: f64, b: &Board, ro: bool) -> f64 {
+    let (th, st) = (cx.th, cx.st);
+    let h = cx.label(&t("Machines"), &font(15.0, Wt::Semibold), th.text);
+    put(doc, &h, x, y, 200.0, 20.0);
+    let rx = x + cw;
+    match b.machines_at {
+        None => {
+            let l = cx.label(&t("Reading machines…"), &font(13.0, Wt::Regular), th.text2);
+            let lw = cx.text_w(&l);
+            put(doc, &l, rx - lw, y + 2.0, lw, 17.0);
+            cx.spinner(doc, rx - lw - 22.0, y + 2.0);
+        }
+        // S22: on a worker the page head already says the board is old
+        Some(at) if st.now() - at > 180 && !(ro && (b.ts - at).abs() < 60) => {
+            let s = tf(
+                "Machine data from %@ · %lld min ago",
+                &[&hm(at), &((st.now() - at) / 60)],
+            );
+            let l = cx.label(&s, &font(13.0, Wt::Medium), th.warn);
+            let lw = cx.text_w(&l).min(cw - 120.0);
+            put(doc, &l, rx - lw, y + 2.0, lw, 17.0);
+            cx.symbol(doc, "clock", 12.0, th.warn, rx - lw - 20.0, y + 2.0);
+        }
+        _ => {}
+    }
+    let n = if cw >= 900.0 {
+        4
+    } else if cw >= 560.0 {
+        2
+    } else {
+        1
+    };
+    let colw = (cw - 12.0 * (n - 1) as f64) / n as f64;
+    let cells = b.cells();
+    let k = cells.len().clamp(1, n);
+    let pw = k as f64 * colw + (k - 1) as f64 * 12.0;
+    let top = y + 20.0 + 8.0;
+    let bg = cx.boxed(th.surface, 8.0);
+    bg.setBorderWidth(1.0);
+    bg.setBorderColor(&color(th.line));
+    doc.addSubview(&bg);
+    let mut cy = top;
+    for (r, row) in cells.chunks(n).enumerate() {
+        if r > 0 {
+            cx.hair(doc, x, cy, pw);
+            cy += 1.0;
+        }
+        let views: Vec<_> = row
+            .iter()
+            .map(|m| machine_cell(cx, b, m, colw, ro))
+            .collect();
+        let rh = views.iter().map(|(_, h)| *h).fold(0.0, f64::max);
+        for (i, ((v, _), m)) in views.iter().zip(row).enumerate() {
+            let x0 = x + i as f64 * (colw + 12.0);
+            if i > 0 {
+                put(doc, &cx.boxed(th.line, 0.0), x0 - 6.5, cy, 1.0, rh);
+            }
+            put(doc, v, x0, cy, colw, rh);
+            if m.is_host() || ro {
+                continue;
+            }
+            let (sx, sy) = (x0 + colw - 12.0 - 38.0, cy + 12.0);
+            let on = m.wanted();
+            if cx.busy(&Store::pending_key(&[
+                "switch",
+                &m.name,
+                if on { "off" } else { "on" },
+            ])) {
+                cx.spinner(doc, sx + 11.0, sy + 3.0);
+            } else {
+                let title = m.title.clone().unwrap_or_else(|| m.name.clone());
+                let a = Act::Toggle(m.name.clone(), !on);
+                cx.switch(doc, sx, sy, on, true, &tf("%@ as worker", &[&title]), "", a);
+            }
+        }
+        cy += rh;
+    }
+    frame(&bg, x, top, pw, cy - top);
+    cy - y
+}
+
+/// The cell's picture: the host's device, or a worker's device with its cable (style = path,
+/// colour = state, a gap = not connected, DBD §3).
+fn machine_pic(cx: &Cx, v: &NSView, b: &Board, m: &Cell, x: f64, y: f64) {
+    let th = cx.th;
+    let mut s = Vec::new();
+    if m.is_host() {
+        let kind = b
+            .host
+            .as_ref()
+            .and_then(|h| h.kind.as_deref())
+            .or(m.kind.as_deref());
+        let r = Rect::new(0.0, 0.0, 36.0, 24.0);
+        canvas::dev(&mut s, Dev::of(kind), r, th, true, false, 1.5);
+        put(v, &Canvas::new(cx.mtm, 36.0, 24.0, s), x, y, 36.0, 24.0);
+        return;
+    }
+    let ms = m.st();
+    let d = Dev::of(m.kind.as_deref().or(m.title.as_deref()));
+    let r = Rect::new(20.0, 0.0, 36.0, 24.0);
+    let e = in_anchor(d, r);
+    let lw = 2.0;
+    if let Some(l) = m.link().or((ms != MSt::Up).then_some(Link::Lan)) {
+        let col = match ms {
+            MSt::Down => th.fail,
+            MSt::Locked => th.warn,
+            MSt::Up => th.accent,
+            MSt::Off => th.text2,
+        };
+        let (dash, round) = canvas::dash(l, lw);
+        let parts: &[(f64, f64)] = if matches!(ms, MSt::Down | MSt::Locked) {
+            &[(0.0, 0.26), (0.64, 1.0)]
+        } else {
+            &[(0.0, 1.0)]
+        };
+        for &(a, z) in parts {
+            let (p, q) = ((e.0 * a, e.1), (e.0 * z, e.1));
+            s.push(Shape::Curve {
+                p: [p, p, q, q],
+                color: col,
+                lw,
+                dash: dash.clone(),
+                round,
+            });
+        }
+        s.push(Shape::Round {
+            r: Rect::new(e.0 - lw * 1.76, e.1 - lw * 1.7, lw * 2.2, lw * 3.4),
+            radius: lw * 0.6,
+            fill: Some((col, 1.0)),
+            stroke: None,
+        });
+    }
+    let dim = ms != MSt::Up;
+    canvas::dev(&mut s, d, r, th, !dim, dim, 1.5);
+    put(v, &Canvas::new(cx.mtm, 56.0, 24.0, s), x, y, 56.0, 24.0);
+}
+
+/// One machine (Machines.swift `MachineCell`), drawn in its own view and read by VoiceOver as one
+/// element: name, role, then everything it shows. Returns the view and its height.
+fn machine_cell(cx: &Cx, b: &Board, m: &Cell, w: f64, ro: bool) -> (Retained<Flip>, f64) {
+    let th = cx.th;
+    let v = Flip::new(cx.mtm);
+    let (host, ms) = (m.is_host(), m.st());
+    let dim = ms != MSt::Up;
+    let title = if host {
+        b.title(Some("host"))
+    } else {
+        m.title.clone().unwrap_or_else(|| m.name.clone())
+    };
+    let (px, iw) = (12.0, w - 24.0);
+    let mut y = 12.0;
+    machine_pic(cx, &v, b, m, px, y);
+    y += 24.0 + 8.0;
+    let tl = cx.label(
+        &title,
+        &font(14.0, Wt::Semibold),
+        if dim { th.text2 } else { th.text },
+    );
+    put(&v, &tl, px, y, iw, 18.0);
+    y += 18.0 + 2.0;
+    let role = m.role_text();
+    let (rf, rc, lock) = match ms {
+        _ if host => (font(12.0, Wt::Regular), th.text2, false),
+        MSt::Up => (digits(12.0), th.text2, false),
+        MSt::Off => (font(12.0, Wt::Regular), th.text2, false),
+        MSt::Down => (font(12.0, Wt::Medium), th.fail, false),
+        MSt::Locked => (font(12.0, Wt::Medium), th.warn, true),
+    };
+    let rl = cx.label(&role, &rf, rc);
+    if !host && ms == MSt::Up && cx.text_w(&rl) > iw {
+        // without the latency when it does not fit, then cut the end
+        rl.setStringValue(&ns(&m.role_base()));
+    }
+    if lock {
+        cx.symbol(&v, "lock", 11.0, rc, px, y + 1.0);
+        put(&v, &rl, px + 15.0, y, iw - 15.0, 16.0);
+    } else {
+        put(&v, &rl, px, y, iw, 16.0);
+    }
+    y += 16.0 + 12.0;
+    // "–" keeps the number columns aligned between cells (D-40c)
+    let stats = [
+        (fmt_load(m.load), "", t("Load"), 0.0, 62.0),
+        (fmt_pct(m.cpu_pct), "%", "CPU".to_string(), 62.0, 58.0),
+        (
+            fmt_pct(m.mem_free_pct),
+            "%",
+            t("Memory free"),
+            120.0,
+            iw - 120.0,
+        ),
+    ];
+    for (val, unit, name, sx, sw) in stats {
+        let (vc, uc) = (
+            color(if val.is_some() { th.text } else { th.text2 }),
+            color(th.text2),
+        );
+        let s = runs(&[
+            (
+                val.as_deref().unwrap_or("–"),
+                &digits_w(15.0, Wt::Semibold),
+                &vc,
+            ),
+            (
+                if val.is_some() { unit } else { "" },
+                &font(13.0, Wt::Medium),
+                &uc,
+            ),
+        ]);
+        let l = cx.label("", &font(15.0, Wt::Semibold), th.text);
+        l.setAttributedStringValue(&s);
+        put(&v, &l, px + sx, y, sw.max(0.0), 19.0);
+        let nl = cx.label(&name, &font(12.0, Wt::Regular), th.text2);
+        put(&v, &nl, px + sx, y + 21.0, sw.max(0.0), 16.0);
+    }
+    y += 19.0 + 2.0 + 16.0 + 12.0;
+    let jobs: &[MachineJob] = m.jobs.as_deref().unwrap_or(&[]);
+    let at = b.machines_at.is_some();
+    let line = |s: &str, f: &objc2_app_kit::NSFont, c: u32, y: f64| {
+        put(&v, &cx.label(s, f, c), px, y, iw, 16.0);
+    };
+    let sh = if host {
+        line(&b.agents_text(true), &digits(12.0), th.text2, y);
+        if jobs.is_empty() && at {
+            line(
+                &t("No Sidekick jobs"),
+                &font(12.0, Wt::Regular),
+                th.text2,
+                y + 17.0,
+            );
+            33.0
+        } else {
+            16.0
+        }
+    } else {
+        match (ms, m.max_jobs) {
+            (MSt::Up, Some(mx)) => {
+                let k = m.running.unwrap_or(jobs.len() as i64);
+                let full = k >= mx;
+                let n = mx.clamp(0, 8) as usize;
+                if n > 0 {
+                    let bw = ((iw - 3.0 * (n - 1) as f64) / n as f64).min(18.0);
+                    let bars = (0..n)
+                        .map(|i| Shape::Round {
+                            r: Rect::new(i as f64 * (bw + 3.0) + 0.5, 0.5, bw - 1.0, 3.0),
+                            radius: 2.0,
+                            fill: ((i as i64) < k).then_some((th.accent, 1.0)),
+                            stroke: ((i as i64) >= k).then_some((th.text2, 1.0)),
+                        })
+                        .collect();
+                    let bwid = n as f64 * (bw + 3.0);
+                    put(&v, &Canvas::new(cx.mtm, bwid, 4.0, bars), px, y, bwid, 4.0);
+                }
+                let (a, wt) = m.slot_text();
+                let f = digits_w(12.0, if full { Wt::Medium } else { Wt::Regular });
+                line(&a, &f, if full { th.text } else { th.text2 }, y + 10.0);
+                match wt {
+                    Some(wt) => {
+                        line(&wt, &digits(12.0), th.text2, y + 27.0);
+                        43.0
+                    }
+                    None => 26.0,
+                }
+            }
+            (MSt::Off | MSt::Locked, _) => {
+                line(&t("Not taking jobs"), &font(12.0, Wt::Regular), th.text2, y);
+                16.0
+            }
+            _ => {
+                line("–", &font(12.0, Wt::Regular), th.text2, y);
+                16.0
+            }
+        }
+    };
+    y += f64::max(sh, 53.0);
+    // B-20: before machines are read there is no job or mark data, so neither part is drawn
+    if at && ms == MSt::Up && (!host || !jobs.is_empty()) {
+        y += 12.0;
+        cx.hair(&v, px, y, iw);
+        y += 1.0 + 10.0;
+        if jobs.is_empty() {
+            line(&t("No jobs"), &font(12.0, Wt::Regular), th.text2, y);
+            y += 16.0;
+        }
+        for (i, j) in jobs.iter().take(3).enumerate() {
+            if i > 0 {
+                y += 8.0;
+            }
+            let name = j.label.as_deref().or(j.cmd.as_deref()).unwrap_or("");
+            put(
+                &v,
+                &cx.label(name, &font(13.0, Wt::Medium), th.text),
+                px,
+                y,
+                iw,
+                17.0,
+            );
+            line(&b.job_dur(j), &digits(12.0), th.text2, y + 18.0);
+            y += 34.0;
+        }
+        if jobs.len() > 3 {
+            // text, not a button (D-40d)
+            let s = if jobs.len() == 4 {
+                t("+1 more job in the Working column")
+            } else {
+                tf(
+                    "+%lld more jobs in the Working column",
+                    &[&(jobs.len() - 3)],
+                )
+            };
+            let (l, h) = cx.wrap(&s, &font(12.0, Wt::Regular), th.text2, iw);
+            put(&v, &l, px, y + 8.0, iw, h);
+            y += 8.0 + h;
+        }
+    }
+    if host && at {
+        y += 12.0;
+        cx.hair(&v, px, y, iw);
+        y += 1.0 + 10.0;
+        y += marks(cx, &v, px, y, iw, m, ro);
+    }
+    y += 12.0;
+    for s in v.subviews().iter() {
+        s.setAccessibilityElement(false);
+    }
+    tl.setAccessibilityElement(true);
+    tl.setAccessibilityLabel(Some(&ns(&format!("{title}, {role}, {}", b.cell_value(m)))));
+    (v, y)
+}
+
+/// D-41: heavy work outside Sidekick on the host; not an error, no button. Biggest CPU first, 3
+/// shown, the rest named on one line. Returns the height.
+fn marks(cx: &Cx, v: &NSView, x: f64, y: f64, w: f64, m: &Cell, ro: bool) -> f64 {
+    let th = cx.th;
+    let heavy = m.heavy_sorted();
+    let quiet = if !cx.st.report_running && !ro {
+        Some(t("Background report stopped: heavy work is not marked."))
+    } else if heavy.is_empty() {
+        Some(t("No heavy work outside Sidekick."))
+    } else {
+        None
+    };
+    if let Some(s) = quiet {
+        let (l, h) = cx.wrap(&s, &font(12.0, Wt::Regular), th.text2, w);
+        put(v, &l, x, y, w, h);
+        return h;
+    }
+    cx.symbol(v, "gauge.with.dots.needle.67percent", 12.0, th.warn, x, y);
+    let hl = cx.label(
+        &t("Heavy work outside Sidekick"),
+        &font(12.0, Wt::Semibold),
+        th.warn,
+    );
+    put(v, &hl, x + 17.0, y, w - 17.0, 16.0);
+    let mut cy = y + 16.0 + 6.0;
+    let rows: Vec<_> = heavy
+        .iter()
+        .take(3)
+        .map(|p| {
+            (
+                cx.label(&p.name, &mono(12.0), th.text),
+                cx.label(&heavy_detail(p), &digits(12.0), th.text2),
+            )
+        })
+        .collect();
+    // one line per program when it fits, else the numbers under the name
+    let one = rows
+        .iter()
+        .all(|(n, d)| cx.text_w(n) + 6.0 + cx.text_w(d) <= w);
+    for (i, (n, d)) in rows.iter().enumerate() {
+        if one {
+            if i > 0 {
+                cy += 4.0;
+            }
+            let nw = cx.text_w(n);
+            put(v, n, x, cy, nw, 16.0);
+            put(v, d, x + nw + 6.0, cy, w - nw - 6.0, 16.0);
+            cy += 16.0;
+        } else {
+            if i > 0 {
+                cy += 6.0;
+            }
+            put(v, n, x, cy, w, 16.0);
+            put(v, d, x, cy + 17.0, w, 16.0);
+            cy += 33.0;
+        }
+    }
+    if heavy.len() > 3 {
+        let rest = &heavy[3..];
+        let names = rest
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let s = if rest.len() == 1 {
+            tf("and 1 other program: %@", &[&names])
+        } else {
+            tf("and %lld other programs: %@", &[&rest.len(), &names])
+        };
+        put(
+            v,
+            &cx.label(&s, &font(12.0, Wt::Regular), th.text2),
+            x,
+            cy + 6.0,
+            w,
+            16.0,
+        );
+        cy += 6.0 + 16.0;
+    }
+    cy - y
+}
+
+/// R36: today's 9router usage per model under the board; no cost column; rows null = read failed.
+fn usage_panel(cx: &Cx, doc: &NSView, x: f64, y: f64, cw: f64, u: &Usage) -> f64 {
+    let th = cx.th;
+    let bg = cx.panel_bg(doc);
+    let (ix, iw) = (x + 16.0, cw - 32.0);
+    let mut cy = y + 16.0;
+    let title = cx.label(
+        &t("9router usage today"),
+        &font(15.0, Wt::Semibold),
+        th.text,
+    );
+    let tw = cx.text_w(&title);
+    put(doc, &title, ix, cy, tw, 20.0);
+    if let Some(s) = u.since {
+        let l = cx.label(
+            &tf("since %@", &[&hm(s)]),
+            &font(13.0, Wt::Regular),
+            th.text2,
+        );
+        put(doc, &l, ix + tw + 8.0, cy + 2.0, 200.0, 17.0);
+    }
+    cy += 20.0 + 12.0;
+    let Some(rows) = &u.rows else {
+        let l = cx.label(
+            &t("Not available right now."),
+            &font(13.0, Wt::Regular),
+            th.text2,
+        );
+        put(doc, &l, ix, cy, iw, 17.0);
+        cy += 17.0 + 16.0;
+        frame(&bg, x, y, cw, cy - y);
+        return cy - y;
+    };
+    let sum = |f: fn(&UsageRow) -> Option<i64>| rows.iter().filter_map(f).sum::<i64>();
+    let nums = |r: [i64; 4]| {
+        [
+            int(r[0]),
+            fmt_tokens(Some(r[1])),
+            fmt_tokens(Some(r[2])),
+            fmt_tokens(Some(r[3])),
+        ]
+    };
+    let mut grid: Vec<Vec<Retained<NSTextField>>> = vec![
+        ["Model", "Provider", "Requests", "Input", "Cache", "Output"]
+            .iter()
+            .map(|h| cx.label(&t(h), &font(13.0, Wt::Medium), th.text2))
+            .collect(),
+    ];
+    for r in rows {
+        let mut l = vec![
+            cx.label(r.model.as_deref().unwrap_or(""), &mono(13.0), th.text),
+            cx.label(r.provider.as_deref().unwrap_or(""), &digits(13.0), th.text2),
+        ];
+        let n = nums([
+            r.requests.unwrap_or(0),
+            r.input.unwrap_or(0),
+            r.cached.unwrap_or(0),
+            r.output.unwrap_or(0),
+        ]);
+        l.extend(n.iter().map(|s| cx.label(s, &digits(13.0), th.text)));
+        grid.push(l);
+    }
+    let tot = nums([
+        sum(|r| r.requests),
+        sum(|r| r.input),
+        sum(|r| r.cached),
+        sum(|r| r.output),
+    ]);
+    let bold = digits_w(13.0, Wt::Semibold);
+    let mut last = vec![
+        cx.label(&t("Total"), &bold, th.text),
+        cx.label("", &bold, th.text),
+    ];
+    last.extend(tot.iter().map(|s| cx.label(s, &bold, th.text)));
+    grid.push(last);
+    let mut ws = [0.0f64; 6];
+    for row in &grid {
+        for (i, l) in row.iter().enumerate() {
+            ws[i] = ws[i].max(cx.text_w(l));
+        }
+    }
+    let gw = ws.iter().sum::<f64>() + 24.0 * 5.0;
+    if gw > iw {
+        // shortcut: a too-narrow panel cuts the model column, not the numbers
+        ws[0] = (ws[0] - (gw - iw)).max(60.0);
+    }
+    let gw = gw.min(iw);
+    for (r, row) in grid.iter().enumerate() {
+        if r > 0 {
+            cy += 8.0;
+            cx.hair(doc, ix, cy, gw);
+            cy += 1.0 + 8.0;
+        }
+        let mut lx = ix;
+        for (i, l) in row.iter().enumerate() {
+            if i >= 2 {
+                l.setAlignment(NSTextAlignment::Right);
+            }
+            put(doc, l, lx, cy, ws[i], 17.0);
+            lx += ws[i] + 24.0;
+        }
+        cy += 17.0;
+    }
+    cy += 16.0;
+    frame(&bg, x, y, cw, cy - y);
+    cy - y
+}
+
+/// A whole number with the app language's grouping ("1,240" / "1.240").
+fn int(n: i64) -> String {
+    let f = NSNumberFormatter::new();
+    f.setLocale(Some(&NSLocale::localeWithLocaleIdentifier(&ns(lang()))));
+    f.setNumberStyle(NSNumberFormatterStyle::DecimalStyle);
+    f.stringFromNumber(&NSNumber::new_i64(n))
+        .map_or_else(|| n.to_string(), |s| s.to_string())
 }
 
 /// D-42c: no copy yet, or a broken one; no guessing at the host's version.
