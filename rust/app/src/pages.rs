@@ -433,12 +433,13 @@ fn machines_block(cx: &mut Cx, doc: &NSView, x: f64, y: f64, cw: f64, b: &Board,
     put(doc, &h, x, y, 200.0, 20.0);
     let rx = x + cw;
     match b.machines_at {
-        None => {
-            let l = cx.label(&t("Reading machines…"), &font(13.0, Wt::Regular), th.text2);
+        // Finished fallback for an old/empty board: cells below show "no numbers"; never spin forever.
+        None if b.machines.as_ref().is_none_or(|m| m.is_empty()) => {
+            let l = cx.label(&t("No machine data"), &font(13.0, Wt::Regular), th.text2);
             let lw = cx.text_w(&l);
             put(doc, &l, rx - lw, y + 2.0, lw, 17.0);
-            cx.spinner(doc, rx - lw - 22.0, y + 2.0);
         }
+        None => {}
         // S22: on a worker the page head already says the board is old
         Some(at) if st.now() - at > 180 && !(ro && (b.ts - at).abs() < 60) => {
             let s = tf(
