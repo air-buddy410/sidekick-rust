@@ -775,6 +775,15 @@ pub fn app_version() -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+/// The version in `sidekick version` output ("sidekick 1.4.5").
+pub fn cli_version(out: &[u8]) -> Option<String> {
+    let v = std::str::from_utf8(out)
+        .ok()?
+        .trim()
+        .strip_prefix("sidekick ")?;
+    (!v.trim().is_empty()).then(|| v.trim().to_string())
+}
+
 /// Helper used by the Store's lookAt: "gb(d)".
 pub fn gb(b: Option<i64>) -> String {
     fmt_bytes(b).unwrap_or_else(|| "–".into())
@@ -1206,6 +1215,10 @@ mod tests {
         assert_eq!(stage_text("bundle checked"), "App checked.");
         assert_eq!(stage_text("x y"), "x y");
         assert_eq!(app_version(), "1.4.5");
+        assert_eq!(cli_version(b"sidekick 1.4.5\n").as_deref(), Some("1.4.5"));
+        assert_eq!(cli_version(b"sidekick \n"), None);
+        assert_eq!(cli_version(b"usage: sidekick ..."), None);
+        assert_eq!(cli_version(&[0xff, 0xfe]), None);
     }
 
     #[test]
