@@ -3,6 +3,7 @@
 //! The JSON programs of bash 1.4.5 stay jq programs: bash `watch` already needs jq.
 use crate::board::board_doc;
 use crate::node::{Ctx, entries, json_file, mtime_ms};
+use crate::staticsrv::StaticServer;
 use crate::telegram::{kc_get, tg_send};
 use crate::{alive, bash_ok, die, intr, iso, js, now_s, qnow, usage};
 use serde_json::Value;
@@ -213,10 +214,12 @@ const MACHINES_KEY_JQ: &str = r##"[.workers[]? | [.name, .switch, .reason, .runn
 const BOARD_MERGE_JQ: &str =
     r##".usage = $u | .quota = $q | if .machines[0] then .machines[0].heavy = $h else . end"##;
 
-/// One watch process: web server pid/mode and the outbox queue counter (bash WEB_PID/WEB_MODE/QN).
+/// One watch process: login server child, static server handle, mode and the outbox queue counter
+/// (bash WEB_PID/WEB_MODE/QN).
 #[derive(Default)]
 pub struct WatchState {
     web_child: Option<Child>,
+    web_static: Option<StaticServer>,
     web_mode: String,
     // bash: WEB_PORT=$(cfg web.port) once at startup; a later config edit does not move or stop the page.
     web_port: String,
@@ -1312,10 +1315,6 @@ fn watch_uninstall() {
 
 // ---- web_serve (R35 U8, D-42c, BSD 8.2/8.5) ----
 
-fn executable(p: &Path) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
-
 fn web_alive(ws: &mut WatchState) -> bool {
     if let Some(ch) = ws.web_child.as_mut() {
         match ch.try_wait() {
@@ -1326,8 +1325,21 @@ fn web_alive(ws: &mut WatchState) -> bool {
     false
 }
 
+fn static_alive(ws: &mut WatchState) -> bool {
+    if ws.web_static.as_ref().is_some_and(StaticServer::is_running) {
+        return true;
+    }
+    ws.web_static = None;
+    false
+}
+
 fn stop_web(ws: &mut WatchState) {
-    if let Some(mut ch) = ws.web_child.take() {
+    if let Some(mut srv) = ws.web_static.take() {
+        srv.stop();
+    }
+    if let Some(mut ch) = ws.web_child.take()
+        && !matches!(ch.try_wait(), Ok(Some(_)))
+    {
         let pid = ch.id() as libc::pid_t;
         // SAFETY: SIGTERM to our own web server child; no memory is touched.
         unsafe {
@@ -1356,7 +1368,7 @@ fn web_serve(ctx: &Ctx, ws: &mut WatchState) {
     let port = ws.web_port.clone();
     let lg = ctx.conf.get("web.login").unwrap_or_else(|| "false".into());
     // Switching web.login restarts the server in the other mode on the next cycle.
-    if ws.web_child.is_some() && ws.web_mode != lg {
+    if (ws.web_child.is_some() || ws.web_static.is_some()) && ws.web_mode != lg {
         stop_web(ws);
     }
     let webdir = ctx.st.join("web");
@@ -1445,37 +1457,19 @@ fn web_serve(ctx: &Ctx, ws: &mut WatchState) {
             }
         }
     }
-    if web_alive(ws) {
+    if static_alive(ws) {
         return;
     }
     ws.web_mode = lg;
-    if executable(Path::new("/usr/bin/ruby")) {
-        let mut c = Command::new("/usr/bin/ruby");
-        c.args([
-            "-run",
-            "-e",
-            "httpd",
-            "--",
-            "--bind-address=127.0.0.1",
-            &format!("--port={port}"),
-            "--do-not-reverse-lookup",
-        ])
-        .arg(&webdir);
-        if let Some(ch) = spawn_web(c, &log) {
-            let pid = ch.id();
-            ws.web_child = Some(ch);
-            wlog(&format!("web page on 127.0.0.1:{port} (pid {pid})"));
-        }
-    } else {
-        let mut c = Command::new("python3");
-        c.args(["-m", "http.server", "--bind", "127.0.0.1", "--directory"])
-            .arg(&webdir)
-            .arg(&port);
-        if let Some(ch) = spawn_web(c, &log) {
-            let pid = ch.id();
-            ws.web_child = Some(ch);
-            wlog(&format!("web page on 127.0.0.1:{port} (pid {pid})"));
-        }
+    let Ok(port_num) = port.parse::<u16>() else {
+        return;
+    };
+    if let Ok(srv) = StaticServer::start(&webdir, port_num) {
+        ws.web_static = Some(srv);
+        wlog(&format!(
+            "web page on 127.0.0.1:{port} (pid {})",
+            std::process::id()
+        ));
     }
 }
 
