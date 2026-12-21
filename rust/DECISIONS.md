@@ -567,3 +567,30 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   after >=2.5 s (so the timeout path actually ran), then asserts the child is gone after SIGKILL. Both board
   tests still use the same fake adaptor; no CLI code changed.
 
+## Rust release tooling (1.4.5)
+
+- **`rust/tools/release.sh [out-dir]`** builds and packages the release (default `rust/app/build/release`,
+  resolved from the repo root): `V` is `CFBundleShortVersionString` from `rust/app/Resources/Info.plist`,
+  and `rust/Cargo.toml` (CLI) and `rust/app/Cargo.toml` (app) must carry the same `V` (X.Y.Z or it fails).
+  It runs `rust/app/build.sh`, `codesign --verify --deep --strict` on `rust/app/build/Sidekick.app`, the app
+  `--selftest`, then `rust/tools/verify-sidekick.sh` before writing `Sidekick-<V>.zip`
+  (`ditto -c -k --keepParent --norsrc`), `Sidekick-<V>.dmg` (HFS+, UDZO, `/Applications` link) and
+  `SHA256SUMS` (`shasum -a 256` of both, lines `<sha256>  Sidekick-<V>.zip|dmg`). Contract before ok: `V` is
+  X.Y.Z; a `v*` tag on HEAD must be exactly `v<V>`; the out dir holds exactly `Sidekick-<V>.zip`,
+  `Sidekick-<V>.dmg`, `SHA256SUMS`; both SHA lines match; the zip root is only `Sidekick.app` with no `..`
+  path and no symlink entry (what `update.rs` accepts, U82-U84). Failure exits non-zero with
+  `release contract: ...`; success prints the SHA lines and `release contract ok: tag v<V>, assets, SHA256SUMS`.
+- **Bundle without Ruby**: `rust/app/build.sh` copies only `web/index.html` into `Contents/Resources/web/`.
+  The static page is served in-process (`staticsrv.rs`) and the login page by the hidden `web-serve`
+  subcommand, both Rust; the bundle ships no `server.rb`. `rust/web/server.rb` and `rust/tests/web/server.rb`
+  stay as the behavior reference and for the compat harness (`rust/build.rs` still copies `server.rb` next to
+  `target/release/sidekick`, not into the bundle).
+- **`rust/tools/verify-sidekick.sh [Sidekick.app]`** (default `rust/app/build/Sidekick.app`) is the local
+  release check: bundle + `Info.plist` present, `CFBundleIdentifier` `io.github.sidekick`, `codesign --verify
+  --deep --strict`, bundled CLI `version` == `sidekick <V>` == `Info.plist`, app `--selftest`, bundled CLI
+  `version` == root `rust/target/release/sidekick`, no `server.rb` anywhere in the bundle, and no ruby/python
+  web-server spawn in the release binaries (`strings`: `/usr/bin/ruby`, `/usr/bin/python`, `python3 -m
+  http.server`, `-run -e httpd` absent) or literal spawn in `rust/src`/`rust/app/src`. Exit 0 with one summary
+  line, else 1. The opt-in `SIDEKICK_RUBY` swap override in `update.rs` (C2a compat hook, CLI logic untouched
+  and not a web-server path) stays.
+
