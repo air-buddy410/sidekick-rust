@@ -1,0 +1,414 @@
+//! What the windows show, without AppKit (wave D3): pages, the S2 keyboard order, the history
+//! filter, the window height and the topology geometry of `App.swift` / `Window.swift` / `Theme.swift`.
+use crate::model::{JobRecord, Outcome};
+use crate::strings::t;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Overview,
+    Board,
+    Quota,
+    Workers,
+    History,
+    Tools,
+    Settings,
+    /// S7 is its own window in 1.4.5; D3 shows it as a placeholder page, never in the sidebar
+    Setup,
+}
+
+impl Page {
+    /// `-open` values, as 1.4.5.
+    pub fn parse(s: &str) -> Option<Page> {
+        Some(match s {
+            "ringkasan" => Page::Overview,
+            "papan" => Page::Board,
+            "kuota" => Page::Quota,
+            "worker" => Page::Workers,
+            "riwayat" => Page::History,
+            "alat" => Page::Tools,
+            "pengaturan" => Page::Settings,
+            "setup" => Page::Setup,
+            _ => return None,
+        })
+    }
+
+    pub fn title(self) -> String {
+        t(match self {
+            Page::Overview => "Overview",
+            Page::Board => "Board",
+            Page::Quota => "Quota",
+            Page::Workers => "Workers",
+            Page::History => "History",
+            Page::Tools => "Tools",
+            Page::Settings => "Settings",
+            Page::Setup => "Set up Sidekick",
+        })
+    }
+
+    /// D-20 order; a worker has no Tools and no Workers page (R15, D-42d).
+    pub fn sidebar(worker: bool) -> Vec<Page> {
+        [
+            Page::Overview,
+            Page::Board,
+            Page::Quota,
+            Page::Workers,
+            Page::History,
+            Page::Tools,
+            Page::Settings,
+        ]
+        .into_iter()
+        .filter(|p| !worker || !matches!(p, Page::Tools | Page::Workers))
+        .collect()
+    }
+}
+
+/// One stop of the S2 arrow-key order (`MenuPanel.entries`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    Fix,
+    Worker(usize),
+    Cancel,
+    Release,
+    Open,
+    Refresh,
+    Update,
+    About,
+    Quit,
+}
+
+/// Problem button, one row per worker (none on a worker Mac), Cancel then Release while the
+/// confirm is open, then the menu items in screen order (review #8, v3 S2-b).
+pub fn entries(top: bool, workers: usize, releasing: bool) -> Vec<Entry> {
+    let mut e = Vec::new();
+    if top {
+        e.push(Entry::Fix);
+    }
+    e.extend((0..workers).map(Entry::Worker));
+    if releasing {
+        e.extend([Entry::Cancel, Entry::Release]);
+    }
+    e.extend([
+        Entry::Open,
+        Entry::Refresh,
+        Entry::Update,
+        Entry::About,
+        Entry::Quit,
+    ]);
+    e
+}
+
+/// Arrow key: next or previous stop, wrapping; nothing focused yet = first (down) or last (up).
+pub fn step(e: &[Entry], cur: Option<Entry>, down: bool) -> Option<Entry> {
+    let n = e.len();
+    match cur.and_then(|c| e.iter().position(|x| *x == c)) {
+        None if down => e.first().copied(),
+        None => e.last().copied(),
+        Some(i) => Some(e[if down { (i + 1) % n } else { (i + n - 1) % n }]),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter {
+    All,
+    Failed,
+    OnHost,
+}
+
+pub fn matches(r: &JobRecord, f: Filter) -> bool {
+    match f {
+        Filter::All => true,
+        Filter::Failed => r.is_problem(),
+        Filter::OnHost => r.outcome() == Outcome::OnHost,
+    }
+}
+
+/// S4 opens on the newest problem, else the newest job (`History.pickDefault`).
+pub fn pick_default(h: &[JobRecord]) -> Option<String> {
+    h.iter()
+        .find(|r| r.is_problem())
+        .or(h.first())
+        .map(|r| r.id.clone())
+}
+
+/// DBD §5 (`App.swift windowHeight`): S3 header + topology + services + jobs + live log, at least
+/// 600 so S4 (10 rows + detail) fits, at most the screen minus the title bar.
+pub fn window_height(workers: usize, jobs: usize, is_worker: bool, screen: f64) -> f64 {
+    let n = workers.max(1) as f64;
+    let j = jobs as f64;
+    let topo = (92.0 * n).max(196.0) + 40.0;
+    let table = if jobs == 0 { 40.0 } else { 32.0 + 28.0 * j };
+    let logs = if jobs == 0 || is_worker {
+        0.0
+    } else {
+        16.0 + 56.0 + (j / 2.0).ceil() * 151.0
+    };
+    let want = 52.0 + 48.0 + 32.0 + 48.0 + topo + 81.0 + table + 37.0 + 8.0 + logs;
+    (screen - 28.0).min(want.max(600.0))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub fn new(x: f64, y: f64, w: f64, h: f64) -> Rect {
+        Rect { x, y, w, h }
+    }
+    pub fn max_x(&self) -> f64 {
+        self.x + self.w
+    }
+    pub fn max_y(&self) -> f64 {
+        self.y + self.h
+    }
+    pub fn mid_y(&self) -> f64 {
+        self.y + self.h / 2.0
+    }
+}
+
+pub type Pt = (f64, f64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dev {
+    Mini,
+    Laptop,
+    Studio,
+}
+
+impl Dev {
+    pub fn of(kind: Option<&str>) -> Dev {
+        let k = kind.unwrap_or("").to_lowercase();
+        if k.contains("studio") {
+            Dev::Studio
+        } else if k.contains("mini") {
+            Dev::Mini
+        } else {
+            Dev::Laptop
+        }
+    }
+}
+
+/// Topology strip: host left, one row per worker right (`Topology` in App.swift). Top-left origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Topo {
+    pub big: bool,
+    pub n: usize,
+    pub row_h: f64,
+    pub h: f64,
+}
+
+impl Topo {
+    /// `tall`: S2 v1.3, a job line can take two lines in the menu.
+    pub fn new(big: bool, workers: usize, tall: bool) -> Topo {
+        let n = workers.max(1);
+        let row_h = if big {
+            92.0
+        } else if tall {
+            62.0
+        } else {
+            50.0
+        };
+        let rows = row_h * n as f64;
+        let h = if big {
+            rows.max(196.0) + 40.0
+        } else {
+            rows.max(92.0) + 8.0
+        };
+        Topo { big, n, row_h, h }
+    }
+    pub fn host(&self) -> Rect {
+        if self.big {
+            Rect::new(24.0, self.h / 2.0 - 104.0, 150.0, 92.0)
+        } else {
+            Rect::new(16.0, self.h / 2.0 - 30.0, 54.0, 32.0)
+        }
+    }
+    pub fn worker(&self, i: usize) -> Rect {
+        let top = (self.h - self.row_h * self.n as f64) / 2.0;
+        let (x, w, h) = if self.big {
+            (330.0, 78.0, 48.0)
+        } else {
+            (104.0, 38.0, 24.0)
+        };
+        Rect::new(x, top + self.row_h * (i as f64 + 0.5) - h / 2.0, w, h)
+    }
+    /// Where a worker's text row starts (right of its icon).
+    pub fn row_x(&self) -> f64 {
+        self.worker(0).max_x() + if self.big { 18.0 } else { 8.0 }
+    }
+}
+
+/// Line origins spread along the host's right side so lines never stack on one point.
+pub fn out_anchor(r: Rect, i: usize, n: usize) -> Pt {
+    let bh = r.w * 0.92 / 2.5;
+    let top = r.y + r.h * 0.86 - bh;
+    let f = if n <= 1 {
+        0.5
+    } else {
+        0.25 + 0.5 * i as f64 / (n - 1) as f64
+    };
+    (r.x + r.w * 0.96, top + bh * f)
+}
+
+pub fn in_anchor(d: Dev, r: Rect) -> Pt {
+    match d {
+        Dev::Mini => (r.x + r.w * 0.04, r.y + r.h * 0.7),
+        Dev::Laptop => (r.x, r.y + r.h * 0.77),
+        Dev::Studio => (r.x + r.w * 0.18, r.y + r.h * 0.7),
+    }
+}
+
+/// The S-shaped cable from `a` to `b` (`drawLink`).
+pub fn link_curve(a: Pt, b: Pt) -> [Pt; 4] {
+    let dx = ((b.0 - a.0) * 0.55).max(20.0);
+    [a, (a.0 + dx, a.1), (b.0 - dx, b.1), b]
+}
+
+/// The part of a cubic between parameters t0 and t1 (de Casteljau): the gap of a cable that is
+/// not connected (`trimmedPath` 0–0.42 and 0.58–1).
+pub fn sub_cubic(p: [Pt; 4], t0: f64, t1: f64) -> [Pt; 4] {
+    let lerp = |a: Pt, b: Pt, t: f64| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+    let split = |p: [Pt; 4], t: f64| -> ([Pt; 4], [Pt; 4]) {
+        let (ab, bc, cd) = (
+            lerp(p[0], p[1], t),
+            lerp(p[1], p[2], t),
+            lerp(p[2], p[3], t),
+        );
+        let (abc, bcd) = (lerp(ab, bc, t), lerp(bc, cd, t));
+        let m = lerp(abc, bcd, t);
+        ([p[0], ab, abc, m], [m, bcd, cd, p[3]])
+    };
+    let right = split(p, t0).1;
+    if t0 >= 1.0 {
+        return right;
+    }
+    split(right, ((t1 - t0) / (1.0 - t0)).clamp(0.0, 1.0)).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(id: &str, status: Option<&str>, fallback: bool) -> JobRecord {
+        JobRecord {
+            id: id.into(),
+            status: status.map(String::from),
+            fallback,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn menu_order_follows_swift_entries() {
+        use Entry::*;
+        assert_eq!(
+            entries(true, 2, false),
+            [
+                Fix,
+                Worker(0),
+                Worker(1),
+                Open,
+                Refresh,
+                Update,
+                About,
+                Quit
+            ]
+        );
+        // the confirm sits right under the strip: Cancel, Release, then the menu
+        assert_eq!(
+            entries(false, 1, true),
+            [
+                Worker(0),
+                Cancel,
+                Release,
+                Open,
+                Refresh,
+                Update,
+                About,
+                Quit
+            ]
+        );
+        let e = entries(false, 0, false);
+        assert_eq!(step(&e, None, true), Some(Open));
+        assert_eq!(step(&e, None, false), Some(Quit));
+        assert_eq!(step(&e, Some(Quit), true), Some(Open), "wraps");
+        assert_eq!(step(&e, Some(Open), false), Some(Quit), "wraps back");
+        // a stop that left the list (the confirm closed) starts over
+        assert_eq!(step(&e, Some(Release), true), Some(Open));
+    }
+
+    #[test]
+    fn history_filter_counts_and_default_selection() {
+        let h = vec![
+            rec("a", Some("ok"), false),
+            rec("b", Some("ok"), true),
+            rec("c", Some("failed"), false),
+            rec("d", Some("expired"), false),
+            rec("e", None, false),
+        ];
+        let n = |f| h.iter().filter(|r| matches(r, f)).count();
+        assert_eq!(
+            (n(Filter::All), n(Filter::Failed), n(Filter::OnHost)),
+            (5, 2, 1)
+        );
+        assert_eq!(
+            pick_default(&h).as_deref(),
+            Some("c"),
+            "newest problem first"
+        );
+        assert_eq!(
+            pick_default(&h[..2]).as_deref(),
+            Some("a"),
+            "else the newest job"
+        );
+        assert_eq!(pick_default(&[]), None);
+    }
+
+    #[test]
+    fn window_height_has_floor_and_screen_cap() {
+        assert_eq!(window_height(1, 0, false, 2000.0), 600.0);
+        let three = window_height(3, 3, false, 2000.0);
+        assert!(three > 600.0 && three < 1972.0, "{three}");
+        assert_eq!(window_height(3, 9, false, 900.0), 872.0);
+        assert!(
+            window_height(3, 3, true, 2000.0) < three,
+            "a worker has no live log"
+        );
+    }
+
+    #[test]
+    fn topology_geometry_matches_swift() {
+        // S2, one worker: H = max(92, 50) + 8, host box under the middle, icon at x 104
+        let s = Topo::new(false, 1, false);
+        assert_eq!(s.h, 100.0);
+        assert_eq!(s.host(), Rect::new(16.0, 20.0, 54.0, 32.0));
+        assert_eq!(s.worker(0), Rect::new(104.0, 38.0, 38.0, 24.0));
+        assert_eq!(s.row_x(), 150.0);
+        // S3, three workers: rows of 92, H = 276 + 40
+        let b = Topo::new(true, 3, false);
+        assert_eq!((b.h, b.row_x()), (316.0, 426.0));
+        assert_eq!(b.worker(2).mid_y(), 20.0 + 92.0 * 2.5);
+        assert_eq!(Dev::of(Some("Mac Studio")), Dev::Studio);
+        assert_eq!(Dev::of(Some("Mac mini")), Dev::Mini);
+        assert_eq!(Dev::of(None), Dev::Laptop);
+    }
+
+    #[test]
+    fn cable_gap_pieces_lie_on_the_curve() {
+        let c = link_curve((0.0, 0.0), (100.0, 40.0));
+        assert_eq!(sub_cubic(c, 0.0, 1.0), c);
+        let (a, b) = (sub_cubic(c, 0.0, 0.42), sub_cubic(c, 0.58, 1.0));
+        assert_eq!(a[0], c[0]);
+        assert_eq!(b[3], c[3]);
+        // the S curve is point-symmetric, so the gap is centred on (50, 20)
+        let mid = ((a[3].0 + b[0].0) / 2.0, (a[3].1 + b[0].1) / 2.0);
+        assert!(
+            (mid.0 - 50.0).abs() < 1e-9 && (mid.1 - 20.0).abs() < 1e-9,
+            "{mid:?}"
+        );
+        assert!(a[3].0 < 50.0 && b[0].0 > 50.0);
+    }
+}
