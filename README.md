@@ -16,9 +16,17 @@ Swift) is being ported: wave D1 has the menu bar item and its status panel; the 
 
     cd rust && cargo build --release   # the CLI (target/release/sidekick); add --workspace for the app binary
 
-The app bundle (Rust only; `xcrun actool` for the icon catalog):
+The app bundle needs macOS 14 or later. Rust only (`xcrun actool` for the icon catalog), no Swift:
 
     rust/app/build.sh                  # → rust/app/build/Sidekick.app, signed ad hoc, selftest run
+
+## Release
+
+    rust/tools/release.sh [out-dir]    # → Sidekick-<V>.zip, Sidekick-<V>.dmg, SHA256SUMS (default rust/app/build/release)
+    rust/tools/verify-sidekick.sh [Sidekick.app]   # local bundle check: signature, versions, selftest, no Ruby/Python server
+
+Sidekick 1.4.5 runs without Swift or Ruby at runtime: the CLI, app and both web pages (static and login) are
+Rust in the bundle, and `server.rb` is not shipped. Attach the three release files to the Git tag `v1.4.5`.
 
 ## Run the app
 
