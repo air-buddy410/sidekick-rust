@@ -531,7 +531,8 @@ impl Paths {
     pub fn update_run_log(&self) -> PathBuf {
         self.home.join("state/update/app-run.log")
     }
-    /// App-only values Swift kept in UserDefaults (`seenFailuresAt`, `updateTriedAt`, `updateLater`).
+    /// App-only values Swift kept in UserDefaults (`seenFailuresAt`, `updateLater`); `updateTriedAt`
+    /// stays in memory like Swift's `@ObservationIgnored`.
     pub fn prefs_file(&self) -> PathBuf {
         self.home.join("state/app-prefs.json")
     }
@@ -548,11 +549,23 @@ impl Paths {
         env: &[(&str, &str)],
         ok: &[i32],
     ) -> Result<Vec<u8>, String> {
+        self.run_cli_with_timeout(args, input, env, ok, cli_timeout(args))
+    }
+
+    /// `run_cli` with an explicit limit; `None` waits as long as the CLI runs (Swift `runCLI`).
+    pub fn run_cli_with_timeout(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        env: &[(&str, &str)],
+        ok: &[i32],
+        timeout: Option<Duration>,
+    ) -> Result<Vec<u8>, String> {
         let exe = self
             .cli
             .as_deref()
             .ok_or_else(|| t("The sidekick CLI was not found."))?;
-        run(exe, args, input, env, ok, CLI_TIMEOUT)
+        run(exe, args, input, env, ok, timeout)
     }
 }
 
@@ -560,13 +573,26 @@ impl Paths {
 /// reported as a dead CLI.
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// `health updates` runs `softwareupdate -l` on the worker, capped at 120 s by the CLI itself.
+pub const UPDATES_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Per-command limit: `health updates` waits past the CLI's 120 s cap, `app push` (rsync + waiting
+/// for the worker) has no limit like Swift `runCLI`, everything else keeps the 30 s `status` cap.
+pub fn cli_timeout(args: &[&str]) -> Option<Duration> {
+    match args {
+        ["health", "updates", ..] => Some(UPDATES_TIMEOUT),
+        ["app", "push", ..] => None,
+        _ => Some(CLI_TIMEOUT),
+    }
+}
+
 fn run(
     exe: &Path,
     args: &[&str],
     input: Option<&[u8]>,
     env: &[(&str, &str)],
     ok: &[i32],
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Vec<u8>, String> {
     let mut c = Command::new(exe)
         .args(args)
@@ -593,14 +619,15 @@ fn run(
     };
     let out = drain(c.stdout.take().map(|p| Box::new(p) as _));
     let err = drain(c.stderr.take().map(|p| Box::new(p) as _));
-    let end = Instant::now() + timeout;
+    let end = timeout.map(|t| Instant::now() + t);
     let st = loop {
         match c.try_wait().map_err(|e| e.to_string())? {
             Some(s) => break s,
-            None if Instant::now() >= end => {
+            None if end.is_some_and(|e| Instant::now() >= e) => {
                 let _ = c.kill();
                 let _ = c.wait();
-                return Err(format!("no answer after {} s", timeout.as_secs_f32()));
+                let t = timeout.unwrap_or_default();
+                return Err(format!("no answer after {} s", t.as_secs_f32()));
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -1511,7 +1538,7 @@ mod tests {
         let exe = dir.join("sidekick");
         std::fs::write(
             &exe,
-            "#!/bin/sh\ncase $1 in\n echo) cat; echo \"$SK_X\";;\n fail) echo 'sidekick: boom' >&2; exit 2;;\n quiet) exit 3;;\n slow) sleep 5;;\nesac\n",
+            "#!/bin/sh\ncase $1 in\n echo) cat; echo \"$SK_X\";;\n fail) echo 'sidekick: boom' >&2; exit 2;;\n quiet) exit 3;;\n slow) sleep 5;;\n slow-ok) sleep 1; echo done;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1525,9 +1552,48 @@ mod tests {
         assert_eq!(p.run_cli(&["quiet"], None, &[], &[0]), Err("exit 3".into()));
         assert_eq!(p.run_cli(&["quiet"], None, &[], &[0, 3]), Ok(vec![]));
         let t0 = Instant::now();
-        let r = run(&exe, &["slow"], None, &[], &[0], Duration::from_millis(300));
+        let r = run(
+            &exe,
+            &["slow"],
+            None,
+            &[],
+            &[0],
+            Some(Duration::from_millis(300)),
+        );
         assert!(
             r.unwrap_err().starts_with("no answer after") && t0.elapsed() < Duration::from_secs(3)
+        );
+        // per-command defaults: health updates outlives the CLI's 120 s cap, app push has no
+        // limit like Swift runCLI, status keeps 30 s
+        assert_eq!(CLI_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(cli_timeout(&["status", "--json"]), Some(CLI_TIMEOUT));
+        assert_eq!(
+            cli_timeout(&["health", "updates", "mb"]),
+            Some(UPDATES_TIMEOUT)
+        );
+        assert!(UPDATES_TIMEOUT >= Duration::from_secs(150));
+        assert_eq!(cli_timeout(&["app", "push", "mb"]), None);
+        // the limit is injectable: a 1 s CLI finishes under 2 s, is killed at 200 ms
+        let t0 = Instant::now();
+        assert_eq!(
+            p.run_cli_with_timeout(&["slow-ok"], None, &[], &[0], Some(Duration::from_secs(2))),
+            Ok(b"done\n".to_vec())
+        );
+        assert!(t0.elapsed() >= Duration::from_secs(1));
+        let t0 = Instant::now();
+        let r = p.run_cli_with_timeout(
+            &["slow-ok"],
+            None,
+            &[],
+            &[0],
+            Some(Duration::from_millis(200)),
+        );
+        assert!(
+            r.unwrap_err().starts_with("no answer after") && t0.elapsed() < Duration::from_secs(1)
+        );
+        assert_eq!(
+            p.run_cli_with_timeout(&["slow-ok"], None, &[], &[0], None),
+            Ok(b"done\n".to_vec())
         );
         // a refresh with a failing CLI keeps the last status and records the error
         let mut sn = snap(HOST);

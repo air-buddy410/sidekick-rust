@@ -441,3 +441,32 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
 - **`fmt_tokens`**: matches Foundation `compactName` with `significantDigits(1...3)` — exact-decimal rounding to 3 significant digits, ties to even, promoting a rounded `1000K` to `1M` (`9995 → 10K`, `999500 → 1M`, `1_240_000 → 1.24M`); decimal separator and units follow the app language.
 - **Demo**: scenes are fixed data (`Demo::*`) and never touch the CLI, config, logs or real state; the worker scenes show no board because D2 has no `-demoBoardFile` flag (a worker board is the host's `readOnly` copy only).
 
+## App wave D4 fixes: CLI timeouts, install scheduler, prefs, login agent, non-bundle notifications
+
+- **CLI timeouts per command (TAHAN-1)**: `Paths::run_cli` picks the limit from the args (`model.rs`
+  `cli_timeout`): `health updates` waits 150 s (the CLI caps `softwareupdate -l` at 120 s,
+  `src/health.rs`), `app push` has no limit (rsync + waiting for worker jobs, like Swift `runCLI`), and
+  every other call keeps `CLI_TIMEOUT` 30 s for `status`. `run_cli_with_timeout(..., Option<Duration>)`
+  injects a limit; tests: a 1 s fake CLI succeeds under 2 s, is killed at 200 ms, and `None` waits.
+- **Poll thread while installing (TAHAN-2)**: the poll loop keeps two clocks (`ui.rs` `poll_due`):
+  `poll_install` reads the install stage every 500 ms while `sidekick update` runs, and `refresh`
+  (status, board, health, notifications) keeps its own `pollSeconds` interval; a poke forces a refresh
+  instead of skipping it while installing. Tests: `poll_due` covers the independent schedules, and a
+  store test runs `refresh()` between stage polls while the installer is still active.
+- **AppPrefs**: `seenFailuresAt` and `updateLater` persist in `state/app-prefs.json`, as Swift keeps
+  them in UserDefaults. `updateTriedAt` is memory-only (Swift `@ObservationIgnored`), so the hourly auto
+  update-check gate restarts with the app; an old `updateTriedAt` key in the file is ignored.
+- **Login item fallback (U130)**: `platform::set_login` (D4b) tries `SMAppService.mainApp.register`,
+  and when macOS refuses (ad-hoc build) or SMAppService is unavailable writes
+  `~/Library/LaunchAgents/io.github.sidekick.login.plist` (`/usr/bin/open -a <bundle.path>`,
+  `RunAtLoad`) and returns `LoginChange::Agent`; `LoginChange::Service` means SMAppService registered.
+  Off removes the LaunchAgent and unregisters only when SMAppService reports Enabled/RequiresApproval
+  (Swift only removes the agent after a successful unregister). `login_on(home)` = service enabled ||
+  agent exists.
+- **Open Login Items**: `platform::open_login_items` introspects `+openSystemSettingsLoginItems` on
+  `SMAppService` and calls it when present at run time, else opens `LOGIN_ITEMS_URL` through
+  NSWorkspace.
+- **Notifications without a bundle**: `platform::request_notification_auth` returns early when
+  `NSBundle.mainBundle.bundleIdentifier` is nil (`cargo run`, bare binary), since
+  UNUserNotificationCenter throws without a bundle; a bundled app requests alert+sound like Swift.
+

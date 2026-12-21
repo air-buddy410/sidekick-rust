@@ -239,6 +239,42 @@ fn prep(s: &mut Store) {
     }
 }
 
+/// Install stages are read every 500 ms while `sidekick update` runs (Swift `Update.swift`).
+const STAGE_POLL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PollDue {
+    refresh: bool,
+    stage: bool,
+    wait: Duration,
+}
+
+/// Poll-thread due checks: the regular status/board refresh follows `pollSeconds`, while an
+/// installer's stage is read every 500 ms without stopping or delaying refresh (Swift
+/// `Update.swift` runs `stageFromLog` in its own task while the Store keeps polling).
+fn poll_due(
+    since_refresh: Duration,
+    since_stage: Duration,
+    installing: bool,
+    poll_seconds: u64,
+) -> PollDue {
+    let refresh_every = Duration::from_secs(poll_seconds);
+    let refresh = since_refresh >= refresh_every;
+    let stage = installing && since_stage >= STAGE_POLL;
+    let to_refresh = refresh_every.saturating_sub(since_refresh);
+    let to_stage = STAGE_POLL.saturating_sub(since_stage);
+    let wait = if installing {
+        to_refresh.min(to_stage)
+    } else {
+        to_refresh
+    };
+    PollDue {
+        refresh,
+        stage,
+        wait,
+    }
+}
+
 pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
@@ -281,22 +317,44 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         update_sheet,
     }));
     UI.with_borrow(|u| u.as_ref().map(update_item));
-    // Store.refresh, then sleep pollSeconds; a poke (panel opened) cuts the sleep short.
+    // Store.refresh on pollSeconds; while `sidekick update` runs, poll_install reads the stage
+    // every 500 ms and refresh keeps its own interval; a poke (panel opened, action done) refreshes.
     std::thread::spawn(move || {
+        let mut last_refresh: Option<Instant> = None;
+        let mut last_stage: Option<Instant> = None;
         loop {
             let (wait, notes) = {
                 let mut s = lock(&poll);
-                let installing = s.poll_install();
-                if !installing {
+                let now = Instant::now();
+                let since = |t: Option<Instant>| {
+                    t.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
+                };
+                let due = poll_due(
+                    since(last_refresh),
+                    since(last_stage),
+                    s.installing(),
+                    s.poll_seconds,
+                );
+                if due.stage && s.poll_install() {
+                    last_stage = Some(Instant::now());
+                }
+                if due.refresh {
                     s.refresh();
+                    last_refresh = Some(Instant::now());
                 }
                 prep(&mut s);
                 let copy = s.clone();
-                let wait = if installing {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(s.poll_seconds)
+                let now = Instant::now();
+                let since = |t: Option<Instant>| {
+                    t.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
                 };
+                let wait = poll_due(
+                    since(last_refresh),
+                    since(last_stage),
+                    s.installing(),
+                    s.poll_seconds,
+                )
+                .wait;
                 // Notifications: the pure list from `notifications()`; demo stays quiet.
                 let notes = if s.demo.is_some() {
                     Vec::new()
@@ -311,7 +369,11 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
             }
             match rx.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
-                _ => while rx.try_recv().is_ok() {},
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(()) => {
+                    while rx.try_recv().is_ok() {}
+                    last_refresh = None;
+                }
             }
         }
     });
@@ -1168,5 +1230,61 @@ pub fn key_equivalent(b: &NSButton, key: &str) {
     if let Some(k) = key.strip_prefix('⌘') {
         b.setKeyEquivalent(&ns(&k.to_lowercase()));
         b.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_due_runs_refresh_and_stage_independently_while_installing() {
+        // first loop: refresh due at once; no installer, no stage poll
+        let d = poll_due(Duration::MAX, Duration::MAX, false, 30);
+        assert!(d.refresh && !d.stage);
+        assert_eq!(d.wait, Duration::ZERO);
+        // install just started: stage due at once
+        let d = poll_due(Duration::from_secs(1), Duration::MAX, true, 30);
+        assert!(d.stage && !d.refresh);
+        assert_eq!(d.wait, Duration::ZERO);
+        // just after a stage poll the next one is 500 ms away, not the 20 s refresh
+        let d = poll_due(Duration::from_secs(10), Duration::ZERO, true, 30);
+        assert_eq!(
+            (d.stage, d.refresh, d.wait),
+            (false, false, Duration::from_millis(500))
+        );
+        let d = poll_due(
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+            true,
+            30,
+        );
+        assert_eq!(
+            (d.stage, d.refresh, d.wait),
+            (false, false, Duration::from_millis(300))
+        );
+        let d = poll_due(Duration::from_secs(10), STAGE_POLL, true, 30);
+        assert!(d.stage && !d.refresh);
+        assert_eq!(d.wait, Duration::ZERO);
+        // pollSeconds later the refresh is due while the installer still runs
+        let d = poll_due(Duration::from_secs(30), Duration::ZERO, true, 30);
+        assert!(d.refresh && !d.stage);
+        assert_eq!(d.wait, Duration::ZERO);
+        let d = poll_due(
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            true,
+            30,
+        );
+        assert!(d.refresh && d.stage);
+        // without an installer only refresh follows pollSeconds
+        let d = poll_due(Duration::from_secs(10), Duration::MAX, false, 30);
+        assert_eq!(
+            (d.refresh, d.stage, d.wait),
+            (false, false, Duration::from_secs(20))
+        );
+        let d = poll_due(Duration::from_secs(12), Duration::ZERO, false, 12);
+        assert!(d.refresh);
+        assert_eq!(d.wait, Duration::ZERO);
     }
 }

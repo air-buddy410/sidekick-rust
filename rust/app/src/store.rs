@@ -31,13 +31,13 @@ pub struct Notification {
     pub body: String,
 }
 
-/// App-only values Swift kept in UserDefaults (`seenFailuresAt`, `updateTriedAt`, `updateLater`),
-/// stored in `state/app-prefs.json` so they survive a restart without touching CLI files.
+/// App-only values Swift kept in UserDefaults (`seenFailuresAt`, `updateLater`), stored in
+/// `state/app-prefs.json` so they survive a restart without touching CLI files. `updateTriedAt` is
+/// memory-only like Swift's `@ObservationIgnored`, so the hourly update gate restarts with the app.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPrefs {
     pub seen_failures_at: Option<i64>,
-    pub update_tried_at: Option<i64>,
     pub update_later: Option<String>,
 }
 
@@ -336,7 +336,7 @@ impl Store {
             outgoing: Vec::new(),
             config: None,
             has_config: false,
-            last_update_tried_at: prefs.update_tried_at.unwrap_or(0),
+            last_update_tried_at: 0,
             update_later_value: prefs.update_later,
             updates: None,
             updates_pending: None,
@@ -1194,7 +1194,6 @@ impl Store {
         }
         let prefs = AppPrefs {
             seen_failures_at: Some(self.seen_failures_at),
-            update_tried_at: Some(self.last_update_tried_at),
             update_later: self.update_later_value.clone(),
         };
         let path = self.paths.prefs_file();
@@ -2766,7 +2765,7 @@ esac
     }
 
     #[test]
-    fn seen_failures_update_later_and_tried_at_survive_a_restart() {
+    fn seen_failures_and_update_later_survive_a_restart_but_tried_at_resets() {
         let (base, p) = setup("d4prefs");
         let mut s = Store::new(p.clone());
         assert_eq!((s.seen_failures_at, s.last_update_tried_at), (0, 0));
@@ -2787,20 +2786,58 @@ esac
 
         let mut again = Store::new(p.clone());
         assert_eq!(again.seen_failures_at, 1_700_000_500);
-        assert_eq!(again.last_update_tried_at, 1_700_000_500);
+        assert_eq!(
+            again.last_update_tried_at, 0,
+            "updateTriedAt is memory-only, as Swift"
+        );
         again.update = UpdateInfo::decode(br#"{"latest":"1.4.6","available":true}"#).ok();
         assert!(again.update_later());
         again.update = UpdateInfo::decode(br#"{"latest":"1.4.7","available":true}"#).ok();
         assert!(!again.update_later(), "a newer release asks again");
-        // the gate still holds after the restart: no second auto check within the hour
+        // the hourly gate restarts with the app (Swift's in-memory updateTriedAt), then holds
         again.role = Some("worker".into());
         again.fixed_now = Some(1_700_000_600);
         let n = calls(&base).matches("--auto").count();
         again.load_update(false);
-        assert_eq!(calls(&base).matches("--auto").count(), n);
+        assert_eq!(calls(&base).matches("--auto").count(), n + 1);
+        assert_eq!(again.last_update_tried_at, 1_700_000_600);
+        again.load_update(false);
+        assert_eq!(calls(&base).matches("--auto").count(), n + 1);
         // demo never writes the file
         let d = Store::with_demo(p.clone(), "v13");
         assert_eq!(d.seen_failures_at, Demo::seen_failures_at());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_keeps_running_and_poll_install_reads_the_stage_while_installing() {
+        let (base, p) = setup("d4installrefresh");
+        write(&p.config(), r#"{"role":"host","update":{"auto":false}}"#);
+        write(&base.join("status.json"), &host_status());
+        write(&base.join("install_wait"), "");
+        let mut s = Store::new(p.clone());
+        s.install_update();
+        assert!(s.installing());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.update_stage.as_deref() != Some(t("Download is intact.").as_str()) {
+            assert!(std::time::Instant::now() < until, "no stage from the log");
+            s.poll_install();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(s.installing());
+        // the regular status/board refresh runs between stage polls and keeps the installer
+        let before = calls(&base).matches("status --json").count();
+        s.refresh();
+        assert!(s.installing());
+        assert_eq!(calls(&base).matches("status --json").count(), before + 1);
+        assert!(s.status.is_some());
+        assert!(s.poll_install());
+        assert_eq!(
+            s.update_stage.as_deref(),
+            Some(t("Download is intact.").as_str())
+        );
+        s.cancel_install();
+        wait_install(&mut s);
         let _ = fs::remove_dir_all(&base);
     }
 
