@@ -17,7 +17,7 @@ cp Resources/AppIcon.icns "$C/Resources/"
 cp Resources/Localizable.xcstrings "$C/Resources/"   # t() reads the catalog itself
 # the app runs its own copy of the CLI: a CLI on an external drive would need the removable-volume permission first
 cp "$T/sidekick" "$C/Resources/sidekick"
-mkdir -p "$C/Resources/web"; cp ../web/index.html ../web/server.rb "$C/Resources/web/"   # watch serves web/ next to the CLI
+mkdir -p "$C/Resources/web"; cp ../web/index.html "$C/Resources/web/"   # watch serves web/ next to the CLI
 codesign --force --sign - --options runtime "$APP"
 "$C/MacOS/Sidekick" --selftest
 echo "ok $APP"
