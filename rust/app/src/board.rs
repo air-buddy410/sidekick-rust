@@ -1096,8 +1096,31 @@ mod tests {
             );
         }
 
-        // first cycle: no machines[] = host + workers[] without numbers
+        // old board without machines[]: host + workers[] without numbers
+        let old = Board::decode(
+            br#"{"ts":"2026-11-29T14:32:00+08:00","host":{"title":"Mac mini","kind":"mini"},"sources":[],"cards":[],
+              "workers":[{"name":"macbook-pro","title":"MacBook Pro","kind":"laptop","switch":"on","path":"cable","up":"up"},
+                         {"name":"mac-studio","title":"Mac Studio","kind":"studio","switch":"on","path":"lan","up":"up"},
+                         {"name":"macbook-air","title":"MacBook Air","kind":"laptop","switch":"off","path":"vpn","up":"off"}]}"#,
+        )
+        .unwrap();
+        let old_cells = old.cells();
+        let old_names: Vec<&str> = old_cells.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            old_names,
+            ["host", "macbook-pro", "mac-studio", "macbook-air"]
+        );
+        assert_eq!(
+            old_cells.iter().map(Machine::st).collect::<Vec<_>>(),
+            [MSt::Up, MSt::Up, MSt::Up, MSt::Off]
+        );
+        assert_eq!(old_cells[1].role_text(), "worker · Thunderbolt");
+        assert_eq!(old_cells[3].role_text(), "worker · switched off");
+        assert_eq!(old.cell_value(&old_cells[3]), "no numbers, Not taking jobs");
+
+        // demo fixture has machines + machinesAt: CPU/RAM numbers show, no endless "Reading machines…"
         let bd = Demo::board().unwrap();
+        assert_eq!(bd.machines_at, Some(bd.ts));
         let cells = bd.cells();
         let names: Vec<&str> = cells.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["host", "macbook-pro", "mac-studio", "macbook-air"]);
@@ -1106,8 +1129,16 @@ mod tests {
             cells.iter().map(Machine::st).collect::<Vec<_>>(),
             [MSt::Up, MSt::Up, MSt::Up, MSt::Off]
         );
-        assert_eq!(cells[1].role_text(), "worker · Thunderbolt");
+        assert_eq!(cells[1].role_text(), "worker · Thunderbolt · 0.4 ms");
         assert_eq!(cells[3].role_text(), "worker · switched off");
+        assert_eq!(
+            bd.cell_value(&cells[0]),
+            "Load 4.1, CPU 41%, Memory free 38%, 2 agents working"
+        );
+        assert_eq!(
+            bd.cell_value(&cells[1]),
+            "Load 2.3, CPU 23%, Memory free 46%, 1 of 2 jobs, render promo, 4 min 0 s"
+        );
         assert_eq!(bd.cell_value(&cells[3]), "no numbers, Not taking jobs");
         // demo: docs + backend work on the host, the Sidekick job does not count
         assert_eq!(bd.host_agents(), 2);
