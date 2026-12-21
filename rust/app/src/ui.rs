@@ -1,58 +1,86 @@
-//! AppKit shell (wave D1): the status item and the S2 panel under it. Main thread only; the CLI runs
-//! on a poll thread that hands each snapshot back through the main dispatch queue.
+//! AppKit shell (waves D1 + D3): the status item, the S2 panel and the main window share one
+//! `Store`. The poll thread and every action work on the shared Store and hand a copy back through the
+//! main dispatch queue; the views are rebuilt from that copy, on the main thread only.
+use crate::canvas::{Canvas, accent_fill};
+use crate::{canvas, panel, window};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton,
-    NSCellImagePosition, NSColor, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeight,
-    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSStatusBar, NSStatusItem,
-    NSTextAlignment, NSTextField, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAboutPanelOptionCredits, NSAccessibility, NSAlert, NSApplication,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
+    NSCellImagePosition, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu,
+    NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSResponder, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_foundation::{
-    NSAttributedString, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDictionary,
-    NSMutableAttributedString, NSNumber, NSNumberFormatter, NSNumberFormatterStyle, NSObject,
-    NSPoint, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSObject, NSPoint,
+    NSRange, NSRect, NSSize, NSString, NSURL,
 };
 use sidekick_app::glyph;
-use sidekick_app::model::{
-    Link, Paths, Snapshot, Status, Up, Worker, compact_jobs, fmt_dur, jobs_line, link_name,
-    parse_ts, short_dir,
-};
-use sidekick_app::strings::{lang, t, tf};
+use sidekick_app::model::{Problem, ProblemKind};
+use sidekick_app::store::Store;
+use sidekick_app::strings::{t, tf};
 use sidekick_app::theme::{Tokens, tokens};
+use sidekick_app::view::{Entry, Filter, Page, pick_default};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 define_class!(
-    /// Target of the status item click.
+    /// Target of every button, switch and menu item: the sender's tag names the action.
     // SAFETY: NSObject has no subclassing requirements.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "SidekickMenuTarget"]
-    struct Target;
+    pub struct Target;
 
     impl Target {
         // SAFETY: an action method: takes the sender, returns nothing.
         #[unsafe(method(toggle:))]
         fn toggle(&self, _sender: Option<&AnyObject>) {
-            toggle(self.mtm());
+            panel::toggle();
+        }
+
+        // SAFETY: an action method: takes the sender, returns nothing.
+        #[unsafe(method(act:))]
+        fn act(&self, sender: Option<&AnyObject>) {
+            // SAFETY: every sender wired to act: is an NSView or NSMenuItem, both answer `tag`.
+            let tag: isize = sender.map_or(0, |s| unsafe { msg_send![s, tag] });
+            act_tag(tag);
+        }
+
+        // SAFETY: an action method: takes the sender, returns nothing.
+        #[unsafe(method(filter:))]
+        fn filter(&self, sender: Option<&AnyObject>) {
+            // SAFETY: only the S4 NSSegmentedControl is wired to filter:; it answers selectedSegment.
+            let i: isize = sender.map_or(0, |s| unsafe { msg_send![s, selectedSegment] });
+            window::set_filter(match i {
+                1 => Filter::Failed,
+                2 => Filter::OnHost,
+                _ => Filter::All,
+            });
         }
     }
 );
 
 define_class!(
-    /// Borderless panel that takes keys (Escape closes it) and closes when it loses them (a click
-    /// outside, another app).
+    /// Borderless panel that takes keys (arrows, Return, Escape) and closes when it loses them (a
+    /// click outside, another app).
     // SAFETY: NSPanel can be subclassed; the overrides below keep NSWindow's signatures.
     #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "SidekickMenuPanel"]
-    struct Panel;
+    pub struct Panel;
 
     impl Panel {
         // SAFETY: same signature as NSWindow's canBecomeKeyWindow (BOOL, no arguments).
@@ -64,7 +92,18 @@ define_class!(
         // SAFETY: same signature as NSResponder's cancelOperation: (sender, no result).
         #[unsafe(method(cancelOperation:))]
         fn cancel(&self, _sender: Option<&AnyObject>) {
-            self.orderOut(None);
+            if !panel::escape() {
+                self.orderOut(None);
+            }
+        }
+
+        // SAFETY: same signature as NSResponder's keyDown: (event, no result).
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, e: &NSEvent) {
+            if !panel::key(e.keyCode()) {
+                // SAFETY: NSWindow's own keyDown:, same argument.
+                let _: () = unsafe { msg_send![super(self), keyDown: e] };
+            }
         }
 
         // SAFETY: same signature as NSWindow's resignKeyWindow (no arguments, no result).
@@ -77,26 +116,99 @@ define_class!(
     }
 );
 
-struct Ui {
-    item: Retained<NSStatusItem>,
-    panel: Retained<Panel>,
-    _target: Retained<Target>,
-    snap: Snapshot,
+/// One thing a control does. Rebuilt with every render; a control's tag indexes the list of its
+/// surface (panel or main window).
+#[derive(Clone, Debug)]
+pub enum Act {
+    Fix(Problem),
+    Toggle(String, bool),
+    Cancel,
+    Release(String),
+    Open,
+    Refresh,
+    Update,
+    About,
+    Settings,
+    Quit,
+    Page(Page),
+    Select(String),
+    Copy(String),
+    OpenLog(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    Panel,
+    Window,
+}
+
+pub const PANEL_BASE: isize = 1_000;
+pub const WINDOW_BASE: isize = 100_000;
+/// Fixed tags of the main menu items.
+const MENU: [(isize, fn() -> Act); 5] = [
+    (1, || Act::Open),
+    (2, || Act::Refresh),
+    (3, || Act::Update),
+    (4, || Act::About),
+    (5, || Act::Settings),
+];
+
+pub struct Ui {
+    pub item: Retained<NSStatusItem>,
+    pub panel: Retained<Panel>,
+    pub target: Retained<Target>,
+    pub win: Option<window::Win>,
+    /// what the views draw: a copy of the shared Store from the last refresh or action
+    pub store: Store,
+    shared: Arc<Mutex<Store>>,
     /// asks the poll thread for a refresh now (panel opened)
     poke: Sender<()>,
+    /// actions still running (switch, fix, refresh): their controls show a spinner
+    pub pending: BTreeSet<String>,
+    pub panel_acts: Vec<Act>,
+    pub win_acts: Vec<Act>,
+    /// S2 keyboard focus and the worker whose release waits for a confirm
+    pub focus: Option<Entry>,
+    pub releasing: Option<String>,
+    pub page: Page,
+    pub w_releasing: Option<String>,
+    pub filter: Filter,
+    pub sel: Option<String>,
+}
+
+impl Ui {
+    pub fn poke_now(&self) {
+        let _ = self.poke.send(());
+    }
 }
 
 thread_local! {
-    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    pub static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
 }
 
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+pub fn mtm() -> MainThreadMarker {
+    MainThreadMarker::new().expect("UI code runs on the main thread")
 }
 
-pub fn start(mtm: MainThreadMarker, paths: Paths) {
+fn lock(s: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// After a refresh or an action, on the worker thread: what the copy needs that a draw cannot
+/// compute without writing (the first time a lost SSD was seen).
+fn prep(s: &mut Store) {
+    let lost: Vec<_> = s
+        .workers()
+        .iter()
+        .filter(|w| w.up() == sidekick_app::model::Up::Up && w.ssd == Some(false))
+        .cloned()
+        .collect();
+    for w in &lost {
+        s.ssd_since(w);
+    }
+}
+
+pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
     let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
@@ -107,56 +219,355 @@ pub fn start(mtm: MainThreadMarker, paths: Paths) {
             b.setAction(Some(sel!(toggle:)));
         }
     }
+    main_menu(mtm, &target);
     let (poke, rx) = mpsc::channel::<()>();
+    let copy = store.clone();
+    let shared = Arc::new(Mutex::new(store));
+    let poll = shared.clone();
     UI.set(Some(Ui {
         item,
-        panel: panel(mtm),
-        _target: target,
-        snap: Snapshot::new(),
+        panel: new_panel(mtm),
+        target,
+        win: None,
+        store: copy,
+        shared,
         poke,
+        pending: BTreeSet::new(),
+        panel_acts: Vec::new(),
+        win_acts: Vec::new(),
+        focus: None,
+        releasing: None,
+        page: Page::Overview,
+        w_releasing: None,
+        filter: Filter::All,
+        sel: None,
     }));
-    UI.with_borrow(|u| u.as_ref().map(|u| update_item(mtm, u)));
+    UI.with_borrow(|u| u.as_ref().map(update_item));
     // Store.refresh, then sleep pollSeconds; a poke (panel opened) cuts the sleep short.
     std::thread::spawn(move || {
-        let mut snap = Snapshot::new();
         loop {
-            snap.refresh(&paths, now());
-            let s = snap.clone();
-            DispatchQueue::main().exec_async(move || show(s));
-            match rx.recv_timeout(Duration::from_secs(snap.poll_seconds())) {
+            let (copy, secs) = {
+                let mut s = lock(&poll);
+                s.refresh();
+                prep(&mut s);
+                (s.clone(), s.poll_seconds)
+            };
+            DispatchQueue::main().exec_async(move || show(copy));
+            match rx.recv_timeout(Duration::from_secs(secs)) {
                 Err(RecvTimeoutError::Disconnected) => return,
                 _ => while rx.try_recv().is_ok() {},
             }
         }
     });
+    // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu` opens that surface at launch
+    DispatchQueue::main().exec_async(move || match open.as_deref() {
+        None => {}
+        Some("menu") => panel::toggle(),
+        Some("about") => about(self::mtm()),
+        Some(p) => window::open(Some(Page::parse(p).unwrap_or(Page::Overview))),
+    });
 }
 
-fn show(s: Snapshot) {
-    let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+fn show(mut copy: Store) {
     UI.with_borrow_mut(|u| {
         let Some(u) = u else { return };
-        u.snap = s;
-        update_item(mtm, u);
-        if u.panel.isVisible() {
-            render(mtm, u);
+        // History marks failures seen on the UI copy at once; a copy taken before must not undo it
+        copy.seen_failures_at = copy.seen_failures_at.max(u.store.seen_failures_at);
+        u.store = copy;
+        if u.sel
+            .as_ref()
+            .is_none_or(|s| !u.store.history.iter().any(|r| &r.id == s))
+        {
+            u.sel = pick_default(&u.store.history);
         }
+        update_item(u);
+    });
+    render_all();
+}
+
+pub fn render_all() {
+    panel::render_if_visible();
+    window::render_if_visible();
+}
+
+/// Runs `job` on the shared Store off the main thread; `key` marks the controls busy meanwhile.
+pub fn bg(key: String, job: impl FnOnce(&mut Store) + Send + 'static, after: Option<fn()>) {
+    let Some(shared) = UI.with_borrow_mut(|u| {
+        let u = u.as_mut()?;
+        u.pending.insert(key.clone());
+        Some(u.shared.clone())
+    }) else {
+        return;
+    };
+    render_all();
+    std::thread::spawn(move || {
+        let copy = {
+            let mut s = lock(&shared);
+            job(&mut s);
+            prep(&mut s);
+            s.clone()
+        };
+        DispatchQueue::main().exec_async(move || {
+            UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
+            show(copy);
+            if let Some(f) = after {
+                f();
+            }
+        });
     });
 }
 
-fn toggle(mtm: MainThreadMarker) {
-    UI.with_borrow(|u| {
-        let Some(u) = u else { return };
-        if u.panel.isVisible() {
-            u.panel.orderOut(None);
-            return;
-        }
-        let _ = u.poke.send(());
-        render(mtm, u);
-        u.panel.makeKeyAndOrderFront(None);
+/// History opened: failures count as seen, on the copy now and on the shared Store.
+pub fn mark_failures_seen() {
+    let shared = UI.with_borrow_mut(|u| {
+        let u = u.as_mut()?;
+        u.store.mark_failures_seen();
+        Some(u.shared.clone())
     });
+    if let Some(s) = shared {
+        std::thread::spawn(move || lock(&s).mark_failures_seen());
+    }
 }
 
-fn panel(mtm: MainThreadMarker) -> Retained<Panel> {
+fn act_tag(tag: isize) {
+    let found = UI.with_borrow(|u| {
+        let u = u.as_ref()?;
+        if tag >= WINDOW_BASE {
+            let a = u.win_acts.get((tag - WINDOW_BASE) as usize)?;
+            Some((Surface::Window, a.clone()))
+        } else if tag >= PANEL_BASE {
+            let a = u.panel_acts.get((tag - PANEL_BASE) as usize)?;
+            Some((Surface::Panel, a.clone()))
+        } else {
+            let f = MENU.iter().find(|(t, _)| *t == tag)?.1;
+            Some((Surface::Window, f()))
+        }
+    });
+    if let Some((s, a)) = found {
+        perform(s, a);
+    }
+}
+
+fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    UI.with_borrow_mut(|u| u.as_mut().map(f))
+}
+
+fn switch_key(name: &str, on: bool) -> String {
+    Store::pending_key(&["switch", name, if on { "on" } else { "off" }])
+}
+
+fn set_worker(name: String, on: bool) {
+    bg(
+        switch_key(&name, on),
+        move |s| {
+            if let Some(w) = s.status.as_ref().and_then(|st| st.worker(&name)).cloned() {
+                s.set_worker(&w, on);
+            }
+        },
+        None,
+    );
+}
+
+pub fn refresh_now() {
+    bg("refresh".into(), Store::refresh, None);
+}
+
+pub fn perform(s: Surface, a: Act) {
+    let mtm = mtm();
+    match a {
+        Act::Fix(p) => match (p.kind, p.args) {
+            (ProblemKind::Setup, _) => window::open(Some(Page::Setup)),
+            (_, Some(args)) => bg(
+                args.join(" "),
+                move |st| st.act(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+                None,
+            ),
+            _ => refresh_now(),
+        },
+        Act::Toggle(name, true) => set_worker(name, true),
+        Act::Toggle(name, false) => {
+            with_ui(|u| match s {
+                Surface::Panel => {
+                    u.releasing = Some(name);
+                    u.focus = Some(Entry::Release);
+                }
+                Surface::Window => u.w_releasing = Some(name),
+            });
+            render_all();
+        }
+        Act::Cancel | Act::Release(_) => {
+            with_ui(|u| match s {
+                Surface::Panel => {
+                    let name = u.releasing.take();
+                    u.focus = name
+                        .and_then(|n| u.store.workers().iter().position(|w| w.name == n))
+                        .map(Entry::Worker);
+                }
+                Surface::Window => u.w_releasing = None,
+            });
+            if let Act::Release(name) = a {
+                set_worker(name, false);
+            } else {
+                render_all();
+            }
+        }
+        Act::Open => window::open(None),
+        Act::Refresh => refresh_now(),
+        // A45: S20 over the main window, then one check (a request: no --auto); S20 itself is D4
+        Act::Update => {
+            window::open(None);
+            bg(
+                "update".into(),
+                |st| st.load_update(true),
+                Some(update_alert),
+            );
+        }
+        Act::About => about(mtm),
+        Act::Settings => window::open(Some(Page::Settings)),
+        Act::Quit => NSApplication::sharedApplication(mtm).terminate(None),
+        Act::Page(p) => window::open(Some(p)),
+        Act::Select(id) => {
+            with_ui(|u| u.sel = Some(id));
+            window::render_if_visible();
+        }
+        Act::Copy(cmd) => {
+            let pb = NSPasteboard::generalPasteboard();
+            pb.clearContents();
+            // SAFETY: NSPasteboardTypeString is an immutable static.
+            pb.setString_forType(&ns(&cmd), unsafe { NSPasteboardTypeString });
+        }
+        Act::OpenLog(path) => {
+            NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&ns(&path)));
+        }
+    }
+}
+
+/// D3 stand-in for S20 (the update sheet is D4): what the check found, in the 1.4.5 words.
+fn update_alert() {
+    let Some(u) = UI.with_borrow(|u| u.as_ref().map(|u| u.store.update.clone())) else {
+        return;
+    };
+    let text = match &u {
+        Some(u) if u.newer() => [
+            tf(
+                "Sidekick %@ is available",
+                &[&u.latest.as_deref().unwrap_or("")],
+            ),
+            tf("Installed: %@", &[&u.current.as_deref().unwrap_or("?")]),
+        ]
+        .join("\n"),
+        Some(u) if u.current.is_some() => tf(
+            "Sidekick %@ is the latest version. Checked %@.",
+            &[
+                &u.current.as_deref().unwrap_or(""),
+                &u.checked_at.map_or("?".into(), sidekick_app::model::hm),
+            ],
+        ),
+        _ => t("Not checked yet."),
+    };
+    let a = NSAlert::new(mtm());
+    a.setMessageText(&ns(&t("Sidekick updates")));
+    a.setInformativeText(&ns(&text));
+    a.addButtonWithTitle(&ns(&t("Close")));
+    a.runModal();
+}
+
+/// macOS's own About panel: name, icon and version from Info.plist; credits as README §Credits.
+pub fn about(mtm: MainThreadMarker) {
+    UI.with_borrow(|u| u.as_ref().map(|u| u.panel.orderOut(None)));
+    let lines = [
+        t("Made by Bruno + @Air_Buddy"),
+        t("Built with Hermes Agent"),
+        // README keeps this line in English in both languages; U+00A0 keeps each name on one line
+        "Powered by PerumNet\u{00A0}Labs by PerumNet\u{00A0}Enterprise".to_string(),
+    ];
+    let s = NSMutableAttributedString::from_nsstring(&ns(&lines.join("\n")));
+    let p = NSMutableParagraphStyle::new();
+    p.setAlignment(NSTextAlignment::Center);
+    let all = NSRange::new(0, s.length());
+    // SAFETY: each attribute key is an immutable static and each value has the type its key wants.
+    unsafe {
+        s.addAttribute_value_range(NSFontAttributeName, &NSFont::systemFontOfSize(11.0), all);
+        s.addAttribute_value_range(NSForegroundColorAttributeName, &NSColor::labelColor(), all);
+        s.addAttribute_value_range(NSParagraphStyleAttributeName, &p, all);
+        for (word, url) in [
+            ("@Air_Buddy", "https://www.instagram.com/air_buddy/"),
+            (
+                "Hermes Agent",
+                "https://github.com/NousResearch/hermes-agent",
+            ),
+            ("PerumNet\u{00A0}Labs", "https://labs.perumnet.id"),
+            (
+                "PerumNet\u{00A0}Enterprise",
+                "https://enterprise.perumnet.id",
+            ),
+        ] {
+            let r = s.string().rangeOfString(&ns(word));
+            if let (true, Some(u)) = (r.length > 0, NSURL::URLWithString(&ns(url))) {
+                s.addAttribute_value_range(NSLinkAttributeName, &u, r);
+            }
+        }
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    app.activate();
+    // SAFETY: the credits key is an immutable static; its value is an attributed string.
+    unsafe {
+        let opts = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[NSAboutPanelOptionCredits],
+            &[&*s as &AnyObject],
+        );
+        app.orderFrontStandardAboutPanelWithOptions(&opts);
+    }
+}
+
+fn main_menu(mtm: MainThreadMarker, target: &Target) {
+    let item = |title: &str, action: Sel, key: &str, tag: Option<isize>| {
+        // SAFETY: a fresh NSMenuItem with a selector the target (or the responder chain) answers.
+        let i = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &ns(title),
+                Some(action),
+                &ns(key),
+            )
+        };
+        if let Some(tag) = tag {
+            i.setTag(tag);
+            // SAFETY: the target lives in UI for the whole run.
+            unsafe { i.setTarget(Some(target)) };
+        }
+        i
+    };
+    let m = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns("Sidekick"));
+    for i in [
+        item(&t("About Sidekick"), sel!(act:), "", Some(4)),
+        item(&t("Check for Updates…"), sel!(act:), "", Some(3)),
+        NSMenuItem::separatorItem(mtm),
+        item(&t("Settings…"), sel!(act:), ",", Some(5)),
+        NSMenuItem::separatorItem(mtm),
+        item(&t("Open Sidekick"), sel!(act:), "o", Some(1)),
+        item(&t("Refresh"), sel!(act:), "r", Some(2)),
+        item(&t("Close"), sel!(performClose:), "w", None),
+        NSMenuItem::separatorItem(mtm),
+        item(&t("Quit"), sel!(terminate:), "q", None),
+    ] {
+        m.addItem(&i);
+    }
+    let top = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(""));
+    let app_item = NSMenuItem::new(mtm);
+    app_item.setSubmenu(Some(&m));
+    top.addItem(&app_item);
+    NSApplication::sharedApplication(mtm).setMainMenu(Some(&top));
+}
+
+/// The main window brings the Dock tile (U131: 1.4.5 asks for `.regular`).
+pub fn regular(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    app.activate();
+}
+
+fn new_panel(mtm: MainThreadMarker) -> Retained<Panel> {
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 100.0));
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     // SAFETY: NSPanel's designated initializer with valid arguments.
@@ -171,6 +582,7 @@ fn panel(mtm: MainThreadMarker) -> Retained<Panel> {
     p.setHasShadow(true);
     p.setHidesOnDeactivate(false);
     p.setLevel(NSPopUpMenuWindowLevel);
+    p.setTitle(&ns("Sidekick"));
     p.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
@@ -178,80 +590,12 @@ fn panel(mtm: MainThreadMarker) -> Retained<Panel> {
     p
 }
 
-fn ns(s: &str) -> Retained<NSString> {
-    NSString::from_str(s)
-}
-
-fn color(hex: u32) -> Retained<NSColor> {
-    let c = |s: u32| ((hex >> s) & 255) as f64 / 255.0;
-    NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), 1.0)
-}
-
-#[derive(Clone, Copy)]
-enum Wt {
-    Regular,
-    Medium,
-    Semibold,
-}
-
-fn weight(w: Wt) -> NSFontWeight {
-    // SAFETY: AppKit's font weight constants are immutable statics.
-    unsafe {
-        match w {
-            Wt::Regular => NSFontWeightRegular,
-            Wt::Medium => NSFontWeightMedium,
-            Wt::Semibold => NSFontWeightSemibold,
-        }
-    }
-}
-
-fn font(size: f64, w: Wt) -> Retained<NSFont> {
-    NSFont::systemFontOfSize_weight(size, weight(w))
-}
-
-/// Numbers that keep their width (counts, times).
-fn digits(size: f64) -> Retained<NSFont> {
-    NSFont::monospacedDigitSystemFontOfSize_weight(size, weight(Wt::Regular))
-}
-
-/// Commands.
-fn mono(size: f64) -> Retained<NSFont> {
-    NSFont::monospacedSystemFontOfSize_weight(size, weight(Wt::Regular))
-}
-
-fn attributed(text: &str, f: &NSFont, c: &NSColor) -> Retained<NSAttributedString> {
-    // SAFETY: the attribute keys are immutable statics, and each value has the type its key wants.
-    unsafe {
-        let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
-            &[NSFontAttributeName, NSForegroundColorAttributeName],
-            &[f as &AnyObject, c as &AnyObject],
-        );
-        NSAttributedString::new_with_attributes(&ns(text), &attrs)
-    }
-}
-
-/// Local time like `hm()` in Theme.swift: the user's short time style.
-fn hm(secs: i64) -> String {
-    let f = NSDateFormatter::new();
-    f.setDateStyle(NSDateFormatterStyle::NoStyle);
-    f.setTimeStyle(NSDateFormatterStyle::ShortStyle);
-    f.stringFromDate(&NSDate::dateWithTimeIntervalSince1970(secs as f64))
-        .to_string()
-}
-
-fn num(v: f64, frac: usize) -> String {
-    let f = NSNumberFormatter::new();
-    f.setNumberStyle(NSNumberFormatterStyle::DecimalStyle);
-    f.setMinimumFractionDigits(frac);
-    f.setMaximumFractionDigits(frac);
-    f.stringFromNumber(&NSNumber::new_f64(v))
-        .map_or_else(|| format!("{v:.frac$}"), |s| s.to_string())
-}
-
 /// Glyph, a red "!" when there is a problem (DBD §5 S1), the running job count, one VoiceOver label.
-fn update_item(mtm: MainThreadMarker, u: &Ui) {
-    let Some(b) = u.item.button(mtm) else { return };
-    let s = &u.snap;
+fn update_item(u: &Ui) {
+    let Some(b) = u.item.button(mtm()) else {
+        return;
+    };
+    let s = &u.store;
     let (k, n) = glyph::menu_bar_state(s.workers());
     b.setImage(Some(&glyph::image(k, n, s.checking())));
     let top = s.top();
@@ -265,10 +609,9 @@ fn update_item(mtm: MainThreadMarker, u: &Ui) {
         ));
     }
     if s.job_count() > 0 {
-        let f = digits(size);
         title.appendAttributedString(&attributed(
             &format!(" {}", s.job_count()),
-            &f,
+            &digits(size),
             &NSColor::labelColor(),
         ));
     }
@@ -289,367 +632,315 @@ fn update_item(mtm: MainThreadMarker, u: &Ui) {
     ))));
 }
 
-/// Views placed top-down, then flipped into AppKit's bottom-up frames.
-struct Col {
-    width: f64,
-    y: f64,
-    views: Vec<(Retained<NSView>, f64, f64, f64, f64)>,
+// ---- drawing helpers shared by the panel and the window ----
+
+pub fn ns(s: &str) -> Retained<NSString> {
+    NSString::from_str(s)
 }
 
-impl Col {
-    fn put(&mut self, v: &NSView, x: f64, w: f64, h: f64) {
-        self.views.push((v.retain(), x, self.y, w, h));
-    }
-    /// One line, cut with "…" at the end (or the middle, for folders).
-    fn text(&mut self, s: &str, f: &NSFont, c: &NSColor, x: f64, mtm: MainThreadMarker) -> f64 {
-        let l = label(s, f, c, mtm);
-        let h = l
-            .sizeThatFits(NSSize::new(self.width, 1000.0))
-            .height
-            .ceil();
-        self.put(&l, x, self.width - x - 16.0, h);
-        h
-    }
-    fn hair(&mut self, t: &Tokens, mtm: MainThreadMarker) {
-        let b = boxed(t.line, 0.0, mtm);
-        self.put(&b, 12.0, self.width - 24.0, 1.0);
-        self.y += 1.0;
-    }
+pub fn color(hex: u32) -> Retained<NSColor> {
+    let c = |s: u32| ((hex >> s) & 255) as f64 / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), 1.0)
 }
 
-fn label(s: &str, f: &NSFont, c: &NSColor, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let l = NSTextField::labelWithString(&ns(s), mtm);
-    l.setFont(Some(f));
-    l.setTextColor(Some(c));
-    l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    l
+#[derive(Clone, Copy)]
+pub enum Wt {
+    Regular,
+    Medium,
+    Semibold,
 }
 
-fn boxed(fill: u32, radius: f64, mtm: MainThreadMarker) -> Retained<NSBox> {
-    let b = NSBox::new(mtm);
-    b.setBoxType(NSBoxType::Custom);
-    b.setTitlePosition(NSTitlePosition::NoTitle);
-    b.setBorderWidth(0.0);
-    b.setCornerRadius(radius);
-    b.setFillColor(&color(fill));
-    b
-}
-
-/// Second line of a worker row: path · latency, or why it is not connected, with a time (DBD §3).
-fn worker_sub(w: &Worker, s: &Status) -> String {
-    let since = w.since.as_deref().and_then(parse_ts).map(hm);
-    match w.up() {
-        Up::Off => since.map_or_else(|| t("Off"), |h| tf("Off since %@", &[&h])),
-        Up::Down if w.locked() => t("Locked · waiting for password"),
-        Up::Down => {
-            let h = since.unwrap_or_else(|| "?".into());
-            match w.link() {
-                None => tf("Lost %@", &[&h]),
-                Some(l) => tf("%@ · lost %@", &[&link_name(l), &h]),
-            }
-        }
-        Up::Up => {
-            // shortcut: no memory of the last path yet (Store.lastLink), LAN until one is known; D2 topology adds it
-            let l = link_name(w.link().unwrap_or(Link::Lan));
-            if s.used_elsewhere(w) {
-                return tf("%@ · in use by another process", &[&l]);
-            }
-            w.latency_ms.map_or_else(
-                || l.to_string(),
-                |ms| format!("{l} · {} ms", num(ms, if ms < 10.0 { 1 } else { 0 })),
-            )
+fn weight(w: Wt) -> NSFontWeight {
+    // SAFETY: AppKit's font weight constants are immutable statics.
+    unsafe {
+        match w {
+            Wt::Regular => NSFontWeightRegular,
+            Wt::Medium => NSFontWeightMedium,
+            Wt::Semibold => NSFontWeightSemibold,
         }
     }
 }
 
-fn render(mtm: MainThreadMarker, u: &Ui) {
-    let app = NSApplication::sharedApplication(mtm);
-    let th = tokens(
-        app.effectiveAppearance()
-            .name()
-            .to_string()
-            .contains("Dark"),
-    );
-    let width = if lang() == "id" { 360.0 } else { 340.0 };
-    let s = &u.snap;
-    let mut col = Col {
-        width,
-        y: 14.0,
-        views: Vec::new(),
-    };
-    let (text, text2) = (color(th.text), color(th.text2));
+pub fn font(size: f64, w: Wt) -> Retained<NSFont> {
+    NSFont::systemFontOfSize_weight(size, weight(w))
+}
 
-    // header: name left, last check right
-    let checked = if s.checking() {
-        t("Checking…")
-    } else {
-        tf("Checked %@", &[&hm(s.checked_at.unwrap_or_else(now))])
-    };
-    let right = label(&checked, &font(12.0, Wt::Regular), &text2, mtm);
-    right.setAlignment(NSTextAlignment::Right);
-    col.put(&right, width / 2.0, width / 2.0 - 16.0, 18.0);
-    col.y += col.text("Sidekick", &font(15.0, Wt::Semibold), &text, 16.0, mtm) + 6.0;
+/// Numbers that keep their width (counts, times).
+pub fn digits(size: f64) -> Retained<NSFont> {
+    NSFont::monospacedDigitSystemFontOfSize_weight(size, weight(Wt::Regular))
+}
 
-    if let Some(p) = s.top() {
-        // top problem (DBD §5 S2); its one fix button comes with the full S2 (D2)
-        let (top, inner) = (col.y, width - 16.0 - 24.0);
-        col.y += 12.0;
-        let title = label(&p.title, &font(14.0, Wt::Semibold), &color(th.fail), mtm);
-        col.put(&title, 20.0, inner, 18.0);
-        col.y += 18.0 + 6.0;
-        let body = NSTextField::wrappingLabelWithString(&ns(&p.body), mtm);
-        body.setFont(Some(&font(13.0, Wt::Regular)));
-        body.setTextColor(Some(&text));
-        body.setPreferredMaxLayoutWidth(inner);
-        let h = body.sizeThatFits(NSSize::new(inner, 1000.0)).height.ceil();
-        col.put(&body, 20.0, inner, h);
-        col.y += h + 12.0;
-        let bg = boxed(th.fail_bg, 8.0, mtm);
-        col.views.insert(
-            0,
-            (
-                Retained::into_super(bg),
-                8.0,
-                top,
-                width - 16.0,
-                col.y - top,
-            ),
+pub fn digits_w(size: f64, w: Wt) -> Retained<NSFont> {
+    NSFont::monospacedDigitSystemFontOfSize_weight(size, weight(w))
+}
+
+/// Commands.
+pub fn mono(size: f64) -> Retained<NSFont> {
+    NSFont::monospacedSystemFontOfSize_weight(size, weight(Wt::Regular))
+}
+
+pub fn attributed(text: &str, f: &NSFont, c: &NSColor) -> Retained<NSAttributedString> {
+    // SAFETY: the attribute keys are immutable statics, and each value has the type its key wants.
+    unsafe {
+        let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[NSFontAttributeName, NSForegroundColorAttributeName],
+            &[f as &AnyObject, c as &AnyObject],
         );
-        col.y += 8.0;
+        NSAttributedString::new_with_attributes(&ns(text), &attrs)
     }
-
-    if let Some(st) = &s.status {
-        if st.is_worker() {
-            col.y += col.text(
-                &t("This Mac is a worker"),
-                &font(13.0, Wt::Regular),
-                &text2,
-                16.0,
-                mtm,
-            ) + 8.0;
-        } else if st.workers.is_empty() {
-            col.y += col.text(
-                &t("No workers"),
-                &font(13.0, Wt::Regular),
-                &text2,
-                16.0,
-                mtm,
-            ) + 8.0;
-        } else {
-            for w in &st.workers {
-                worker_row(&mut col, w, st, th, mtm);
-            }
-            col.y += 4.0;
-        }
-        col.hair(th, mtm);
-        jobs(&mut col, st, th, mtm);
-    } else if s.checking() {
-        col.y += col.text(&t("Checking…"), &font(14.0, Wt::Regular), &text2, 16.0, mtm) + 12.0;
-    }
-
-    col.hair(th, mtm);
-    col.y += 6.0;
-    // D1: there is no main window yet, so Open Sidekick is shown disabled (S3 comes in D2)
-    menu_row(&mut col, &t("Open Sidekick"), "⌘O", None, th, mtm);
-    menu_row(&mut col, &t("Quit"), "⌘Q", Some(&app), th, mtm);
-    col.y += 6.0;
-
-    let height = col.y;
-    let root = boxed(th.surface, 10.0, mtm);
-    root.setBorderWidth(1.0);
-    root.setBorderColor(&color(th.line));
-    root.setContentViewMargins(NSSize::new(0.0, 0.0));
-    root.setFrame(NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(width, height),
-    ));
-    let content = root.contentView().expect("NSBox has a content view");
-    for (v, x, top, w, h) in &col.views {
-        v.setFrame(NSRect::new(
-            NSPoint::new(*x, height - top - h),
-            NSSize::new(*w, *h),
-        ));
-        content.addSubview(v);
-    }
-    u.panel.setContentView(Some(&root));
-    // right under the status item, kept on its screen
-    let mut origin = NSPoint::new(0.0, 0.0);
-    if let Some(win) = u.item.button(mtm).and_then(|b| b.window()) {
-        let f = win.frame();
-        origin = NSPoint::new(f.origin.x, f.origin.y - height - 2.0);
-        if let Some(scr) = win.screen() {
-            let v = scr.visibleFrame();
-            origin.x = origin
-                .x
-                .min(v.origin.x + v.size.width - width - 6.0)
-                .max(v.origin.x + 6.0);
-        }
-    }
-    u.panel
-        .setFrame_display(NSRect::new(origin, NSSize::new(width, height)), true);
-    u.panel.invalidateShadow();
 }
 
-fn worker_row(col: &mut Col, w: &Worker, s: &Status, th: &Tokens, mtm: MainThreadMarker) {
-    let up = w.up() == Up::Up;
-    let name_color = color(if up { th.text } else { th.text2 });
-    col.y += col.text(w.title(), &font(14.0, Wt::Medium), &name_color, 16.0, mtm) + 2.0;
-    let compact = compact_jobs(w);
-    let sub = if compact {
-        jobs_line(w, s)
-    } else if w.locked() {
-        t("Waiting for password")
-    } else {
-        worker_sub(w, s)
-    };
-    let c = if w.locked() {
-        th.warn
-    } else if w.up() == Up::Down {
-        th.fail
-    } else if compact && w.full() {
-        th.text
-    } else {
-        th.text2
-    };
-    let f = if w.locked() {
-        font(12.0, Wt::Medium)
-    } else {
-        digits(12.0)
-    };
-    col.y += col.text(&sub, &f, &color(c), 16.0, mtm) + 8.0;
+/// Runs of text in their own font and colour, as one string.
+pub fn runs(parts: &[(&str, &NSFont, &NSColor)]) -> Retained<NSMutableAttributedString> {
+    let s = NSMutableAttributedString::new();
+    for (text, f, c) in parts {
+        s.appendAttributedString(&attributed(text, f, c));
+    }
+    s
 }
 
-/// MenuJobs: what runs now, two jobs at most while a queue waits (S2 v1.3).
-fn jobs(col: &mut Col, s: &Status, th: &Tokens, mtm: MainThreadMarker) {
-    let on_host = !s.is_worker() && s.all_off() && !s.jobs.is_empty();
-    let idle = s.jobs.is_empty() && s.queue.is_empty();
-    let mut head = if idle {
-        t("No jobs running")
-    } else if on_host {
-        tf("%lld running on host", &[&s.jobs.len()])
-    } else {
-        tf("%lld running", &[&s.jobs.len()])
-    };
-    if !s.queue.is_empty() {
-        head += &format!(" · {}", tf("%lld in queue", &[&s.queue.len()]));
+pub fn is_dark(mtm: MainThreadMarker) -> bool {
+    NSApplication::sharedApplication(mtm)
+        .effectiveAppearance()
+        .name()
+        .to_string()
+        .contains("Dark")
+}
+
+pub fn frame(v: &NSView, x: f64, y: f64, w: f64, h: f64) {
+    v.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
+}
+
+pub fn put(parent: &NSView, v: &NSView, x: f64, y: f64, w: f64, h: f64) {
+    frame(v, x, y, w, h);
+    parent.addSubview(v);
+}
+
+pub fn clear(v: &NSView) {
+    for s in v.subviews().iter() {
+        s.removeFromSuperview();
     }
-    let hc = if on_host {
-        th.warn
-    } else if idle {
-        th.text2
-    } else {
-        th.text
-    };
-    col.y += 10.0;
-    col.y += col.text(&head, &font(12.0, Wt::Semibold), &color(hc), 16.0, mtm) + 2.0;
-    let text2 = color(th.text2);
-    if s.is_worker() && s.jobs.is_empty() {
-        col.y += col.text(
-            &t("Jobs sent from the host show up here."),
-            &font(12.0, Wt::Regular),
-            &text2,
-            16.0,
+}
+
+/// What one render needs: the copy to draw, the tokens, and the list the controls' tags index.
+pub struct Cx<'a> {
+    pub mtm: MainThreadMarker,
+    pub st: &'a Store,
+    pub th: &'static Tokens,
+    pub dark: bool,
+    target: &'a Target,
+    pending: &'a BTreeSet<String>,
+    pub acts: Vec<Act>,
+    base: isize,
+}
+
+impl<'a> Cx<'a> {
+    pub fn new(u: &'a Ui, base: isize) -> Cx<'a> {
+        let mtm = mtm();
+        let dark = is_dark(mtm);
+        Cx {
             mtm,
-        ) + 4.0;
-    }
-    let shown = if s.queue.is_empty() {
-        s.jobs.len()
-    } else {
-        s.jobs.len().min(2)
-    };
-    let ts = parse_ts(&s.ts);
-    for j in &s.jobs[..shown] {
-        // R20: a label leads, the command goes under it; a worker shows no machine
-        let machine = match j.machine.as_deref() {
-            None | Some("host") => t("Mac mini"),
-            Some(m) => s
-                .workers
-                .iter()
-                .find(|w| w.name == m)
-                .map_or(m.to_string(), |w| w.title().to_string()),
-        };
-        let pre = if !s.is_worker() && (s.workers.len() > 1 || j.machine.as_deref() == Some("host"))
-        {
-            format!("{machine} · ")
-        } else {
-            String::new()
-        };
-        col.y += 5.0;
-        let dur = j
-            .start(ts)
-            .map(|st| fmt_dur((now() - st).max(0)))
-            .unwrap_or_default();
-        let d = label(&dur, &digits(12.0), &color(th.text), mtm);
-        d.setAlignment(NSTextAlignment::Right);
-        col.put(&d, col.width - 16.0 - 110.0, 110.0, 17.0);
-        let (first, f) = match &j.label {
-            Some(l) => (l.as_str(), font(13.0, Wt::Medium)),
-            None => (j.cmd.as_str(), mono(13.0)),
-        };
-        let l = label(first, &f, &color(th.text), mtm);
-        col.put(&l, 16.0, col.width - 32.0 - 118.0, 17.0);
-        col.y += 17.0 + 2.0;
-        let dir = short_dir(j.dir.as_deref().unwrap_or(""), s.data_root.as_deref());
-        if j.label.is_some() {
-            col.y += col.text(&format!("{pre}{}", j.cmd), &mono(12.0), &text2, 16.0, mtm);
-        } else if !dir.is_empty() {
-            let l = label(
-                &format!("{pre}{dir}"),
-                &font(12.0, Wt::Regular),
-                &text2,
-                mtm,
-            );
-            l.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-            col.put(&l, 16.0, col.width - 32.0, 16.0);
-            col.y += 16.0;
+            st: &u.store,
+            th: tokens(dark),
+            dark,
+            target: &u.target,
+            pending: &u.pending,
+            acts: Vec::new(),
+            base,
         }
-        col.y += 5.0;
     }
-    if !s.queue.is_empty() {
-        let more = s.jobs.len() - shown;
-        let q = if more > 0 {
-            tf("+ %lld more running · queue in Overview", &[&more])
-        } else {
-            t("Queue in Overview")
+
+    pub fn busy(&self, key: &str) -> bool {
+        self.pending.contains(key)
+    }
+
+    pub fn wire(&mut self, c: &NSButton, a: Act) {
+        self.acts.push(a);
+        c.setTag(self.base + self.acts.len() as isize - 1);
+        // SAFETY: the target lives in UI for the whole run; act: takes the sender.
+        unsafe {
+            c.setTarget(Some(self.target));
+            c.setAction(Some(sel!(act:)));
+        }
+    }
+
+    /// Single line, cut with "…" at the end.
+    pub fn label(&self, s: &str, f: &NSFont, c: u32) -> Retained<NSTextField> {
+        let l = NSTextField::labelWithString(&ns(s), self.mtm);
+        l.setFont(Some(f));
+        l.setTextColor(Some(&color(c)));
+        l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        l
+    }
+
+    /// Wrapping text of width `w`; returns the label and its height.
+    pub fn wrap(&self, s: &str, f: &NSFont, c: u32, w: f64) -> (Retained<NSTextField>, f64) {
+        let l = NSTextField::wrappingLabelWithString(&ns(s), self.mtm);
+        l.setFont(Some(f));
+        l.setTextColor(Some(&color(c)));
+        l.setPreferredMaxLayoutWidth(w);
+        l.setSelectable(false);
+        let h = l.sizeThatFits(NSSize::new(w, 10_000.0)).height.ceil();
+        (l, h)
+    }
+
+    pub fn text_w(&self, l: &NSTextField) -> f64 {
+        l.sizeThatFits(NSSize::new(10_000.0, 100.0)).width.ceil()
+    }
+
+    pub fn boxed(&self, fill: u32, radius: f64) -> Retained<NSBox> {
+        let b = NSBox::new(self.mtm);
+        b.setBoxType(NSBoxType::Custom);
+        b.setTitlePosition(NSTitlePosition::NoTitle);
+        b.setBorderWidth(0.0);
+        b.setCornerRadius(radius);
+        b.setFillColor(&color(fill));
+        b
+    }
+
+    /// Visible keyboard focus: a 2 pt ring in the token accent (review v3 S2-d).
+    pub fn ring(&self, parent: &NSView, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+        let b = self.boxed(0, radius);
+        b.setFillColor(&NSColor::clearColor());
+        b.setBorderWidth(2.0);
+        b.setBorderColor(&color(self.th.accent));
+        put(parent, &b, x, y, w, h);
+    }
+
+    /// Rounded surface panel with a hairline border (`Panel` in Window.swift); frame set by caller.
+    pub fn panel_bg(&self, parent: &NSView) -> Retained<NSBox> {
+        let b = self.boxed(self.th.surface, 10.0);
+        b.setBorderWidth(1.0);
+        b.setBorderColor(&color(self.th.line));
+        parent.addSubview(&b);
+        b
+    }
+
+    pub fn hair(&self, parent: &NSView, x: f64, y: f64, w: f64) {
+        put(parent, &self.boxed(self.th.line, 0.0), x, y, w, 1.0);
+    }
+
+    /// A push button; `prominent` = filled with the accent like borderedProminent.
+    pub fn button(&mut self, title: &str, a: Act, prominent: bool) -> Retained<NSButton> {
+        let t = ns(title);
+        // SAFETY: no target or action yet; `wire` sets both.
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&t, None, None, self.mtm) };
+        if prominent {
+            b.setBezelColor(Some(&color(accent_fill(self.dark))));
+        }
+        self.wire(&b, a);
+        b
+    }
+
+    /// Natural width of a push button.
+    pub fn button_w(&self, b: &NSButton) -> f64 {
+        b.sizeThatFits(NSSize::new(1000.0, 100.0)).width.ceil()
+    }
+
+    pub fn spinner(&self, parent: &NSView, x: f64, y: f64) {
+        let p = NSProgressIndicator::new(self.mtm);
+        p.setStyle(NSProgressIndicatorStyle::Spinning);
+        p.setControlSize(NSControlSize::Small);
+        put(parent, &p, x, y, 16.0, 16.0);
+        // SAFETY: startAnimation: takes an optional sender.
+        unsafe { p.startAnimation(None) };
+    }
+
+    /// SF Symbol tinted with a token, hidden from VoiceOver (the text next to it says it).
+    pub fn symbol(&self, parent: &NSView, name: &str, size: f64, c: u32, x: f64, y: f64) {
+        let Some(img) =
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)
+        else {
+            return;
         };
-        col.y += 6.0;
-        col.y += col.text(&q, &font(12.0, Wt::Regular), &text2, 16.0, mtm) + 6.0;
+        let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+            size,
+            weight(Wt::Semibold),
+        );
+        let img = img.imageWithSymbolConfiguration(&cfg).unwrap_or(img);
+        let v = NSImageView::imageViewWithImage(&img, self.mtm);
+        v.setContentTintColor(Some(&color(c)));
+        v.setAccessibilityElement(false);
+        put(parent, &v, x, y, size + 4.0, size + 4.0);
     }
-    col.y += 6.0;
+
+    /// Drawn switch plus a transparent checkbox over it: the click target (>= 28 pt) and what
+    /// VoiceOver reads (a checkbox with the switch state, T6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch(
+        &mut self,
+        parent: &NSView,
+        x: f64,
+        y: f64,
+        on: bool,
+        big: bool,
+        label: &str,
+        help: &str,
+        a: Act,
+    ) -> (f64, f64) {
+        let (shapes, w, h) = canvas::switch(on, big, self.dark, self.th);
+        put(parent, &Canvas::new(self.mtm, w, h, shapes), x, y, w, h);
+        // SAFETY: no target or action yet; `wire` sets both.
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(""), None, None, self.mtm) };
+        b.setButtonType(NSButtonType::Switch);
+        b.setTransparent(true);
+        b.setState(if on {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        b.setAccessibilityLabel(Some(&ns(label)));
+        b.setAccessibilityHelp(Some(&ns(help)));
+        self.wire(&b, a);
+        let (hw, hh) = (w.max(44.0), h.max(28.0));
+        put(
+            parent,
+            &b,
+            x + w / 2.0 - hw / 2.0,
+            y + h / 2.0 - hh / 2.0,
+            hw,
+            hh,
+        );
+        (w, h)
+    }
+
+    /// Borderless button over a row or item: click target with its own VoiceOver label.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit(&mut self, parent: &NSView, x: f64, y: f64, w: f64, h: f64, label: &str, a: Act) {
+        // SAFETY: no target or action yet; `wire` sets both.
+        let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(""), None, None, self.mtm) };
+        b.setTransparent(true);
+        b.setAccessibilityLabel(Some(&ns(label)));
+        self.wire(&b, a);
+        put(parent, &b, x, y, w, h);
+    }
+
+    pub fn segmented(
+        &self,
+        labels: &[String],
+        selected: usize,
+    ) -> Retained<objc2_app_kit::NSSegmentedControl> {
+        let l: Vec<Retained<NSString>> = labels.iter().map(|s| ns(s)).collect();
+        let arr = NSArray::from_retained_slice(&l);
+        // SAFETY: the target lives in UI for the whole run; filter: takes the sender.
+        let c = unsafe {
+            objc2_app_kit::NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &arr,
+                objc2_app_kit::NSSegmentSwitchTracking::SelectOne,
+                Some(self.target),
+                Some(sel!(filter:)),
+                self.mtm,
+            )
+        };
+        c.setSelectedSegment(selected as isize);
+        c
+    }
 }
 
-/// A menu item: title left, shortcut right. No target = disabled.
-fn menu_row(
-    col: &mut Col,
-    title: &str,
-    key: &str,
-    target: Option<&NSApplication>,
-    th: &Tokens,
-    mtm: MainThreadMarker,
-) {
-    let c = color(if target.is_some() { th.text } else { th.text2 });
-    let action = target.map(|_| sel!(terminate:));
-    // SAFETY: the target is NSApp, alive for the whole run; terminate: takes the sender.
-    let b = unsafe {
-        NSButton::buttonWithTitle_target_action(
-            &ns(title),
-            target.map(|a| a as &AnyObject),
-            action,
-            mtm,
-        )
-    };
-    b.setBordered(false);
-    b.setAlignment(NSTextAlignment::Left);
-    b.setAttributedTitle(&attributed(title, &font(14.0, Wt::Regular), &c));
-    b.setEnabled(target.is_some());
+/// Command key of a menu row ("⌘O" → "o").
+pub fn key_equivalent(b: &NSButton, key: &str) {
     if let Some(k) = key.strip_prefix('⌘') {
         b.setKeyEquivalent(&ns(&k.to_lowercase()));
         b.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
     }
-    col.put(&b, 16.0, col.width - 32.0, 26.0);
-    let k = label(key, &font(13.0, Wt::Regular), &color(th.text2), mtm);
-    k.setAlignment(NSTextAlignment::Right);
-    col.y += 4.0;
-    col.put(&k, col.width - 16.0 - 60.0, 60.0, 18.0);
-    col.y += 22.0;
 }

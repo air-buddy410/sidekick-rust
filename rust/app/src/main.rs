@@ -1,5 +1,9 @@
-//! Sidekick.app in Rust: the menu bar item and the S2 panel (wave D1). Same CLI, same files.
+//! Sidekick.app in Rust: the menu bar item, the S2 panel and the main window (waves D1, D3). Same
+//! CLI, same files.
+mod canvas;
+mod panel;
 mod ui;
+mod window;
 
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
@@ -7,8 +11,10 @@ use objc2_app_kit::{
     NSApplicationActivationPolicy, NSRunningApplication,
 };
 use objc2_foundation::{NSBundle, NSLocale, NSUserDefaults, ns_string};
+use sidekick_app::demo::Demo;
 use sidekick_app::glyph::{self, GLink};
 use sidekick_app::model::{Config, Paths, Status, resources_dir};
+use sidekick_app::store::Store;
 use sidekick_app::strings::{self, Catalog};
 
 fn main() {
@@ -30,10 +36,12 @@ fn main() {
         return;
     }
     let app = NSApplication::sharedApplication(mtm);
-    // LSUIElement: menu bar only; the Dock tile comes back with the main window (D2)
+    // LSUIElement: menu bar only; the Dock tile comes with the main window
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let flag = |k: &objc2_foundation::NSString| defaults.stringForKey(k).map(|s| s.to_string());
     // review/screenshots: `-appearance light|dark` forces the app's look without changing the system
-    if let Some(a) = NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("appearance")) {
+    if let Some(a) = defaults.stringForKey(ns_string!("appearance")) {
         // SAFETY: AppKit's appearance name constants are immutable statics.
         let name = unsafe {
             if a.to_string() == "dark" {
@@ -44,7 +52,19 @@ fn main() {
         };
         app.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
     }
-    ui::start(mtm, Paths::from_env());
+    // review: `-demo <scene>` draws one of the Demo scenes and never runs the CLI
+    let store = match flag(ns_string!("demo")) {
+        Some(d) if Demo::scenes().contains(&d.as_str()) => Store::with_demo(Paths::from_env(), &d),
+        Some(d) => {
+            eprintln!(
+                "sidekick: unknown demo scene {d}; scenes: {}",
+                Demo::scenes().join(" ")
+            );
+            std::process::exit(2);
+        }
+        None => Store::new(Paths::from_env()),
+    };
+    ui::start(mtm, store, flag(ns_string!("open")));
     app.run();
 }
 

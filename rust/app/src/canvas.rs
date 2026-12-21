@@ -1,0 +1,325 @@
+//! Drawn parts (`Theme.swift`: drawDev, drawLink, the Switch style) and the flipped containers every
+//! screen is laid out in (top-left origin, like SwiftUI).
+use objc2::rc::Retained;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSBezierPath, NSColor, NSLineCapStyle, NSResponder, NSView};
+use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+use sidekick_app::model::{Link, Up};
+use sidekick_app::theme::Tokens;
+use sidekick_app::view::{Dev, Pt, Rect, link_curve, sub_cubic};
+use std::cell::RefCell;
+
+/// `AccentColor` of Assets.xcassets: native selections and filled buttons carry white text on it
+/// (white on the dark token accent would be 2.28:1, Theme.swift note).
+pub fn accent_fill(dark: bool) -> u32 {
+    if dark { 0x2F7772 } else { 0x2B6B66 }
+}
+
+pub enum Shape {
+    Round {
+        r: Rect,
+        radius: f64,
+        fill: Option<(u32, f64)>,
+        stroke: Option<(u32, f64)>,
+    },
+    Oval {
+        r: Rect,
+        fill: (u32, f64),
+    },
+    Curve {
+        p: [Pt; 4],
+        color: u32,
+        lw: f64,
+        dash: Vec<f64>,
+        round: bool,
+    },
+}
+
+define_class!(
+    /// A view that draws a list of shapes; decorative, so VoiceOver skips it.
+    // SAFETY: NSView can be subclassed; isFlipped/drawRect: keep NSView's signatures.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickCanvas"]
+    #[ivars = RefCell<Vec<Shape>>]
+    pub struct Canvas;
+
+    impl Canvas {
+        // SAFETY: same signature as NSView's isFlipped.
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self) -> bool {
+            true
+        }
+
+        // SAFETY: same signature as NSView's drawRect: (rect, no result).
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            for s in self.ivars().borrow().iter() {
+                draw(s);
+            }
+        }
+    }
+);
+
+impl Canvas {
+    pub fn new(mtm: MainThreadMarker, w: f64, h: f64, shapes: Vec<Shape>) -> Retained<Canvas> {
+        let this = Canvas::alloc(mtm).set_ivars(RefCell::new(shapes));
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(w, h));
+        // SAFETY: NSView's designated initializer on a freshly allocated instance.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+define_class!(
+    /// Plain container with a top-left origin.
+    // SAFETY: NSView can be subclassed; isFlipped keeps NSView's signature.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickFlip"]
+    pub struct Flip;
+
+    impl Flip {
+        // SAFETY: same signature as NSView's isFlipped.
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl Flip {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Flip> {
+        // SAFETY: NSView's `init` (zero frame) on a freshly allocated instance.
+        unsafe { msg_send![Flip::alloc(mtm), init] }
+    }
+}
+
+define_class!(
+    /// Content view of the main window: a new size lays the page out again (widths flex).
+    // SAFETY: NSView can be subclassed; isFlipped/setFrameSize: keep NSView's signatures.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickRoot"]
+    pub struct Root;
+
+    impl Root {
+        // SAFETY: same signature as NSView's isFlipped.
+        #[unsafe(method(isFlipped))]
+        fn flipped(&self) -> bool {
+            true
+        }
+
+        // SAFETY: same signature as NSView's setFrameSize: (size, no result).
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: NSView's own setFrameSize:, same argument.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            crate::window::resized();
+        }
+    }
+);
+
+impl Root {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Root> {
+        // SAFETY: NSView's `init` (zero frame) on a freshly allocated instance.
+        unsafe { msg_send![Root::alloc(mtm), init] }
+    }
+}
+
+fn ns_color(hex: u32, a: f64) -> Retained<NSColor> {
+    let c = |s: u32| ((hex >> s) & 255) as f64 / 255.0;
+    NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), a)
+}
+
+fn rect(r: &Rect) -> NSRect {
+    NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.w, r.h))
+}
+
+fn pt(p: Pt) -> NSPoint {
+    NSPoint::new(p.0, p.1)
+}
+
+fn draw(s: &Shape) {
+    match s {
+        Shape::Round {
+            r,
+            radius,
+            fill,
+            stroke,
+        } => {
+            let p =
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(r), *radius, *radius);
+            if let Some((c, a)) = fill {
+                ns_color(*c, *a).setFill();
+                p.fill();
+            }
+            if let Some((c, lw)) = stroke {
+                ns_color(*c, 1.0).setStroke();
+                p.setLineWidth(*lw);
+                p.stroke();
+            }
+        }
+        Shape::Oval { r, fill } => {
+            ns_color(fill.0, fill.1).setFill();
+            NSBezierPath::bezierPathWithOvalInRect(rect(r)).fill();
+        }
+        Shape::Curve {
+            p,
+            color,
+            lw,
+            dash,
+            round,
+        } => {
+            let b = NSBezierPath::bezierPath();
+            b.moveToPoint(pt(p[0]));
+            b.curveToPoint_controlPoint1_controlPoint2(pt(p[3]), pt(p[1]), pt(p[2]));
+            b.setLineWidth(*lw);
+            b.setLineCapStyle(if *round {
+                NSLineCapStyle::Round
+            } else {
+                NSLineCapStyle::Butt
+            });
+            if !dash.is_empty() {
+                // SAFETY: the pattern points at `dash.len()` CGFloats that outlive the call.
+                unsafe { b.setLineDash_count_phase(dash.as_ptr(), dash.len() as isize, 0.0) };
+            }
+            ns_color(*color, 1.0).setStroke();
+            b.stroke();
+        }
+    }
+}
+
+fn round(r: Rect, radius: f64, fill: Option<(u32, f64)>, stroke: Option<(u32, f64)>) -> Shape {
+    Shape::Round {
+        r,
+        radius,
+        fill,
+        stroke,
+    }
+}
+
+/// `drawDev`: Mac mini, laptop or Mac Studio outline; `lit` = the accent light of a worker that works.
+pub fn dev(out: &mut Vec<Shape>, d: Dev, r: Rect, th: &Tokens, lit: bool, dim: bool, lw: f64) {
+    let ink = if dim { th.text2 } else { th.text };
+    let face = Some((th.raised, 1.0));
+    let (x, y, w, h) = (r.x, r.y, r.w, r.h);
+    match d {
+        Dev::Mini => {
+            let bh = w * 0.92 / 2.5;
+            let b = Rect::new(x + w * 0.04, y + h * 0.86 - bh, w * 0.92, bh);
+            out.push(round(b, h * 0.09, face, Some((ink, lw))));
+            let dot = Rect::new(b.x + w * 0.1, b.mid_y() - lw * 1.1, lw * 2.2, lw * 2.2);
+            out.push(Shape::Oval {
+                r: dot,
+                fill: (if lit { th.accent } else { th.text2 }, 1.0),
+            });
+        }
+        Dev::Laptop => {
+            let lid = Rect::new(x + w * 0.13, y + h * 0.04, w * 0.74, h * 0.68);
+            out.push(round(lid, h * 0.06, face, Some((ink, lw))));
+            if lit {
+                let i = lw * 2.5;
+                let screen = Rect::new(lid.x + i, lid.y + i, lid.w - 2.0 * i, lid.h - 2.0 * i);
+                out.push(round(screen, h * 0.03, Some((th.accent, 0.30)), None));
+            }
+            let bh = (lw * 2.0).max(h * 0.1);
+            out.push(round(
+                Rect::new(x, lid.max_y(), w, bh),
+                bh / 2.0,
+                Some((ink, 1.0)),
+                None,
+            ));
+        }
+        Dev::Studio => {
+            let b = Rect::new(x + w * 0.18, y + h * 0.3, w * 0.64, h * 0.56);
+            out.push(round(b, h * 0.1, face, Some((ink, lw))));
+            let d = lw * 1.8;
+            for i in 0..2 {
+                let r = Rect::new(
+                    b.x + w * 0.07 + i as f64 * lw * 3.4,
+                    b.max_y() - h * 0.2,
+                    d,
+                    d,
+                );
+                out.push(Shape::Oval {
+                    r,
+                    fill: (th.text2, 1.0),
+                });
+            }
+            out.push(Shape::Oval {
+                r: Rect::new(b.max_x() - w * 0.12, b.max_y() - h * 0.2, d, d),
+                fill: (if lit { th.accent } else { th.text2 }, 1.0),
+            });
+        }
+    }
+}
+
+/// `drawLink` (DBD §3): style = path, colour = state, a gap = not connected; a plug at each end.
+#[allow(clippy::too_many_arguments)]
+pub fn link(
+    out: &mut Vec<Shape>,
+    a: Pt,
+    b: Pt,
+    l: Link,
+    up: Up,
+    th: &Tokens,
+    lw: f64,
+    locked: bool,
+) {
+    let color = match up {
+        Up::Up => th.accent,
+        _ if locked => th.warn,
+        Up::Down => th.fail,
+        Up::Off => th.text2,
+    };
+    let (dash, round_cap) = match l {
+        Link::Cable => (vec![], false),
+        Link::Lan => (vec![lw * 3.2, lw * 1.6], false),
+        Link::Wifi => (vec![0.01, lw * 2.1], true),
+        Link::Vpn => (vec![lw * 4.5, lw * 1.6, lw * 0.9, lw * 1.6], false),
+    };
+    let c = link_curve(a, b);
+    let pieces = if up == Up::Up {
+        vec![c]
+    } else {
+        vec![sub_cubic(c, 0.0, 0.42), sub_cubic(c, 0.58, 1.0)]
+    };
+    for p in pieces {
+        out.push(Shape::Curve {
+            p,
+            color,
+            lw,
+            dash: dash.clone(),
+            round: round_cap,
+        });
+    }
+    let (pw, ph) = (lw * 2.2, lw * 3.4);
+    for (p, dir) in [(a, 1.0), (b, -1.0)] {
+        let r = Rect::new(p.0 + dir * pw * 0.3 - pw / 2.0, p.1 - ph / 2.0, pw, ph);
+        out.push(round(r, lw * 0.6, Some((color, 1.0)), None));
+    }
+}
+
+/// Switch with a visible off track (DBD §4): off = text2 at 75 % light / 70 % dark, on = AccentColor.
+pub fn switch(on: bool, big: bool, dark: bool, th: &Tokens) -> (Vec<Shape>, f64, f64) {
+    let (w, h) = if big { (38.0, 22.0) } else { (26.0, 15.0) };
+    let track = if on {
+        (accent_fill(dark), 1.0)
+    } else {
+        (th.text2, if dark { 0.70 } else { 0.75 })
+    };
+    let d = h - 3.0;
+    let kx = if on { w - 1.5 - d } else { 1.5 };
+    let shapes = vec![
+        round(Rect::new(0.0, 0.0, w, h), h / 2.0, Some(track), None),
+        Shape::Oval {
+            r: Rect::new(kx, 2.0, d, d),
+            fill: (0x000000, 0.25),
+        },
+        Shape::Oval {
+            r: Rect::new(kx, 1.5, d, d),
+            fill: (0xFFFFFF, 1.0),
+        },
+    ];
+    (shapes, w, h)
+}

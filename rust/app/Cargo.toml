@@ -12,7 +12,7 @@ dispatch2 = "0.3.1"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "libc", "objc2-core-foundation", "objc2-core-graphics",
-    "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSBox", "NSCell", "NSParagraphStyle",
+    "NSAccessibilityProtocols", "NSAlert", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSBitmapImageRep", "NSBox", "NSButtonCell", "NSCell", "NSClipView", "NSImageView", "NSMenu", "NSMenuItem", "NSParagraphStyle", "NSPasteboard", "NSProgressIndicator", "NSScrollView", "NSSegmentedControl", "NSWorkspace",
     "NSButton", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSImageRep", "NSPanel",
     "NSResponder", "NSRunningApplication", "NSScreen", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSText",
     "NSTextField", "NSView", "NSWindow",
