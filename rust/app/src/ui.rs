@@ -509,10 +509,11 @@ fn bg_min(
     });
 }
 
-/// `bg` whose job returns a result: `done` gets it on the main thread before the copy is shown.
+/// `bg` whose job returns a result: the job uses SharedStore lock-short methods, `then_publish`
+/// queues its snapshot in mutation order, and `done` gets the result on the main thread.
 pub fn bg_then<R: Send + 'static>(
     key: String,
-    job: impl FnOnce(&mut Store) -> R + Send + 'static,
+    job: impl FnOnce(SharedStore) -> R + Send + 'static,
     done: impl FnOnce(R) + Send + 'static,
 ) {
     let Some(shared) = UI.with_borrow_mut(|u| {
@@ -526,12 +527,11 @@ pub fn bg_then<R: Send + 'static>(
     };
     render_all();
     std::thread::spawn(move || {
-        let r = shared.run(job);
-        let copy = shared.snapshot();
+        let r = shared.then_publish(job);
         DispatchQueue::main().exec_async(move || {
             UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
             done(r);
-            show(copy);
+            render_all();
         });
     });
 }

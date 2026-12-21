@@ -381,6 +381,16 @@ impl Tools {
             .find(|w| Some(&w.name) == self.worker.as_ref())
             .or_else(|| r.workers.first())
     }
+
+    pub fn done(&mut self, r: Result<ToolsReport, String>) {
+        match r {
+            Ok(rep) => {
+                self.report = Some(rep);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
 }
 
 pub fn missing_count(w: &ToolsW) -> usize {
@@ -434,6 +444,27 @@ impl Settings {
             self.draft = s.clone();
         }
         self.error = None;
+    }
+
+    pub fn saved_done(&mut self, r: Result<(Config, i64), String>) {
+        match r {
+            Ok((c, at)) => {
+                self.saved = Some(c.clone());
+                self.draft = c;
+                self.saved_at = Some(at);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub fn telegram_done(&mut self, verb: &str, r: Result<String, String>) {
+        if r.is_ok() && verb == "set" {
+            self.token.clear();
+        }
+        self.tg_result = Some(match r {
+            Ok(t) => (true, t),
+            Err(e) => (false, e),
+        });
     }
 
     /// Swaps worker `i` with `i + d` when both exist.
@@ -554,6 +585,27 @@ impl Setup {
         self.doctor = None;
         self.error = None;
         self.step == Step::Done
+    }
+
+    pub fn doctor_done(&mut self, r: Result<Doctor, String>) {
+        match r {
+            Ok(d) => self.doctor = Some(d),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub fn save_check_done(&mut self, r: Result<Result<Doctor, String>, String>) {
+        match r {
+            Err(e) => self.error = Some(e),
+            Ok(d) => {
+                self.saved = true;
+                self.doctor = None;
+                match d {
+                    Ok(d) => self.doctor = Some(d),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
     }
 
     /// What is saved: a worker Mac keeps no workers and no share.
