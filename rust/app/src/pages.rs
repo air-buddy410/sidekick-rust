@@ -35,7 +35,7 @@ pub const WATCH: &str = "watch install";
 // ---- shared pieces ----
 
 /// Page heading, 22 pt (DBD §5).
-fn heading(cx: &Cx, doc: &NSView, x: f64, y: f64, title: &str) {
+pub fn heading(cx: &Cx, doc: &NSView, x: f64, y: f64, title: &str) {
     put(
         doc,
         &cx.label(title, &font(22.0, Wt::Semibold), cx.th.text),
@@ -103,7 +103,7 @@ fn wrap_lines(
 }
 
 /// Borderless text button (`.buttonStyle(.link)` / `.borderless`) in a token colour.
-fn link(cx: &mut Cx, title: &str, a: Act, col: u32, size: f64) -> (Retained<NSButton>, f64) {
+pub fn link(cx: &mut Cx, title: &str, a: Act, col: u32, size: f64) -> (Retained<NSButton>, f64) {
     let b = cx.button(title, a, false);
     b.setBordered(false);
     b.setAttributedTitle(&attributed(title, &font(size, Wt::Medium), &color(col)));
