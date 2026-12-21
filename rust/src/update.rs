@@ -12,7 +12,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const UREPO: &str = "air-buddy410/sidekick";
+const UREPO: &str = "air-buddy410/sidekick-rust";
 const WATCH_ID: &str = "io.github.sidekick.watch";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// bash 1.4.5's VERSION: `update.json.current` when no Sidekick.app is installed.
@@ -1341,7 +1341,7 @@ mod tests {
         assert!(valid_tag("v1.3.3"));
         assert!(!valid_tag("1.3.3"));
         assert!(uallowed(
-            "https://api.github.com/repos/air-buddy410/sidekick/releases/latest"
+            "https://api.github.com/repos/air-buddy410/sidekick-rust/releases/latest"
         ));
         assert!(uallowed("https://objects.githubusercontent.com/o/x"));
         assert!(!uallowed("http://github.com/x"));
