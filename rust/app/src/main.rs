@@ -3,6 +3,7 @@
 mod canvas;
 mod pages;
 mod panel;
+mod screens;
 mod ui;
 mod update;
 mod window;
