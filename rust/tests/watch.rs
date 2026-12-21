@@ -145,6 +145,28 @@ fn wait_for(secs: f64, mut f: impl FnMut() -> bool) -> bool {
     }
 }
 
+fn pid_after(log: &str, needle: &str) -> Option<i32> {
+    let start = log.find(needle)? + needle.len();
+    let digits: String = log[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn process_args(pid: i32) -> String {
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn process_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists; no memory is touched.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
 #[test]
 fn watch_once_install_and_lock_are_hermetic() {
     let h = Home::new("host");
@@ -224,18 +246,39 @@ fn watch_keeps_serving_on_the_startup_port_when_config_port_is_removed() {
         cfg(&format!(r#""web":{{"port":{port},"login":false}}"#)),
     )
     .unwrap();
+    let log_path = h.0.join("watch.out");
     let mut child = h
         .sk(&["watch"])
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(fs::File::create(&log_path).unwrap()))
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let log = || fs::read_to_string(&log_path).unwrap_or_default();
     let static_up = wait_for(10.0, || http_status(port, "/") == Some(200));
+
+    // login mode: built-in Rust server (hidden web-serve), not /usr/bin/ruby server.rb
     fs::write(&conf, cfg(r#""web":{"login":true}"#)).unwrap();
-    let login_mode = wait_for(4.0, || {
-        http_status(port, "/board.json") == Some(401)
+    let login_needle = format!("web page with login on 127.0.0.1:{port} (pid ");
+    let login_mode = wait_for(6.0, || {
+        http_status(port, "/session") == Some(200)
+            && http_status(port, "/board.json") == Some(401)
             && !h.0.join("home/state/web/board.json").exists()
+            && log().contains(&login_needle)
     });
+    let login_pid = pid_after(&log(), &login_needle);
+    let login_args = login_pid.map(process_args).unwrap_or_default();
+
+    // back to static on the same startup port (web.port is still absent from the config)
+    fs::write(&conf, cfg(r#""web":{"login":false}"#)).unwrap();
+    let back_static = wait_for(6.0, || {
+        http_status(port, "/") == Some(200)
+            && http_status(port, "/session") == Some(404)
+            && log().contains(&format!("web page on 127.0.0.1:{port} (pid "))
+    });
+    let login_gone = login_pid
+        .map(|pid| wait_for(3.0, || !process_alive(pid)))
+        .unwrap_or(false);
+
     // SAFETY: SIGTERM to the watch child we spawned; no memory is touched.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
     let status = child.wait().unwrap();
@@ -243,7 +286,26 @@ fn watch_keeps_serving_on_the_startup_port_when_config_port_is_removed() {
     assert!(static_up, "static page never answered 200 on port {port}");
     assert!(
         login_mode,
-        "login mode did not take over within 4 s after web.port was removed"
+        "login mode did not take over within 6 s after web.port was removed: {}",
+        log()
+    );
+    assert!(
+        login_pid.is_some(),
+        "watch log has no login server pid: {}",
+        log()
+    );
+    assert!(
+        login_args.contains("web-serve") && !login_args.contains("ruby"),
+        "login server is not the built-in web-serve: {login_args:?}"
+    );
+    assert!(
+        back_static,
+        "static page did not come back after web.login=false: {}",
+        log()
+    );
+    assert!(
+        login_gone,
+        "login server still running after switching back to static"
     );
     assert!(
         status.success(),

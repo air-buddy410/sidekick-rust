@@ -1394,21 +1394,13 @@ fn web_serve(ctx: &Ctx, ws: &mut WatchState) {
         if web_alive(ws) {
             return;
         }
-        // TRD 14.5: no Ruby = no page at all, never a silent fall back to the page without login.
-        if !executable(Path::new("/usr/bin/ruby")) {
-            wlog("web.login is on but /usr/bin/ruby is missing; web page not served");
-            return;
-        }
-        let server = web_src
-            .parent()
-            .map(|p| p.join("server.rb"))
-            .unwrap_or_else(|| PathBuf::from("server.rb"));
+        // C2c: the login server is this binary's hidden `web-serve` (same routes as server.rb).
         let idle = ctx
             .conf
             .get("web.sessionMinutes")
             .unwrap_or_else(|| "30".into());
-        let mut c = Command::new("/usr/bin/ruby");
-        c.arg(&server)
+        let mut c = Command::new(self_exe());
+        c.arg("web-serve")
             .arg(&port)
             .arg(&ctx.st)
             .arg(self_exe())

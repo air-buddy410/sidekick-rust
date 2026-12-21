@@ -8,7 +8,8 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
 
 1. **Every bash 1.4.5 command is ported**: wave C1 moved `board usage quota clean telegram` to Rust; wave
    C2a moved `auto`, `mcp`, `web url` and `update` to Rust; wave C2b moved `watch` (with `web_serve` and the
-   LaunchAgent install/uninstall) to Rust. There is no "not ported" list in the usage or error path.
+   LaunchAgent install/uninstall) to Rust; wave C2c moved the login web server (`web/server.rb`) into the
+   binary as the hidden `web-serve` subcommand. There is no "not ported" list in the usage or error path.
 2. **Worker role**: the bash role gate as is. `status` (metrics, `awake.json`, the host's
    `~/.sidekick/running.json`, else `caffeinate -i` jobs from `ps`), `run` (runs locally, `pick: "local"`,
    no fallback), `board`, `usage`, `quota`, `web` and `watch --once`/`watch` (the worker page copy) work on a
@@ -16,8 +17,8 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
    needs role host`, and board actions (`answer|resume|close`) exit 2 with `board <a> runs on the host only`.
    `watch install` exits 2 with `'watch' needs role host`; `watch uninstall` works on every role (as bash).
    `update --check`, `update` and `update back` work on every role; `update sync` exits 2 with `'update sync'
-   needs role host`; `mcp` runs before the config is read (as in bash). Rejecting `run` would be new behavior
-   with no gain: it is the same host-side code path.
+   needs role host`; `mcp` and the hidden `web-serve` run before the config is read (as in bash). Rejecting
+   `run` would be new behavior with no gain: it is the same host-side code path.
 3. **`run.vpnMaxMB` is ported**, not skipped: the size check (`rsync --dry-run --stats`, measured once), the
    pick-again for a vpn worker (U106, Q64), the no-queue rule for full vpn candidates (U97) and the 120 s send
    cap over vpn (`SIDEKICK_TIMEOUT`, else perl alarm). The harness has 15 checks on it and `run` is in scope.
@@ -242,26 +243,78 @@ codes as bash 1.4.5:
   `sessions`); it starts `/usr/bin/ruby -run -e httpd -- --bind-address=127.0.0.1 --port=<port>
   --do-not-reverse-lookup state/web` (or `python3 -m http.server` when Ruby is missing) and logs
   `web page on 127.0.0.1:<port> (pid <pid>)`. With `web.login=true` it removes the public copies, starts
-  `/usr/bin/ruby <dir>/server.rb <port> <state> <self> <src>` with `SIDEKICK_WEB_IDLE` (default 30) and logs
-  `web page with login on ...`; missing Ruby logs `web.login is on but /usr/bin/ruby is missing; web page not
-  served`. A mode change stops the old child (SIGTERM + wait) and starts the other mode on the next cycle.
+  the binary itself (`web-serve <port> <state> <self> <src>`, wave C2c) with `SIDEKICK_WEB_IDLE` (default
+  30) and logs `web page with login on ...`. A mode change stops the old child (SIGTERM + wait) and starts
+  the other mode on the next cycle.
   The loop reloads `config.json` every cycle (as bash `cfg` does), so `web.login`, `pollSeconds` and the
   watch/clean/quota/parity/board settings follow the file while running. `web.port` is read once at startup
   (`WEB_PORT=$(cfg web.port)` in bash `cli/sidekick:97,2860,2893-2905`) and validated like every config load
   (`1024-65535`): a config without `web.port` at startup serves no page, and removing or changing `web.port`
   later neither stops nor moves the running page (`web_serve` still applies the fresh `web.login` on the
   startup port). The role and the worker list follow the file here (bash keeps those from its startup
-  `load_conf`). **The login server stays Ruby until wave C2c**
-  (`cli/web/server.rb` is not ported here); the login server itself is still the shipped bash 1.4.5 file.
+  `load_conf`).
 - **Web assets**: `rust/web/index.html` and `rust/web/server.rb` are exact copies of `cli/web/` at bash
   1.4.5; `build.rs` copies them to `target/<profile>/web/` next to the binary so `$(dirname SELF)/web`
   matches bash (symlinked CLI resolves to the real binary). `rust/tests/web/{index.html,server.rb}` are the
-  copies the compat harness reads through `$HERE/../web` (never edited).
+  copies the compat harness reads through `$HERE/../web` (never edited). Since wave C2c `watch` only reads
+  `index.html`; `server.rb` stays as the behavior reference and for the harness, not loaded by `watch`.
 - Deliberate small differences: Rust stops the web child with SIGTERM and waits on exit (bash `kill` only on
   EXIT and `wait` on mode change) so `watch --once` does not leave a server behind; the board document in
   `watch` is built from the status reading the cycle already took (`board::board_doc`) instead of running
   `status` inside `board_json` a second time; `getconf ARG_MAX` is read as a number in Rust; `ps` in heavy
   sampling goes through `bash -c` so exported test functions work as in bash.
+
+## Wave C2c: login web server
+
+`watch` with `web.login=true` starts the binary itself, hidden subcommand
+`sidekick web-serve <port> <state> <cli> <index>` (dispatched before the config is read and role gate like
+`mcp`, not in the usage text), replacing `/usr/bin/ruby <dir>/server.rb`. Same routes, status codes, headers,
+state files and log lines as `rust/web/server.rb` (the behavior reference):
+
+- Every reply: `Cache-Control: no-store`, `Content-Security-Policy: frame-ancestors 'none'`,
+  `X-Content-Type-Options: nosniff`; JSON replies `Content-Type: application/json`.
+- `GET /` and `/index.html` serve the index file (`text/html; charset=utf-8`), other methods 405; other
+  paths 404 `{"error":"not found"}`. `GET /session` returns `{"user", "csrf"}` or `{"user":null}`.
+  `GET /board.json` needs a session (401 `{"error":"login"}`), then returns `state/board.json` raw
+  (`{"cards":[]}` when unreadable).
+- `POST /login`/`/logout`/`/action` run `post_guard`: tailnet header and same Origin (`X-Forwarded-Host` or
+  `Host`, default 80/443 omitted) else 403 `{"error":"tailnet only"}` plus a rate-limited `login-denied`;
+  session + `X-Sidekick-CSRF` (401 `login` / 403 `csrf`); JSON object body, `Content-Type: application/json`,
+  at most 8192 bytes, else 400 `{"error":"body"}`.
+- `POST /login`: 5 failures in 15 minutes (`state/watch/login-fails`, mode 600, pruned to the window) lock
+  with 429 `{"error":"locked"}` + `Retry-After`, checked before the password rules; empty / >128 byte /
+  newline passwords are 400; the user must equal `SIDEKICK_WEB_USER` (default the OS account via
+  `getpwuid`); dscl (`SIDEKICK_DSCL`, default `/usr/bin/dscl`) runs `. -authonly <user>` with the password
+  only on stdin, its own session/process group and no tty, stdout/stderr null; failed auth records the
+  failure, logs `login-failed` and answers 401 `{"error":"wrong"}`; success creates in-memory
+  `{user, csrf, born, seen}` (idle `SIDEKICK_WEB_IDLE` minutes, default 30; absolute 12 h) and answers 204
+  with `Set-Cookie: __Host-sidekick=<64 hex>; Path=/; Secure; HttpOnly; SameSite=Strict`.
+- `POST /logout`: deletes the session, logs `logout`, 204 with the cookie and `Max-Age=0`.
+- `POST /action`: `switch` validates worker `[a-z0-9-]{1,40}` and `to on|off`, runs `SK switch <w> <to>`
+  (one action at a time), maps exit 0/1/2/4 to 200/502/400/409 (else 502), result is `to` or `failed` and is
+  logged as `switch` with `id`; `answer|resume|close` validate the card id and text (resume empty, at most
+  2000 chars), run `SK board <a> <id> --json` with `SIDEKICK_VIA=web`, `SIDEKICK_ACTOR=<tailnet>` and the
+  text on stdin, and answer with the CLI's JSON `result` (or `failed` when unreadable), `no-hermes` = 503,
+  else the same exit-code map.
+- `state/actions.jsonl` lines keep the Ruby key order `{ts (ISO-8601 local), via:"web", actor, result:null,
+  chars:0, ...fields}` (`result` stays in place for `switch`, then `action`, `id`); created mode 600.
+  `login`/`logout`/`login-failed`/`login-locked`/`login-denied`/`switch` are logged here; board actions are
+  logged by the CLI. Sessions live in memory only (a restart logs everyone out); the lock survives it.
+- Deliberate differences: the built-in HTTP/1.1 parser handles one request per connection
+  (`Connection: close`), `Content-Length` bodies and cookies as curl/browsers send them (no keep-alive or
+  chunked bodies); dscl runs under `setsid()` (own process group and no controlling terminal); random
+  tokens are two UUIDv4 hex strings (64 lowercase hex); the server exits 0 on INT/TERM like `server.rb`.
+- Deliberate differences (security fixes, not in `server.rb`): one `login` mutex serializes every `POST
+  /login` from lock check through dscl and fail/session recording (the Ruby reference has a race where
+  parallel failures all pass the lock check; slow dscl runs inside the mutex, so at most 5 failures are
+  recorded and later parallel attempts get 429 + `Retry-After`). The request parser enforces framing: the
+  head (request line + headers + terminator) must stay below 64 KiB (431 `{"error":"head"}`, checked
+  before parsing); a POST requires a valid non-negative `Content-Length` (400
+  `{"error":"body"}` instead of guessing), declared length above 8192 is rejected without waiting for the
+  body, and the body must arrive in full (EOF/error/read timeout before `Content-Length` bytes is 400
+  `{"error":"body"}`). Normal routes and replies are unchanged. After each reply the server sends FIN and
+  drains briefly (one total 300 ms deadline, not per read) so closing with unread request bytes cannot
+  turn into a RST over the reply while a slow sender cannot hold the connection thread open.
 
 - Harness flake (bash 1.4.5 test, not edited): `tests/compat/cli.sh:1460` forces the digest prefix with
   `sed -i '' 's/^./0/' SHA256SUMS`; when the zip's sha256 already starts with `0` (1/16, e.g. `01cc0b91`)
@@ -276,5 +329,5 @@ codes as bash 1.4.5:
 - `dataFreeBytes` is `null` when dataRoot is on the root volume (`/` never prefixes `<dataRoot>/` as `//`).
 - Wave C2b landed `watch`; the filtered `state/board-worker.json` writer and the watch-driven parts of
   `usage`/`quota`/`clean`/`update` (board snapshots, automatic quota/clean cycles, Telegram notices, the
-  detached daily update check and the sync round after a health reading) are now Rust. The login web server
-  itself and its `server.rb` remain Ruby by decision until C2c.
+  detached daily update check and the sync round after a health reading) are now Rust; wave C2c also ported
+  the login web server into the binary.
