@@ -1,5 +1,6 @@
 //! What the windows show, without AppKit (wave D3): pages, the S2 keyboard order, the history
 //! filter, the window height and the topology geometry of `App.swift` / `Window.swift` / `Theme.swift`.
+use crate::board::Tone;
 use crate::model::{JobRecord, Outcome, Problem, ProblemKind, hm};
 use crate::strings::{t, tf};
 use crate::workers::UpdateInfo;
@@ -164,33 +165,102 @@ pub fn fix_key(p: &Problem) -> Option<String> {
     }
 }
 
-/// D3 update alert: a failed check is never drawn as "latest version".
-pub fn update_alert_text(u: Option<&UpdateInfo>) -> String {
-    let Some(u) = u else {
-        return t("Not checked yet.");
-    };
-    if let Some(e) = u.error.as_deref() {
-        let at = u.checked_at.map_or_else(|| "?".to_string(), hm);
-        return tf("Check failed at %@: %@", &[&at, &e]);
+/// R105: the landing page behind "All releases", never a data source.
+pub const RELEASES: &str = "https://labs.perumnet.id/sidekick";
+
+/// S20 buttons after "All releases", left to right (Update.swift `UpdateSheet`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UBtn {
+    Cancel,
+    CheckNow,
+    Later,
+    Close,
+    Install,
+    Download(String),
+}
+
+/// While installing only Cancel; Check now hides once a newer version is found without an error
+/// (v1.3.5 B-6); Install only on a host that can replace itself, else Download (https only).
+pub fn update_buttons(u: Option<&UpdateInfo>, worker: bool, installing: bool) -> Vec<UBtn> {
+    if installing {
+        return vec![UBtn::Cancel];
     }
-    if u.newer() {
-        return [
-            tf(
-                "Sidekick %@ is available",
-                &[&u.latest.as_deref().unwrap_or("")],
-            ),
-            tf("Installed: %@", &[&u.current.as_deref().unwrap_or("?")]),
-        ]
-        .join("\n");
+    let newer = u.is_some_and(UpdateInfo::newer);
+    let mut b = Vec::new();
+    if !newer || u.is_some_and(|u| u.error.is_some()) {
+        b.push(UBtn::CheckNow);
     }
-    let Some(current) = u.current.as_deref() else {
-        return t("Not checked yet.");
-    };
+    b.push(if newer { UBtn::Later } else { UBtn::Close });
+    if let Some(u) = u.filter(|_| newer && !worker) {
+        if u.blocked.as_deref().is_none_or(|b| b == "git") {
+            b.push(UBtn::Install);
+        } else if let Some(url) = u.url.as_deref().filter(|x| x.starts_with("https://")) {
+            b.push(UBtn::Download(url.to_string()));
+        }
+    }
+    b
+}
+
+/// A failed check says so with its time and reason.
+pub fn update_error(u: &UpdateInfo) -> Option<String> {
+    let e = u.error.as_deref()?;
     let at = u.checked_at.map_or_else(|| "?".to_string(), hm);
-    tf(
+    Some(tf(
+        "Check failed at %@: %@",
+        &[&at, &crate::quota::err_text(e)],
+    ))
+}
+
+/// "Latest version" only for a check that worked and found nothing newer.
+pub fn update_latest(u: &UpdateInfo) -> Option<String> {
+    if u.newer() || u.latest.is_none() || u.error.is_some() {
+        return None;
+    }
+    let at = u.checked_at.map_or_else(|| "?".to_string(), hm);
+    Some(tf(
         "Sidekick %@ is the latest version. Checked %@.",
-        &[&current, &at],
-    )
+        &[&u.current.as_deref().unwrap_or(""), &at],
+    ))
+}
+
+/// Under a newer version: who installs it. Some(Ok) = text, Some(Warn) = warn, None = text2.
+pub fn update_hint(u: &UpdateInfo, worker: bool) -> Option<(String, Option<Tone>)> {
+    if !u.newer() {
+        return None;
+    }
+    if worker {
+        return Some((
+            t(
+                "The host copies this version to this Mac by itself. To install it here now: `sidekick update` in Terminal.",
+            ),
+            Some(Tone::Ok),
+        ));
+    }
+    match u.blocked.as_deref() {
+        Some("git") | None => {}
+        Some("no-app") => {
+            return Some((
+                t(
+                    "Sidekick is not in Applications on this Mac, so it cannot replace itself. Download the new version yourself.",
+                ),
+                Some(Tone::Warn),
+            ));
+        }
+        Some(_) => {
+            return Some((
+                t(
+                    "Sidekick cannot replace the app on this Mac (no write access to Applications). Download the new version yourself.",
+                ),
+                Some(Tone::Warn),
+            ));
+        }
+    }
+    (u.dev_cli == Some(true)).then(|| {
+        (
+            t("The sidekick CLI in your PATH runs from a git checkout and is not updated by this; run git pull there."),
+            None,
+        )
+    })
 }
 
 /// DBD §5 (`App.swift windowHeight`): S3 header + topology + services + jobs + live log, at least
@@ -476,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn update_alert_prefers_error_then_available_then_up_to_date() {
+    fn update_sheet_error_available_latest_and_buttons() {
         let update = |error: Option<&str>,
                       current: Option<&str>,
                       latest: Option<&str>,
@@ -494,35 +564,79 @@ mod tests {
             blocked: None,
             dev_cli: None,
         };
-        let failed = update(Some("offline"), Some("1.4.5"), None, Some(false), Some(0));
-        assert_eq!(
-            update_alert_text(Some(&failed)),
-            tf("Check failed at %@: %@", &[&hm(0), &"offline"])
-        );
-        assert!(!update_alert_text(Some(&failed)).contains("latest version"));
-        let failed_newer = update(
+        // a failed check is never drawn as "latest version"
+        let failed = update(
             Some("offline"),
+            Some("1.4.5"),
+            Some("1.4.5"),
+            Some(false),
+            Some(0),
+        );
+        assert_eq!(
+            update_error(&failed),
+            Some(tf("Check failed at %@: %@", &[&hm(0), &"offline."]))
+        );
+        assert_eq!(update_latest(&failed), None);
+        assert_eq!(
+            update_buttons(Some(&failed), false, false),
+            [UBtn::CheckNow, UBtn::Close]
+        );
+        let failed_newer = update(
+            Some("timeout"),
             Some("1.4.5"),
             Some("1.4.6"),
             Some(true),
             Some(0),
         );
-        assert!(update_alert_text(Some(&failed_newer)).contains("offline"));
-        assert!(!update_alert_text(Some(&failed_newer)).contains("1.4.6"));
-        let available = update(None, Some("1.4.5"), Some("1.4.6"), Some(true), Some(0));
+        assert!(update_error(&failed_newer).unwrap().ends_with("Timed out."));
         assert_eq!(
-            update_alert_text(Some(&available)),
-            "Sidekick 1.4.6 is available\nInstalled: 1.4.5"
+            update_buttons(Some(&failed_newer), false, false),
+            [UBtn::CheckNow, UBtn::Later, UBtn::Install]
         );
+        let mut available = update(None, Some("1.4.5"), Some("1.4.6"), Some(true), Some(0));
+        assert_eq!(
+            update_buttons(Some(&available), false, false),
+            [UBtn::Later, UBtn::Install]
+        );
+        assert_eq!(update_hint(&available, false), None);
+        assert_eq!(update_buttons(Some(&available), true, false), [UBtn::Later]);
+        assert_eq!(update_hint(&available, true).unwrap().1, Some(Tone::Ok));
+        assert_eq!(
+            update_buttons(Some(&available), false, true),
+            [UBtn::Cancel]
+        );
+        available.blocked = Some("not-writable".into());
+        available.url = Some("http://example.com".into());
+        assert_eq!(
+            update_buttons(Some(&available), false, false),
+            [UBtn::Later],
+            "only an https url becomes Download"
+        );
+        available.url = Some("https://x/y".into());
+        assert_eq!(
+            update_buttons(Some(&available), false, false),
+            [UBtn::Later, UBtn::Download("https://x/y".into())]
+        );
+        assert_eq!(update_hint(&available, false).unwrap().1, Some(Tone::Warn));
+        available.blocked = Some("git".into());
+        available.dev_cli = Some(true);
+        assert_eq!(
+            update_buttons(Some(&available), false, false),
+            [UBtn::Later, UBtn::Install]
+        );
+        assert_eq!(update_hint(&available, false).unwrap().1, None);
         let current = update(None, Some("1.4.5"), Some("1.4.5"), Some(false), Some(0));
         assert_eq!(
-            update_alert_text(Some(&current)),
-            tf(
+            update_latest(&current),
+            Some(tf(
                 "Sidekick %@ is the latest version. Checked %@.",
                 &[&"1.4.5", &hm(0)]
-            )
+            ))
         );
-        assert_eq!(update_alert_text(None), "Not checked yet.");
+        assert_eq!(
+            update_buttons(None, false, false),
+            [UBtn::CheckNow, UBtn::Close]
+        );
     }
 
     #[test]

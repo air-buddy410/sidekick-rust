@@ -1,5 +1,5 @@
-//! Main window (`MainWindow` in Window.swift): sidebar pages, S3 Overview, S4 History. The other
-//! pages are D4 and show a placeholder.
+//! Main window (`MainWindow` in Window.swift): sidebar pages, S3 Overview, S4 History, the D4a
+//! pages (pages.rs) and the S20 sheet (update.rs). Tools, Settings and Setup are D4b placeholders.
 use crate::canvas::{Flip, Root, accent_fill};
 use crate::panel::{fix_button, release_confirm, services, topology};
 use crate::ui::{
@@ -61,6 +61,9 @@ pub struct Win {
     doc: Retained<Flip>,
     /// size of the last layout: a resize to another size lays out again
     size: Cell<(f64, f64)>,
+    /// S20 sheet window and its content
+    sheet: Retained<NSWindow>,
+    sheet_doc: Retained<Flip>,
 }
 
 fn create(st: &Store) -> Win {
@@ -96,6 +99,19 @@ fn create(st: &Store) -> Win {
     root.addSubview(&scroll);
     win.setContentView(Some(&root));
     win.center();
+    let srect = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(crate::update::WIDTH, 200.0),
+    );
+    // SAFETY: NSWindow's designated initializer with valid arguments.
+    let sheet: Retained<NSWindow> = unsafe {
+        msg_send![NSWindow::alloc(mtm), initWithContentRect: srect, styleMask: NSWindowStyleMask::Titled,
+            backing: NSBackingStoreType::Buffered, defer: false]
+    };
+    // SAFETY: the sheet is owned by Win and only ever ended, never closed.
+    unsafe { sheet.setReleasedWhenClosed(false) };
+    let sheet_doc = Flip::new(mtm);
+    sheet.setContentView(Some(&sheet_doc));
     Win {
         win,
         root,
@@ -104,6 +120,8 @@ fn create(st: &Store) -> Win {
         scroll,
         doc,
         size: Cell::new((0.0, 0.0)),
+        sheet,
+        sheet_doc,
     }
 }
 
@@ -118,13 +136,14 @@ pub fn open(page: Option<Page>) {
         if u.win.is_none() {
             u.win = Some(create(&u.store));
         }
-        Some((u.win.as_ref()?.win.clone(), u.page == Page::History))
+        Some((u.win.as_ref()?.win.clone(), u.page))
     }) else {
         return;
     };
-    if history {
+    if history == Page::History {
         mark_failures_seen();
     }
+    crate::ui::load_page(history);
     render(true);
     regular(mtm());
     win.makeKeyAndOrderFront(None);
@@ -243,11 +262,31 @@ fn layout(u: &mut Ui) {
         let ch = match u.page {
             Page::Overview => overview(&mut cx, &wn.doc, dw, u.w_releasing.as_deref()),
             Page::History => history(&mut cx, &wn.doc, dw, u.filter, u.sel.as_deref()),
+            Page::Board => crate::pages::board(&mut cx, &wn.doc, dw, u.all_done, u.stale),
+            Page::Quota => crate::pages::quota(&mut cx, &wn.doc, dw),
+            Page::Workers => crate::pages::workers(&mut cx, &wn.doc, dw),
             p => placeholder(&cx, &wn.doc, p),
         };
         frame(&wn.doc, 0.0, 0.0, dw, ch.max(h - head_h));
         // the page heading is in the content (DBD §5); the title stays for Mission Control and VoiceOver
         wn.win.setTitle(&ns(&u.page.title()));
+        // S20 over the main window (Window.swift `.sheet`)
+        let attached = wn.win.attachedSheet().is_some();
+        if u.update_sheet {
+            clear(&wn.sheet_doc);
+            let sh = crate::update::sheet(&mut cx, &wn.sheet_doc);
+            frame(&wn.sheet_doc, 0.0, 0.0, crate::update::WIDTH, sh);
+            wn.sheet
+                .setContentSize(NSSize::new(crate::update::WIDTH, sh));
+            if !attached {
+                let none: Option<&block2::DynBlock<dyn Fn(isize)>> = None;
+                let (win, sheet) = (&*wn.win, &*wn.sheet);
+                // SAFETY: beginSheet:completionHandler: takes the sheet and an optional block; nil = no handler.
+                let _: () = unsafe { msg_send![win, beginSheet: sheet, completionHandler: none] };
+            }
+        } else if attached {
+            wn.win.endSheet(&wn.sheet);
+        }
         cx.acts
     };
     u.win_acts = acts;

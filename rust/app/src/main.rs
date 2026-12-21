@@ -1,8 +1,10 @@
 //! Sidekick.app in Rust: the menu bar item, the S2 panel and the main window (waves D1, D3). Same
 //! CLI, same files.
 mod canvas;
+mod pages;
 mod panel;
 mod ui;
+mod update;
 mod window;
 
 use objc2::MainThreadMarker;
@@ -65,6 +67,10 @@ fn main() {
         }
         None => Store::new(Paths::from_env()),
     };
+    // review: `-demoUpdate available|latest|failed|blocked|devcli|installing` picks the S20 demo state
+    if let Some(k) = flag(ns_string!("demoUpdate")) {
+        store.demo_update_kind = k;
+    }
     if store.demo.is_none() {
         platform::request_notification_auth();
         store.read_install_result();

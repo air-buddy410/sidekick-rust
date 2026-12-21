@@ -2,21 +2,21 @@
 //! `Store`. The poll thread and every action work on the shared Store and hand a copy back through the
 //! main dispatch queue; the views are rebuilt from that copy, on the main thread only.
 use crate::canvas::{Canvas, accent_fill};
-use crate::{canvas, panel, window};
+use crate::{canvas, pages, panel, update, window};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAboutPanelOptionCredits, NSAccessibility, NSAlert, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
-    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
-    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu,
-    NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPasteboard,
-    NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSResponder, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
+    NSAboutPanelOptionCredits, NSAccessibility, NSApplication, NSApplicationActivationPolicy,
+    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
+    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
+    NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
+    NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle,
+    NSPanel, NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString,
+    NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
+    NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSTitlePosition,
     NSVariableStatusItemLength, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
     NSWorkspace,
 };
@@ -31,8 +31,7 @@ use sidekick_app::store::Store;
 use sidekick_app::strings::{t, tf};
 use sidekick_app::theme::{Tokens, tokens};
 use sidekick_app::view::{
-    Entry, Filter, Page, REFRESH, claim_pending, fix_key, pick_default, update_alert_text,
-    visible_selection,
+    Entry, Filter, Page, REFRESH, claim_pending, fix_key, pick_default, visible_selection,
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -138,6 +137,27 @@ pub enum Act {
     Select(String),
     Copy(String),
     OpenLog(String),
+    // S8 Board
+    CardMain(String),
+    CardClose(String),
+    OpenCard(String),
+    OpenUrl(String),
+    WatchInstall,
+    AllDone,
+    Stale(bool),
+    // S15 Quota
+    Keychain,
+    // S16 Workers
+    Check(String),
+    CheckUpdates(String),
+    PushApp(String),
+    OpenUpdateSettings(String),
+    CloseUpdates,
+    // S20 update sheet
+    UpdateCheck,
+    UpdateClose(bool),
+    Install,
+    CancelInstall,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,6 +200,11 @@ pub struct Ui {
     pub sel: Option<String>,
     pub refresh_note: Option<String>,
     refresh_note_seq: u64,
+    /// S8: all of today's done cards, and the stale-cards view (D-11)
+    pub all_done: bool,
+    pub stale: bool,
+    /// S20 over the main window
+    pub update_sheet: bool,
 }
 
 impl Ui {
@@ -214,6 +239,42 @@ fn prep(s: &mut Store) {
     }
 }
 
+/// Install stages are read every 500 ms while `sidekick update` runs (Swift `Update.swift`).
+const STAGE_POLL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PollDue {
+    refresh: bool,
+    stage: bool,
+    wait: Duration,
+}
+
+/// Poll-thread due checks: the regular status/board refresh follows `pollSeconds`, while an
+/// installer's stage is read every 500 ms without stopping or delaying refresh (Swift
+/// `Update.swift` runs `stageFromLog` in its own task while the Store keeps polling).
+fn poll_due(
+    since_refresh: Duration,
+    since_stage: Duration,
+    installing: bool,
+    poll_seconds: u64,
+) -> PollDue {
+    let refresh_every = Duration::from_secs(poll_seconds);
+    let refresh = since_refresh >= refresh_every;
+    let stage = installing && since_stage >= STAGE_POLL;
+    let to_refresh = refresh_every.saturating_sub(since_refresh);
+    let to_stage = STAGE_POLL.saturating_sub(since_stage);
+    let wait = if installing {
+        to_refresh.min(to_stage)
+    } else {
+        to_refresh
+    };
+    PollDue {
+        refresh,
+        stage,
+        wait,
+    }
+}
+
 pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
@@ -227,6 +288,8 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     }
     main_menu(mtm, &target);
     let (poke, rx) = mpsc::channel::<()>();
+    // readInstallResult found a result: S20 shows it once (Update.swift)
+    let update_sheet = store.show_update;
     let copy = store.clone();
     let shared = Arc::new(Mutex::new(store));
     let poll = shared.clone();
@@ -249,24 +312,49 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         sel: None,
         refresh_note: None,
         refresh_note_seq: 0,
+        all_done: false,
+        stale: false,
+        update_sheet,
     }));
     UI.with_borrow(|u| u.as_ref().map(update_item));
-    // Store.refresh, then sleep pollSeconds; a poke (panel opened) cuts the sleep short.
+    // Store.refresh on pollSeconds; while `sidekick update` runs, poll_install reads the stage
+    // every 500 ms and refresh keeps its own interval; a poke (panel opened, action done) refreshes.
     std::thread::spawn(move || {
+        let mut last_refresh: Option<Instant> = None;
+        let mut last_stage: Option<Instant> = None;
         loop {
             let (wait, notes) = {
                 let mut s = lock(&poll);
-                let installing = s.poll_install();
-                if !installing {
+                let now = Instant::now();
+                let since = |t: Option<Instant>| {
+                    t.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
+                };
+                let due = poll_due(
+                    since(last_refresh),
+                    since(last_stage),
+                    s.installing(),
+                    s.poll_seconds,
+                );
+                if due.stage && s.poll_install() {
+                    last_stage = Some(Instant::now());
+                }
+                if due.refresh {
                     s.refresh();
+                    last_refresh = Some(Instant::now());
                 }
                 prep(&mut s);
                 let copy = s.clone();
-                let wait = if installing {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_secs(s.poll_seconds)
+                let now = Instant::now();
+                let since = |t: Option<Instant>| {
+                    t.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
                 };
+                let wait = poll_due(
+                    since(last_refresh),
+                    since(last_stage),
+                    s.installing(),
+                    s.poll_seconds,
+                )
+                .wait;
                 // Notifications: the pure list from `notifications()`; demo stays quiet.
                 let notes = if s.demo.is_some() {
                     Vec::new()
@@ -281,15 +369,21 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
             }
             match rx.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
-                _ => while rx.try_recv().is_ok() {},
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(()) => {
+                    while rx.try_recv().is_ok() {}
+                    last_refresh = None;
+                }
             }
         }
     });
-    // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu` opens that surface at launch
+    // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu|update` opens that surface at launch
     DispatchQueue::main().exec_async(move || match open.as_deref() {
+        None if update_sheet => window::open(None),
         None => {}
         Some("menu") => panel::toggle(),
         Some("about") => about(self::mtm()),
+        Some("update") => perform(Surface::Window, Act::Update),
         Some(p) => window::open(Some(Page::parse(p).unwrap_or(Page::Overview))),
     });
 }
@@ -470,6 +564,33 @@ fn refresh_done() {
     }
 }
 
+/// A page on screen reads its own data once (Swift `.task` on BoardPage, QuotaPage, WorkersPage);
+/// the poll thread keeps it fresh after that.
+pub fn load_page(p: Page) {
+    match p {
+        Page::Board => bg("board".into(), |s| s.load_board(true, false), None),
+        Page::Quota => bg("quota".into(), |s| s.load_quota(false), None),
+        Page::Workers => bg("health".into(), |s| s.load_health(true), None),
+        _ => {}
+    }
+}
+
+fn worker_job(key: String, name: String, job: fn(&mut Store, &sidekick_app::model::Worker)) {
+    bg(
+        key,
+        move |s| {
+            if let Some(w) = s.status.as_ref().and_then(|st| st.worker(&name)).cloned() {
+                job(s, &w);
+            }
+        },
+        None,
+    );
+}
+
+fn poke() {
+    UI.with_borrow(|u| u.as_ref().map(Ui::poke_now));
+}
+
 pub fn perform(s: Surface, a: Act) {
     let mtm = mtm();
     match a {
@@ -511,15 +632,98 @@ pub fn perform(s: Surface, a: Act) {
         }
         Act::Open => window::open(None),
         Act::Refresh => refresh_now(),
-        // A45: S20 over the main window, then one check (a request: no --auto); S20 itself is D4
+        // A45: S20 over the main window, then one check (a request: no --auto)
         Act::Update => {
+            with_ui(|u| u.update_sheet = true);
             window::open(None);
-            bg(
-                "update".into(),
-                |st| st.load_update(true),
-                Some(update_alert),
-            );
+            bg(update::CHECK.into(), |st| st.load_update(true), None);
         }
+        Act::UpdateCheck => bg(update::CHECK.into(), |st| st.load_update(true), None),
+        Act::UpdateClose(later) => {
+            with_ui(|u| u.update_sheet = false);
+            if later {
+                bg("update later".into(), Store::set_update_later, None);
+            }
+            window::render_if_visible();
+        }
+        Act::Install => {
+            let latest = UI.with_borrow(|u| {
+                u.as_ref()
+                    .and_then(|u| u.store.update.as_ref()?.latest.clone())
+            });
+            // DBD §15: replaces the running app, so it asks first; Cancel is the default
+            if pages::confirm(
+                &tf("Install Sidekick %@?", &[&latest.unwrap_or_default()]),
+                &t(
+                    "Sidekick quits and opens again with the new version. The current app is kept as Sidekick.app.old, so you can go back.",
+                ),
+                &t("Install"),
+            ) {
+                // the poll thread follows the stages every 500 ms once it sees the installer
+                bg("update install".into(), Store::install_update, Some(poke));
+            }
+        }
+        Act::CancelInstall => bg("update cancel".into(), Store::cancel_install, None),
+        Act::CardMain(id) => pages::card_main(&id),
+        Act::CardClose(id) => pages::card_close(&id),
+        Act::OpenCard(id) => pages::open_card(&id),
+        Act::OpenUrl(url) => pages::open_https(&url),
+        Act::WatchInstall => bg(
+            pages::WATCH.into(),
+            |s| {
+                // Swift ignores the result too: the banner stays while watch does not run
+                let _ = s.paths.run_cli(&["watch", "install"], None, &[], &[0]);
+                s.load_board(false, false);
+            },
+            None,
+        ),
+        Act::AllDone => {
+            with_ui(|u| u.all_done = true);
+            window::render_if_visible();
+        }
+        Act::Stale(on) => {
+            with_ui(|u| u.stale = on);
+            window::render_if_visible();
+        }
+        Act::Keychain => bg("quota keychain".into(), |s| s.load_quota(true), None),
+        Act::Check(name) => bg(
+            Store::pending_key(&["check", &name]),
+            move |s| s.act(&["check", &name]),
+            None,
+        ),
+        Act::CheckUpdates(name) => {
+            worker_job(format!("updates {name}"), name, Store::check_updates)
+        }
+        Act::PushApp(name) => {
+            let (title, have, app) = UI
+                .with_borrow(|u| {
+                    let u = u.as_ref()?;
+                    let w = u.store.status.as_ref()?.worker(&name)?;
+                    let have = u.store.health.get(&name).and_then(|h| h.app.clone());
+                    Some((
+                        w.title().to_string(),
+                        have.unwrap_or_else(|| "?".into()),
+                        u.store.app_version.clone(),
+                    ))
+                })
+                .unwrap_or_default();
+            if pages::confirm(
+                &tf("Update the Sidekick app on %@?", &[&title]),
+                &tf(
+                    "Version %@ is replaced by %@ from this Mac. The old app is kept next to it, so you can go back.",
+                    &[&have, &app],
+                ),
+                &t("Update app"),
+            ) {
+                worker_job(format!("updates push {name}"), name, Store::push_app);
+            }
+        }
+        Act::OpenUpdateSettings(name) => bg(
+            format!("settings {name}"),
+            move |s| s.open_update_settings(&name),
+            None,
+        ),
+        Act::CloseUpdates => bg("close updates".into(), |s| s.updates = None, None),
         Act::About => about(mtm),
         Act::Settings => window::open(Some(Page::Settings)),
         Act::Quit => NSApplication::sharedApplication(mtm).terminate(None),
@@ -538,19 +742,6 @@ pub fn perform(s: Surface, a: Act) {
             NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&ns(&path)));
         }
     }
-}
-
-/// D3 stand-in for S20 (the update sheet is D4): what the check found, in the 1.4.5 words.
-fn update_alert() {
-    let Some(u) = UI.with_borrow(|u| u.as_ref().map(|u| u.store.update.clone())) else {
-        return;
-    };
-    let text = update_alert_text(u.as_ref());
-    let a = NSAlert::new(mtm());
-    a.setMessageText(&ns(&t("Sidekick updates")));
-    a.setInformativeText(&ns(&text));
-    a.addButtonWithTitle(&ns(&t("Close")));
-    a.runModal();
 }
 
 /// macOS's own About panel: name, icon and version from Info.plist; credits as README §Credits.
@@ -835,6 +1026,11 @@ impl<'a> Cx<'a> {
         self.pending.contains(key)
     }
 
+    /// Any running action whose key starts with `prefix`.
+    pub fn busy_any(&self, prefix: &str) -> bool {
+        self.pending.iter().any(|k| k.starts_with(prefix))
+    }
+
     pub fn wire(&mut self, c: &NSButton, a: Act) {
         self.acts.push(a);
         c.setTag(self.base + self.acts.len() as isize - 1);
@@ -980,13 +1176,23 @@ impl<'a> Cx<'a> {
 
     /// Borderless button over a row or item: click target with its own VoiceOver label.
     #[allow(clippy::too_many_arguments)]
-    pub fn hit(&mut self, parent: &NSView, x: f64, y: f64, w: f64, h: f64, label: &str, a: Act) {
+    pub fn hit(
+        &mut self,
+        parent: &NSView,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        label: &str,
+        a: Act,
+    ) -> Retained<NSButton> {
         // SAFETY: no target or action yet; `wire` sets both.
         let b = unsafe { NSButton::buttonWithTitle_target_action(&ns(""), None, None, self.mtm) };
         b.setTransparent(true);
         b.setAccessibilityLabel(Some(&ns(label)));
         self.wire(&b, a);
         put(parent, &b, x, y, w, h);
+        b
     }
 
     pub fn segmented(
@@ -1024,5 +1230,61 @@ pub fn key_equivalent(b: &NSButton, key: &str) {
     if let Some(k) = key.strip_prefix('⌘') {
         b.setKeyEquivalent(&ns(&k.to_lowercase()));
         b.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_due_runs_refresh_and_stage_independently_while_installing() {
+        // first loop: refresh due at once; no installer, no stage poll
+        let d = poll_due(Duration::MAX, Duration::MAX, false, 30);
+        assert!(d.refresh && !d.stage);
+        assert_eq!(d.wait, Duration::ZERO);
+        // install just started: stage due at once
+        let d = poll_due(Duration::from_secs(1), Duration::MAX, true, 30);
+        assert!(d.stage && !d.refresh);
+        assert_eq!(d.wait, Duration::ZERO);
+        // just after a stage poll the next one is 500 ms away, not the 20 s refresh
+        let d = poll_due(Duration::from_secs(10), Duration::ZERO, true, 30);
+        assert_eq!(
+            (d.stage, d.refresh, d.wait),
+            (false, false, Duration::from_millis(500))
+        );
+        let d = poll_due(
+            Duration::from_secs(10),
+            Duration::from_millis(200),
+            true,
+            30,
+        );
+        assert_eq!(
+            (d.stage, d.refresh, d.wait),
+            (false, false, Duration::from_millis(300))
+        );
+        let d = poll_due(Duration::from_secs(10), STAGE_POLL, true, 30);
+        assert!(d.stage && !d.refresh);
+        assert_eq!(d.wait, Duration::ZERO);
+        // pollSeconds later the refresh is due while the installer still runs
+        let d = poll_due(Duration::from_secs(30), Duration::ZERO, true, 30);
+        assert!(d.refresh && !d.stage);
+        assert_eq!(d.wait, Duration::ZERO);
+        let d = poll_due(
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            true,
+            30,
+        );
+        assert!(d.refresh && d.stage);
+        // without an installer only refresh follows pollSeconds
+        let d = poll_due(Duration::from_secs(10), Duration::MAX, false, 30);
+        assert_eq!(
+            (d.refresh, d.stage, d.wait),
+            (false, false, Duration::from_secs(20))
+        );
+        let d = poll_due(Duration::from_secs(12), Duration::ZERO, false, 12);
+        assert!(d.refresh);
+        assert_eq!(d.wait, Duration::ZERO);
     }
 }

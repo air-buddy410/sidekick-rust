@@ -451,6 +451,319 @@ fn format_ms(ms: f64) -> String {
     }
 }
 
+/// One value of a HealthCard (Workers.swift `HCell.C`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HCell {
+    pub k: String,
+    pub v: String,
+    pub warn: bool,
+    pub sub: Option<String>,
+}
+
+fn cell(k: impl Into<String>, v: impl Into<String>, warn: bool, sub: Option<String>) -> HCell {
+    HCell {
+        k: k.into(),
+        v: v.into(),
+        warn,
+        sub,
+    }
+}
+
+/// One decimal in the app language's decimal mark (Swift `.formatted(.number.precision(.fractionLength(1)))`).
+fn dec1(v: f64) -> String {
+    let s = format!("{v:.1}");
+    if crate::strings::lang() == "id" {
+        s.replace('.', ",")
+    } else {
+        s
+    }
+}
+
+/// The 10 cells of BSD 9.4 in the mockup order; a cell over its limit is warn (C-1).
+/// `day_time` formats the last restart ("Sat 5 Dec 09:00").
+pub fn health_cells(
+    h: &Health,
+    st: HCardState,
+    running: i64,
+    app: &str,
+    clean_gb: i64,
+    day_time: &dyn Fn(i64) -> String,
+) -> Vec<HCell> {
+    let wn = |k: &str| h.warns().iter().any(|w| w == k);
+    let na = "–";
+    let heat = match &h.thermal {
+        Some(th) if th.level.is_some() => {
+            let l = th.level.as_deref().unwrap_or("");
+            let word = if wn("thermal") {
+                t("Slowed down")
+            } else if th.source.as_deref() == Some("script") && l != "Nominal" {
+                l.to_string()
+            } else {
+                t("Normal")
+            };
+            th.cpu_w
+                .map_or(word.clone(), |w| format!("{word} · {} W", dec1(w)))
+        }
+        _ => na.into(),
+    };
+    let batt = match &h.battery {
+        Some(b) => b.pct.map_or(na.to_string(), |p| {
+            format!(
+                "{p}% · {}",
+                if b.ac == Some(true) {
+                    t("plugged in")
+                } else {
+                    t("on battery")
+                }
+            )
+        }),
+        None if h.state == "ok" => t("No battery"),
+        None => na.into(),
+    };
+    let locked = st == HCardState::Locked;
+    let app_v = h.app.as_deref().map_or_else(
+        || t("Not installed"),
+        |a| {
+            if a == app {
+                tf("%@ · same as host", &[&a])
+            } else {
+                tf("%@ · host %@", &[&a, &app])
+            }
+        },
+    );
+    let on_off =
+        |b: Option<bool>| b.map_or(na.to_string(), |b| t(if b { "On" } else { "setting.off" }));
+    let (awake, awake_sub) = awake_text(h, running);
+    vec![
+        cell(
+            t("Heat"),
+            heat,
+            wn("thermal"),
+            Some(
+                if h.thermal.as_ref().and_then(|t| t.source.as_deref()) == Some("script") {
+                    t("source: temperature reader")
+                } else {
+                    t("source: macOS signal")
+                },
+            ),
+        ),
+        cell(t("Battery"), batt, wn("battery"), None),
+        cell(
+            t("Disk free"),
+            gb(h.disk_free_bytes),
+            wn("disk"),
+            wn("disk").then(|| tf("limit %lld GB", &[&clean_gb])),
+        ),
+        // C-5: without `cores` the sub line goes
+        cell(
+            t("Load"),
+            h.load.map_or(na.to_string(), dec1),
+            false,
+            h.cores.map(|c| tf("%lld cores", &[&c])),
+        ),
+        cell(
+            t("Last restart"),
+            if locked {
+                na.to_string()
+            } else {
+                h.boot_at.map_or(na.to_string(), day_time)
+            },
+            wn("rebooted"),
+            locked.then(|| t("read after the password")),
+        ),
+        cell(
+            "macOS",
+            h.macos.clone().unwrap_or_else(|| na.into()),
+            false,
+            None,
+        ),
+        cell(
+            t("Sidekick app"),
+            app_v,
+            wn("app") || h.app.as_deref().is_some_and(|a| a != app),
+            None,
+        ),
+        cell(
+            t("Automatic updates"),
+            on_off(h.auto_update),
+            wn("autoUpdate"),
+            None,
+        ),
+        cell("FileVault", on_off(h.file_vault), false, None),
+        cell(t("Awake"), awake, false, awake_sub),
+    ]
+}
+
+/// One FixLine of a HealthCard: symbol, sentence, hint (Workers.swift `fixes` + `syncLine`).
+pub type Fix = (&'static str, String, String);
+
+/// Fix rows: the B1/C-2 line for locked/lost/failed, one per warn[] item, then the app sync line.
+pub fn card_fixes(
+    st: HCardState,
+    name: &str,
+    since: Option<i64>,
+    h: Option<&Health>,
+    sync: Option<&SyncW>,
+    app: &str,
+    clean_gb: i64,
+) -> Vec<Fix> {
+    let at = |v: Option<i64>| v.map_or_else(|| "?".to_string(), crate::model::hm);
+    let mut out: Vec<Fix> = match (st, h) {
+        (HCardState::Locked, _) => vec![(
+            "lock",
+            tf("Waiting at the password screen since %@", &[&at(since)]),
+            tf(
+                "Type the password on the %@. Until then new jobs go to other workers.",
+                &[&name],
+            ),
+        )],
+        (HCardState::Lost, _) => vec![(
+            "network.slash",
+            tf("Not reachable since %@", &[&at(since)]),
+            lost_hint(h),
+        )],
+        (HCardState::Failed, _) => vec![(
+            "exclamationmark.circle",
+            t("Health check failed"),
+            t("Tried again within 5 min."),
+        )],
+        (HCardState::Problems, Some(h)) => h
+            .warns()
+            .iter()
+            .map(|k| warn_line(k, h, name, app, clean_gb))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if let Some(s) = sync {
+        let since = at(s.since);
+        match (s.state.as_str(), s.reason.as_deref()) {
+            ("pending", Some("busy")) => out.push((
+                "clock.arrow.circlepath",
+                tf(
+                    "App update to %@ waiting since %@: worker busy",
+                    &[&app, &since],
+                ),
+                t("Copied by itself once the worker has no job."),
+            )),
+            ("pending", _) => out.push((
+                "clock.arrow.circlepath",
+                tf(
+                    "App update to %@ waiting since %@: worker off or locked",
+                    &[&app, &since],
+                ),
+                t("Copied by itself when it is back."),
+            )),
+            ("failed", _) => out.push((
+                "exclamationmark.circle",
+                tf("Automatic app update to %@ failed", &[&app]),
+                t("Tried again on the next round, or use Update app."),
+            )),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn warn_line(k: &str, h: &Health, n: &str, app: &str, clean_gb: i64) -> Fix {
+    match k {
+        "thermal" => (
+            "thermometer.medium",
+            t("Heat: macOS is slowing the CPU"),
+            if h.thermal.as_ref().and_then(|t| t.source.as_deref()) == Some("script") {
+                t(
+                    "Read from the temperature reader. Give it room to cool or move heavy jobs elsewhere.",
+                )
+            } else {
+                tf(
+                    "Read from the macOS slowdown signal, not a temperature reader. Turn the reader on in Sidekick on %@.",
+                    &[&n],
+                )
+            },
+        ),
+        "disk" => (
+            "internaldrive",
+            tf(
+                "Disk: %@ free, limit %lld GB",
+                &[&gb(h.disk_free_bytes), &clean_gb],
+            ),
+            t("Clean runs by itself once the worker has no job."),
+        ),
+        "autoUpdate" => (
+            "arrow.triangle.2.circlepath",
+            t("Automatic macOS updates are on"),
+            tf(
+                "macOS can restart by itself and stop at the FileVault password. Turn it off in System Settings on %@.",
+                &[&n],
+            ),
+        ),
+        "battery" => (
+            "battery.25",
+            tf(
+                "Battery: %lld%%, not plugged in",
+                &[&h.battery.as_ref().and_then(|b| b.pct).unwrap_or(0)],
+            ),
+            tf("Plug in %@ or new jobs may stop when it sleeps.", &[&n]),
+        ),
+        "rebooted" => (
+            "restart",
+            tf(
+                "Restarted at %@, connected again",
+                &[&h.boot_at.map_or_else(|| "?".to_string(), crate::model::hm)],
+            ),
+            t("Check History for cut-off jobs."),
+        ),
+        "sleepDisabled" if h.sleep_auto == Some(true) => (
+            "moon.zzz",
+            t("Sleep turned off by Sidekick while it is a worker"),
+            tf(
+                "Back on when you switch %@ off, when Sidekick quits there, or below 20%% battery.",
+                &[&n],
+            ),
+        ),
+        "sleepDisabled" => (
+            "moon.zzz",
+            t("A macOS setting keeps this Mac awake (SleepDisabled 1)"),
+            tf("Turn it off on %@: sudo pmset -a disablesleep 0", &[&n]),
+        ),
+        "app" => (
+            "arrow.down.app",
+            tf(
+                "Sidekick app %@, host has %@",
+                &[&h.app.as_deref().unwrap_or("?"), &app],
+            ),
+            t("Update the app once the worker has no job."),
+        ),
+        k => ("exclamationmark.triangle", k.to_string(), String::new()),
+    }
+}
+
+/// Why the card's actions are off (Workers.swift `actions.why`); None = they work.
+pub fn actions_why(st: HCardState, busy: i64) -> Option<String> {
+    match st {
+        HCardState::Locked => Some(t("Unavailable: the worker is locked.")),
+        HCardState::Off => Some(t("Unavailable: the worker is off.")),
+        HCardState::Lost => Some(t("Unavailable: the worker is lost.")),
+        HCardState::None => Some(t("Unavailable: no health data yet.")),
+        _ if busy == 1 => Some(t("Works while the worker has no job. Now 1 job running.")),
+        _ if busy > 1 => Some(tf(
+            "Works while the worker has no job. Now %lld jobs running.",
+            &[&busy],
+        )),
+        _ => None,
+    }
+}
+
+/// S17: the last 8 local days up to `end`, oldest first, as `yyyy-MM-dd` (mockup 25 … 2).
+pub fn day_list(end: i64) -> Vec<String> {
+    (0..8)
+        .rev()
+        .map(|i| {
+            let (y, m, d) = crate::model::local_ymd(end - i * 86400);
+            format!("{y:04}-{:02}-{d:02}", m + 1)
+        })
+        .collect()
+}
+
 /// `appVersion`: the host's app version, `Demo.v13` uses 1.3.0.
 pub fn app_version() -> String {
     const PLIST: &str = include_str!("../Resources/Info.plist");
@@ -778,6 +1091,89 @@ mod tests {
                 HCardState::Off
             ]
         );
+    }
+
+    #[test]
+    fn health_cells_fixes_and_why_follow_workers_swift() {
+        let hd = Demo::health();
+        let dt = |_: i64| "DAY".to_string();
+        let s = &hd["studio"];
+        let c = health_cells(s, HCardState::Problems, 0, "1.3.0", 20, &dt);
+        assert_eq!(c.len(), 10);
+        let by = |k: &str| c.iter().find(|x| x.k == k).unwrap().clone();
+        assert!(by("Heat").warn && by("Heat").v == "Slowed down");
+        assert_eq!(by("Heat").sub.as_deref(), Some("source: macOS signal"));
+        assert_eq!(by("Battery").v, "No battery");
+        assert_eq!(by("Disk free").sub.as_deref(), Some("limit 20 GB"));
+        assert_eq!(by("Load").v, "14.8");
+        assert_eq!(by("Load").sub.as_deref(), Some("20 cores"));
+        assert!(by("Sidekick app").warn);
+        assert_eq!(by("Sidekick app").v, "1.2.0 · host 1.3.0");
+        assert!(by("Automatic updates").warn);
+        let m = health_cells(&hd["macbook"], HCardState::Healthy, 0, "1.3.0", 20, &dt);
+        assert_eq!(m[0].v, "Normal · 6.1 W");
+        assert_eq!(m[1].v, "84% · plugged in");
+        assert_eq!(m[4].v, "DAY");
+        assert_eq!(m[6].v, "1.3.0 · same as host");
+        assert!(m.iter().all(|x| !x.warn));
+        let a = health_cells(&hd["air"], HCardState::Locked, 0, "1.3.0", 20, &dt);
+        assert_eq!(
+            (a[4].v.as_str(), a[4].sub.as_deref()),
+            ("–", Some("read after the password"))
+        );
+
+        let fx = card_fixes(
+            HCardState::Problems,
+            "Studio",
+            None,
+            Some(s),
+            None,
+            "1.3.0",
+            20,
+        );
+        let syms: Vec<&str> = fx.iter().map(|f| f.0).collect();
+        assert_eq!(
+            syms,
+            [
+                "thermometer.medium",
+                "internaldrive",
+                "arrow.triangle.2.circlepath",
+                "arrow.down.app"
+            ]
+        );
+        let sync = SyncW {
+            name: "studio".into(),
+            app: None,
+            state: "pending".into(),
+            reason: Some("busy".into()),
+            since: None,
+        };
+        let fx = card_fixes(
+            HCardState::Healthy,
+            "Studio",
+            None,
+            Some(s),
+            Some(&sync),
+            "1.3.0",
+            20,
+        );
+        assert_eq!(fx.len(), 1);
+        assert_eq!(fx[0].1, "App update to 1.3.0 waiting since ?: worker busy");
+        assert_eq!(
+            card_fixes(HCardState::Lost, "Air", None, None, None, "1.3.0", 20)[0].0,
+            "network.slash"
+        );
+        assert_eq!(actions_why(HCardState::Healthy, 0), None);
+        assert_eq!(
+            actions_why(HCardState::Healthy, 2).as_deref(),
+            Some("Works while the worker has no job. Now 2 jobs running.")
+        );
+        assert!(actions_why(HCardState::Off, 0).is_some());
+
+        let days = day_list(crate::model::parse_ts("2026-12-02T14:00:00+08:00").unwrap());
+        assert_eq!(days.len(), 8);
+        assert!(days.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(days.last().map(|d| d.len()), Some(10));
     }
 
     #[test]
