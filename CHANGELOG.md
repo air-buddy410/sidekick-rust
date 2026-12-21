@@ -5,7 +5,7 @@ Earlier releases are on the [Releases](https://github.com/air-buddy410/sidekick/
 
 ## 1.4.5 - 2026-12-21 (Rust)
 
-- Sidekick is now one native Rust app on macOS 14+: menu bar app, CLI, login and static web server. No Swift or Ruby at runtime.
+- Sidekick ships as one native Rust app on macOS 14+: menu bar app, CLI, login and static web server. No Swift or Ruby at runtime.
 - Same config and update contract, existing settings and workers carry over. `sidekick update` now follows the releases of this repository.
 
 ## 1.4.5 — 2026-12-17
