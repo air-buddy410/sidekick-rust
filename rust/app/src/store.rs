@@ -114,7 +114,19 @@ pub struct LookAt {
     pub hint: String,
 }
 
-#[derive(Debug)]
+/// The held caffeinate processes. A clone holds none: only the Store that spawned them owns them.
+#[derive(Debug, Default)]
+struct Procs(BTreeMap<String, Child>);
+
+impl Clone for Procs {
+    fn clone(&self) -> Procs {
+        Procs::default()
+    }
+}
+
+/// `Clone` gives the UI a copy to draw from while the poll thread keeps the original (D3); a copy
+/// holds no caffeinate process; the UI never calls `hold_awake` on it.
+#[derive(Debug, Clone)]
 pub struct Store {
     pub paths: crate::model::Paths,
     pub demo: Option<String>,
@@ -146,7 +158,7 @@ pub struct Store {
     pub caffeinate: BTreeSet<String>,
     /// D3/app sets this true to hold real `/usr/bin/caffeinate` processes; tests keep it false.
     pub manage_awake: bool,
-    caffeinate_procs: BTreeMap<String, Child>,
+    caffeinate_procs: Procs,
     pub health: BTreeMap<String, Health>,
     pub stats: Option<WorkerStats>,
     pub keep_awake: bool,
@@ -212,7 +224,7 @@ impl Store {
             quota_low: 10,
             caffeinate: BTreeSet::new(),
             manage_awake: true,
-            caffeinate_procs: BTreeMap::new(),
+            caffeinate_procs: Procs::default(),
             health: BTreeMap::new(),
             stats: None,
             keep_awake: false,
@@ -877,19 +889,20 @@ impl Store {
         let wanted: BTreeSet<&str> = flags.iter().map(String::as_str).collect();
         let drop: Vec<String> = self
             .caffeinate_procs
+            .0
             .keys()
             .filter(|f| !wanted.contains(f.as_str()))
             .cloned()
             .collect();
         for f in drop {
-            if let Some(mut c) = self.caffeinate_procs.remove(&f) {
+            if let Some(mut c) = self.caffeinate_procs.0.remove(&f) {
                 let _ = c.kill();
                 let _ = c.wait();
             }
         }
         let pid = std::process::id().to_string();
         for f in flags {
-            if self.caffeinate_procs.contains_key(f) {
+            if self.caffeinate_procs.0.contains_key(f) {
                 continue;
             }
             if let Ok(c) = Command::new("/usr/bin/caffeinate")
@@ -899,7 +912,7 @@ impl Store {
                 .stderr(Stdio::null())
                 .spawn()
             {
-                self.caffeinate_procs.insert(f.clone(), c);
+                self.caffeinate_procs.0.insert(f.clone(), c);
             }
         }
     }
@@ -1186,7 +1199,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        for (_, mut c) in std::mem::take(&mut self.caffeinate_procs) {
+        for (_, mut c) in std::mem::take(&mut self.caffeinate_procs.0) {
             let _ = c.kill();
             let _ = c.wait();
         }

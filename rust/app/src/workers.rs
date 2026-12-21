@@ -379,18 +379,24 @@ pub fn worker_sub(w: &crate::model::Worker, s: &crate::model::Status) -> String 
                 return tf("%@ · in use by another process", &[&l]);
             }
             match w.latency_ms {
-                Some(ms) => format!("{l} · {}", format_ms(ms)),
+                Some(ms) => format!("{l} · {} ms", format_ms(ms)),
                 None => l.to_string(),
             }
         }
     }
 }
 
+/// One decimal under 10 ms, in the app language's decimal mark (Swift: `.formatted`, D1: locale).
 fn format_ms(ms: f64) -> String {
-    if ms < 10.0 {
+    let s = if ms < 10.0 {
         format!("{ms:.1}")
     } else {
         format!("{ms:.0}")
+    };
+    if crate::strings::lang() == "id" {
+        s.replace('.', ",")
+    } else {
+        s
     }
 }
 

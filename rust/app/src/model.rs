@@ -223,6 +223,8 @@ pub struct JobRecord {
     pub label: Option<String>,
     pub kind: Option<String>,
     pub quiet: bool,
+    /// sent by `run --auto` (BSD 12.4, D-42e): S4 adds " · auto" to the label
+    pub auto: bool,
     /// Unix seconds
     pub start: i64,
     pub exit: Option<i64>,
@@ -335,6 +337,9 @@ impl JobRecord {
             }
             if let Some(v) = v["quiet"].as_bool() {
                 r.quiet = v;
+            }
+            if let Some(v) = v["auto"].as_bool() {
+                r.auto = v;
             }
             if let Some(v) = v["waitMs"].as_i64() {
                 r.wait_ms = Some(v);
