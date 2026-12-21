@@ -7,15 +7,19 @@ Run the steps in order. The goal is for `sidekick doctor` to exit 0.
 the exact command or click path, and wait until they say it is done. Never ask the user to paste a password
 into the chat, and never put one in a file or command argument.**
 
-Requirements: macOS 15 or later on every Mac (for `/usr/bin/jq`), and both Macs on the same LAN or joined by a
-Thunderbolt cable.
+Requirements: macOS 14 or later on every Mac, and both Macs on the same LAN or joined by a Thunderbolt cable.
 
-## 1. Install the CLI (agent)
+## 1. Install the Rust bundle (agent)
 ```sh
-git clone <this repo> ~/Sidekick        # skip if already in the repo
-mkdir -p ~/.local/bin && ln -sf ~/Sidekick/cli/sidekick ~/.local/bin/sidekick
-sidekick version                        # if not found: add ~/.local/bin to PATH in ~/.zshrc
-bash ~/Sidekick/cli/tests/cli.sh        # must end with "all tests passed"
+V=1.4.5
+curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
+curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
+(cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)
+ditto -x -k /tmp/Sidekick-$V.zip /tmp/sk-install
+rm -rf /Applications/Sidekick.app && ditto /tmp/sk-install/Sidekick.app /Applications/Sidekick.app
+mkdir -p ~/.local/bin && ln -sf /Applications/Sidekick.app/Contents/Resources/sidekick ~/.local/bin/sidekick
+sidekick version                        # sidekick 1.4.5; if not found add ~/.local/bin to PATH in ~/.zshrc
+/Applications/Sidekick.app/Contents/MacOS/Sidekick --selftest   # prints ok
 ```
 
 ## 2. Gather facts (agent asks the user)
