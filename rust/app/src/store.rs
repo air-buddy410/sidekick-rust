@@ -1033,10 +1033,9 @@ impl Store {
     /// Runs one CLI action; pending holds its key while it runs; announce text is kept on the store.
     pub fn act(&mut self, args: &[&str]) {
         let key = Self::pending_key(args);
-        if self.pending.contains(&key) {
+        if !crate::view::claim_pending(&mut self.pending, &key) {
             return;
         }
-        self.pending.insert(key.clone());
         self.action_error = None;
         if self.demo.is_some() {
             let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();

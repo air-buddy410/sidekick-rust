@@ -406,7 +406,12 @@ build or at run time; `xcrun actool` is only used for `Assets.car`.
 - **Main window**: 1220 pt wide, height from `windowHeight` (600 to the screen), min 1180 × 560, sidebar
   with counts as 1.4.5, Dock tile while it is open (`.regular`). Board, Quota, Workers, Tools, Settings and
   Setup are D4 placeholders. Check for Updates runs `update --check --json` and shows the result in an
-  `NSAlert` until the S20 sheet (D4).
+  `NSAlert` until the S20 sheet (D4). D3 follow-up (SATURN 2e5a12a): an in-window header (not `NSToolbar`)
+  carries U134 Refresh with `arrow.clockwise`, AX label, ⌘R, spinner/disabled while busy, and a temporary
+  "Checked hh:mm" note; the same pending gate blocks duplicate ⌘R/Return actions and snapshots are queued
+  while holding the Store lock so they publish in completion order. S4 keeps selection/detail inside the
+  current filter (empty results clear both), and the D3 update alert checks `error` before `available`
+  so a failed check is never shown as "latest version". No new deviation from v1.4.5 behavior.
 - **Not in D3**: S4 search field, hover highlight in S2, the 2 s live-log timer (logs follow the poll), Copy
   and Select All menu items (the detail has Copy command), notifications, login item.
 

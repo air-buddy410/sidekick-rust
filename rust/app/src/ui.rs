@@ -3,7 +3,7 @@
 //! main dispatch queue; the views are rebuilt from that copy, on the main thread only.
 use crate::canvas::{Canvas, accent_fill};
 use crate::{canvas, panel, window};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -25,16 +25,18 @@ use objc2_foundation::{
     NSRange, NSRect, NSSize, NSString, NSURL,
 };
 use sidekick_app::glyph;
-use sidekick_app::model::{Problem, ProblemKind};
+use sidekick_app::model::{Problem, ProblemKind, hm};
 use sidekick_app::store::Store;
 use sidekick_app::strings::{t, tf};
 use sidekick_app::theme::{Tokens, tokens};
-use sidekick_app::view::{Entry, Filter, Page, pick_default};
+use sidekick_app::view::{
+    Entry, Filter, Page, claim_pending, pick_default, update_alert_text, visible_selection,
+};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 define_class!(
     /// Target of every button, switch and menu item: the sender's tag names the action.
@@ -174,6 +176,8 @@ pub struct Ui {
     pub w_releasing: Option<String>,
     pub filter: Filter,
     pub sel: Option<String>,
+    pub refresh_note: Option<String>,
+    refresh_note_seq: u64,
 }
 
 impl Ui {
@@ -241,18 +245,22 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         w_releasing: None,
         filter: Filter::All,
         sel: None,
+        refresh_note: None,
+        refresh_note_seq: 0,
     }));
     UI.with_borrow(|u| u.as_ref().map(update_item));
     // Store.refresh, then sleep pollSeconds; a poke (panel opened) cuts the sleep short.
     std::thread::spawn(move || {
         loop {
-            let (copy, secs) = {
+            let secs = {
                 let mut s = lock(&poll);
                 s.refresh();
                 prep(&mut s);
-                (s.clone(), s.poll_seconds)
+                let copy = s.clone();
+                let secs = s.poll_seconds;
+                DispatchQueue::main().exec_async(move || show(copy));
+                secs
             };
-            DispatchQueue::main().exec_async(move || show(copy));
             match rx.recv_timeout(Duration::from_secs(secs)) {
                 Err(RecvTimeoutError::Disconnected) => return,
                 _ => while rx.try_recv().is_ok() {},
@@ -274,12 +282,12 @@ fn show(mut copy: Store) {
         // History marks failures seen on the UI copy at once; a copy taken before must not undo it
         copy.seen_failures_at = copy.seen_failures_at.max(u.store.seen_failures_at);
         u.store = copy;
-        if u.sel
-            .as_ref()
-            .is_none_or(|s| !u.store.history.iter().any(|r| &r.id == s))
-        {
-            u.sel = pick_default(&u.store.history);
-        }
+        let sel = if u.sel.is_none() && u.filter == Filter::All {
+            pick_default(&u.store.history)
+        } else {
+            visible_selection(&u.store.history, u.filter, u.sel.as_deref())
+        };
+        u.sel = sel;
         update_item(u);
     });
     render_all();
@@ -292,28 +300,59 @@ pub fn render_all() {
 
 /// Runs `job` on the shared Store off the main thread; `key` marks the controls busy meanwhile.
 pub fn bg(key: String, job: impl FnOnce(&mut Store) + Send + 'static, after: Option<fn()>) {
+    bg_min(key, job, after, Duration::ZERO);
+}
+
+fn bg_min(
+    key: String,
+    job: impl FnOnce(&mut Store) + Send + 'static,
+    after: Option<fn()>,
+    min_busy: Duration,
+) {
+    let started = Instant::now();
     let Some(shared) = UI.with_borrow_mut(|u| {
         let u = u.as_mut()?;
-        u.pending.insert(key.clone());
+        if !claim_pending(&mut u.pending, &key) {
+            return None;
+        }
         Some(u.shared.clone())
     }) else {
         return;
     };
     render_all();
     std::thread::spawn(move || {
-        let copy = {
-            let mut s = lock(&shared);
-            job(&mut s);
-            prep(&mut s);
-            s.clone()
-        };
+        let mut s = lock(&shared);
+        job(&mut s);
+        prep(&mut s);
+        let copy = s.clone();
+        let delay = min_busy.saturating_sub(started.elapsed());
+        // Enqueue while holding the Store lock so snapshots arrive on main in completion order.
         DispatchQueue::main().exec_async(move || {
-            UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
-            show(copy);
-            if let Some(f) = after {
-                f();
+            if delay.is_zero() {
+                UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
+                show(copy);
+                if let Some(f) = after {
+                    f();
+                }
+            } else {
+                // publish first while still busy; the delayed clear must not reorder snapshots
+                show(copy);
+                let finish = move || {
+                    UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
+                    match after {
+                        Some(f) => f(),
+                        None => render_all(),
+                    }
+                };
+                match DispatchTime::try_from(delay) {
+                    Ok(when) => {
+                        let _ = DispatchQueue::main().after(when, finish);
+                    }
+                    Err(()) => finish(),
+                }
             }
         });
+        drop(s);
     });
 }
 
@@ -369,7 +408,48 @@ fn set_worker(name: String, on: bool) {
 }
 
 pub fn refresh_now() {
-    bg("refresh".into(), Store::refresh, None);
+    UI.with_borrow_mut(|u| {
+        if let Some(u) = u.as_mut() {
+            u.refresh_note = None;
+            u.refresh_note_seq += 1;
+        }
+    });
+    // U134: the button answers for at least 0.6 s, then shows "Checked hh:mm" briefly.
+    bg_min(
+        "refresh".into(),
+        Store::refresh,
+        Some(refresh_done),
+        Duration::from_millis(600),
+    );
+}
+
+fn refresh_done() {
+    let Some(seq) = UI.with_borrow_mut(|u| {
+        let u = u.as_mut()?;
+        u.refresh_note_seq += 1;
+        let seq = u.refresh_note_seq;
+        let at = u.store.checked_at.unwrap_or_else(|| u.store.now());
+        u.refresh_note = Some(tf("Checked %@", &[&hm(at)]));
+        Some(seq)
+    }) else {
+        return;
+    };
+    render_all();
+    if let Ok(when) = DispatchTime::try_from(Duration::from_millis(2500)) {
+        let _ = DispatchQueue::main().after(when, move || {
+            let cleared = UI.with_borrow_mut(|u| {
+                let u = u.as_mut()?;
+                if u.refresh_note_seq != seq {
+                    return None;
+                }
+                u.refresh_note = None;
+                Some(())
+            });
+            if cleared.is_some() {
+                render_all();
+            }
+        });
+    }
 }
 
 pub fn perform(s: Surface, a: Act) {
@@ -447,24 +527,7 @@ fn update_alert() {
     let Some(u) = UI.with_borrow(|u| u.as_ref().map(|u| u.store.update.clone())) else {
         return;
     };
-    let text = match &u {
-        Some(u) if u.newer() => [
-            tf(
-                "Sidekick %@ is available",
-                &[&u.latest.as_deref().unwrap_or("")],
-            ),
-            tf("Installed: %@", &[&u.current.as_deref().unwrap_or("?")]),
-        ]
-        .join("\n"),
-        Some(u) if u.current.is_some() => tf(
-            "Sidekick %@ is the latest version. Checked %@.",
-            &[
-                &u.current.as_deref().unwrap_or(""),
-                &u.checked_at.map_or("?".into(), sidekick_app::model::hm),
-            ],
-        ),
-        _ => t("Not checked yet."),
-    };
+    let text = update_alert_text(u.as_ref());
     let a = NSAlert::new(mtm());
     a.setMessageText(&ns(&t("Sidekick updates")));
     a.setInformativeText(&ns(&text));
@@ -848,16 +911,9 @@ impl<'a> Cx<'a> {
 
     /// SF Symbol tinted with a token, hidden from VoiceOver (the text next to it says it).
     pub fn symbol(&self, parent: &NSView, name: &str, size: f64, c: u32, x: f64, y: f64) {
-        let Some(img) =
-            NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)
-        else {
+        let Some(img) = symbol_image(name, size) else {
             return;
         };
-        let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(
-            size,
-            weight(Wt::Semibold),
-        );
-        let img = img.imageWithSymbolConfiguration(&cfg).unwrap_or(img);
         let v = NSImageView::imageViewWithImage(&img, self.mtm);
         v.setContentTintColor(Some(&color(c)));
         v.setAccessibilityElement(false);
@@ -935,6 +991,14 @@ impl<'a> Cx<'a> {
         c.setSelectedSegment(selected as isize);
         c
     }
+}
+
+/// SF Symbol image at `size`, shared by labels and the window Refresh button.
+pub fn symbol_image(name: &str, size: f64) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)?;
+    let cfg =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(Wt::Semibold));
+    Some(img.imageWithSymbolConfiguration(&cfg).unwrap_or(img))
 }
 
 /// Command key of a menu row ("⌘O" → "o").

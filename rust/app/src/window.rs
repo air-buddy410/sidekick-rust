@@ -3,15 +3,15 @@
 use crate::canvas::{Flip, Root, accent_fill};
 use crate::panel::{fix_button, release_confirm, services, topology};
 use crate::ui::{
-    Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, clear, color, digits, font, frame,
-    mark_failures_seen, mono, mtm, ns, perform, put, regular, runs,
+    Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, clear, color, digits, font, frame, key_equivalent,
+    mark_failures_seen, mono, mtm, ns, perform, put, regular, runs, symbol_image,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSEvent, NSLineBreakMode, NSResponder, NSScreen,
-    NSScrollView, NSTextAlignment, NSView, NSWindow, NSWindowStyleMask,
+    NSAccessibility, NSBackingStoreType, NSCellImagePosition, NSEvent, NSLineBreakMode,
+    NSResponder, NSScreen, NSScrollView, NSTextAlignment, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDateFormatter, NSLocale, NSObject, NSPoint, NSRect, NSSize};
 use sidekick_app::demo::Demo;
@@ -20,7 +20,7 @@ use sidekick_app::model::{
 };
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
-use sidekick_app::view::{Filter, Page, matches, window_height};
+use sidekick_app::view::{Filter, Page, matches, shown_job, visible_selection, window_height};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
@@ -53,6 +53,7 @@ define_class!(
 pub struct Win {
     pub win: Retained<MainWin>,
     root: Retained<Root>,
+    head: Retained<Flip>,
     side: Retained<Flip>,
     scroll: Retained<NSScrollView>,
     doc: Retained<Flip>,
@@ -80,6 +81,7 @@ fn create(st: &Store) -> Win {
     // topology rows need about 480 pt next to the host column (Window.swift minWidth 1180)
     win.setContentMinSize(NSSize::new(1180.0, 560.0));
     let root = Root::new(mtm);
+    let head = Flip::new(mtm);
     let side = Flip::new(mtm);
     let scroll = NSScrollView::new(mtm);
     scroll.setHasVerticalScroller(true);
@@ -87,6 +89,7 @@ fn create(st: &Store) -> Win {
     scroll.setDrawsBackground(true);
     let doc = Flip::new(mtm);
     scroll.setDocumentView(Some(&doc));
+    root.addSubview(&head);
     root.addSubview(&side);
     root.addSubview(&scroll);
     win.setContentView(Some(&root));
@@ -94,6 +97,7 @@ fn create(st: &Store) -> Win {
     Win {
         win,
         root,
+        head,
         side,
         scroll,
         doc,
@@ -154,7 +158,13 @@ pub fn resized() {
 }
 
 pub fn set_filter(f: Filter) {
-    UI.with_borrow_mut(|u| u.as_mut().map(|u| u.filter = f));
+    UI.with_borrow_mut(|u| {
+        if let Some(u) = u.as_mut() {
+            u.filter = f;
+            let sel = visible_selection(&u.store.history, f, u.sel.as_deref());
+            u.sel = sel;
+        }
+    });
     render_if_visible();
 }
 
@@ -176,6 +186,7 @@ fn key(code: u16) -> bool {
                     .collect();
                 let n = ids.len();
                 if n == 0 {
+                    u.sel = None;
                     return Some(());
                 }
                 let j = match ids.iter().position(|id| Some(*id) == u.sel.as_ref()) {
@@ -216,10 +227,14 @@ fn layout(u: &mut Ui) {
         let b = wn.root.bounds().size;
         let (w, h) = (b.width, b.height);
         wn.size.set((w, h));
+        let head_h = 44.0;
+        clear(&wn.head);
+        frame(&wn.head, 0.0, 0.0, w, head_h);
+        window_header(&mut cx, &wn.head, w, u.refresh_note.as_deref());
         clear(&wn.side);
-        frame(&wn.side, 0.0, 0.0, 201.0, h);
-        sidebar(&mut cx, &wn.side, h, u.page);
-        frame(&wn.scroll, 201.0, 0.0, w - 201.0, h);
+        frame(&wn.side, 0.0, head_h, 201.0, h - head_h);
+        sidebar(&mut cx, &wn.side, h - head_h, u.page);
+        frame(&wn.scroll, 201.0, head_h, w - 201.0, h - head_h);
         wn.scroll.setBackgroundColor(&color(cx.th.canvas));
         clear(&wn.doc);
         let dw = w - 201.0;
@@ -228,12 +243,43 @@ fn layout(u: &mut Ui) {
             Page::History => history(&mut cx, &wn.doc, dw, u.filter, u.sel.as_deref()),
             p => placeholder(&cx, &wn.doc, p),
         };
-        frame(&wn.doc, 0.0, 0.0, dw, ch.max(h));
+        frame(&wn.doc, 0.0, 0.0, dw, ch.max(h - head_h));
         // the page heading is in the content (DBD §5); the title stays for Mission Control and VoiceOver
         wn.win.setTitle(&ns(&u.page.title()));
         cx.acts
     };
     u.win_acts = acts;
+}
+
+/// Main-window header: the U134 Refresh button (icon, AX label, ⌘R), spinner and feedback.
+fn window_header(cx: &mut Cx, bar: &NSView, w: f64, note: Option<&str>) {
+    let th = cx.th;
+    put(bar, &cx.boxed(th.surface, 0.0), 0.0, 0.0, w, 44.0);
+    cx.hair(bar, 0.0, 43.0, w);
+    let mut x = w - 20.0;
+    if let Some(note) = note {
+        let l = cx.label(note, &font(12.0, Wt::Medium), th.text2);
+        let lw = cx.text_w(&l);
+        x -= lw;
+        put(bar, &l, x, 13.0, lw, 17.0);
+        x -= 12.0;
+    }
+    let busy = cx.busy("refresh");
+    let label = t("Refresh");
+    let b = cx.button(&label, Act::Refresh, false);
+    if let Some(img) = symbol_image("arrow.clockwise", 13.0) {
+        b.setImage(Some(&img));
+        b.setImagePosition(NSCellImagePosition::ImageLeading);
+    }
+    b.setAccessibilityLabel(Some(&ns(&label)));
+    key_equivalent(&b, "⌘R");
+    b.setEnabled(!busy);
+    let bw = cx.button_w(&b);
+    x -= bw;
+    put(bar, &b, x, 9.0, bw, 26.0);
+    if busy {
+        cx.spinner(bar, x - 24.0, 14.0);
+    }
 }
 
 /// Pages with their counts in text2, hidden on the selected row (review T6 A-5, D B-2).
@@ -910,6 +956,8 @@ fn history(cx: &mut Cx, doc: &NSView, dw: f64, filter: Filter, sel: Option<&str>
         return y + 150.0;
     }
     let rows: Vec<&JobRecord> = h.iter().filter(|r| matches(r, filter)).collect();
+    let shown = shown_job(h, filter, sel);
+    let sel_id = shown.map(|r| r.id.as_str());
     let body_h = (rows.len().clamp(1, 10)) as f64 * 28.0;
     let table_h = 30.0 + 1.0 + body_h;
     let bg = cx.panel_bg(doc);
@@ -943,7 +991,7 @@ fn history(cx: &mut Cx, doc: &NSView, dw: f64, filter: Filter, sel: Option<&str>
     let mut sel_rect = None;
     for (i, r) in rows.iter().enumerate() {
         let ry = i as f64 * 28.0;
-        let on = sel == Some(r.id.as_str());
+        let on = sel_id == Some(r.id.as_str());
         if on {
             put(
                 &inner,
@@ -1034,7 +1082,7 @@ fn history(cx: &mut Cx, doc: &NSView, dw: f64, filter: Filter, sel: Option<&str>
         inner.scrollRectToVisible(r);
     }
     y += table_h + 1.0 + 16.0;
-    if let Some(r) = sel.and_then(|id| h.iter().find(|r| r.id == id)) {
+    if let Some(r) = shown {
         y += detail(cx, doc, x, y, cw, r) + 16.0;
     }
     y + 8.0

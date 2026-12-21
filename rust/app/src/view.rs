@@ -1,7 +1,9 @@
 //! What the windows show, without AppKit (wave D3): pages, the S2 keyboard order, the history
 //! filter, the window height and the topology geometry of `App.swift` / `Window.swift` / `Theme.swift`.
-use crate::model::{JobRecord, Outcome};
-use crate::strings::t;
+use crate::model::{JobRecord, Outcome, hm};
+use crate::strings::{t, tf};
+use crate::workers::UpdateInfo;
+use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -128,6 +130,55 @@ pub fn pick_default(h: &[JobRecord]) -> Option<String> {
         .find(|r| r.is_problem())
         .or(h.first())
         .map(|r| r.id.clone())
+}
+
+/// S4: the selected job stays inside the filter; when it left the rows, take the first row.
+pub fn visible_selection(h: &[JobRecord], f: Filter, sel: Option<&str>) -> Option<String> {
+    shown_job(h, f, sel).map(|r| r.id.clone())
+}
+
+/// S4 detail and its Copy command come from the row the filter shows, never a hidden job.
+pub fn shown_job<'a>(h: &'a [JobRecord], f: Filter, sel: Option<&str>) -> Option<&'a JobRecord> {
+    if let Some(id) = sel
+        && let Some(r) = h.iter().find(|r| r.id == id && matches(r, f))
+    {
+        return Some(r);
+    }
+    h.iter().find(|r| matches(r, f))
+}
+
+/// One running action per key: a duplicate leaves the existing claim busy.
+pub fn claim_pending(pending: &mut BTreeSet<String>, key: &str) -> bool {
+    pending.insert(key.to_string())
+}
+
+/// D3 update alert: a failed check is never drawn as "latest version".
+pub fn update_alert_text(u: Option<&UpdateInfo>) -> String {
+    let Some(u) = u else {
+        return t("Not checked yet.");
+    };
+    if let Some(e) = u.error.as_deref() {
+        let at = u.checked_at.map_or_else(|| "?".to_string(), hm);
+        return tf("Check failed at %@: %@", &[&at, &e]);
+    }
+    if u.newer() {
+        return [
+            tf(
+                "Sidekick %@ is available",
+                &[&u.latest.as_deref().unwrap_or("")],
+            ),
+            tf("Installed: %@", &[&u.current.as_deref().unwrap_or("?")]),
+        ]
+        .join("\n");
+    }
+    let Some(current) = u.current.as_deref() else {
+        return t("Not checked yet.");
+    };
+    let at = u.checked_at.map_or_else(|| "?".to_string(), hm);
+    tf(
+        "Sidekick %@ is the latest version. Checked %@.",
+        &[&current, &at],
+    )
 }
 
 /// DBD §5 (`App.swift windowHeight`): S3 header + topology + services + jobs + live log, at least
@@ -338,6 +389,100 @@ mod tests {
         assert_eq!(step(&e, Some(Open), false), Some(Quit), "wraps back");
         // a stop that left the list (the confirm closed) starts over
         assert_eq!(step(&e, Some(Release), true), Some(Open));
+    }
+
+    #[test]
+    fn history_selection_and_detail_follow_the_filter() {
+        let job = |id: &str, status: Option<&str>, fallback: bool, cmd: &str| JobRecord {
+            id: id.into(),
+            cmd: cmd.into(),
+            status: status.map(String::from),
+            fallback,
+            ..Default::default()
+        };
+        let h = vec![
+            job("ok", Some("ok"), false, "make"),
+            job("onhost", Some("ok"), true, "rsync"),
+            job("failed", Some("failed"), false, "cargo test"),
+        ];
+        assert_eq!(
+            visible_selection(&h, Filter::Failed, Some("failed")).as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            visible_selection(&h, Filter::OnHost, Some("failed")).as_deref(),
+            Some("onhost")
+        );
+        let detail = shown_job(&h, Filter::OnHost, Some("failed")).unwrap();
+        assert_eq!(
+            (detail.id.as_str(), detail.cmd.as_str()),
+            ("onhost", "rsync")
+        );
+        let none = vec![job("ok", Some("ok"), false, "make")];
+        assert_eq!(visible_selection(&none, Filter::Failed, Some("ok")), None);
+        assert!(shown_job(&none, Filter::Failed, Some("ok")).is_none());
+    }
+
+    #[test]
+    fn pending_gate_rejects_duplicate_and_allows_distinct_actions() {
+        let mut pending = BTreeSet::new();
+        assert!(claim_pending(&mut pending, "refresh"));
+        assert!(!claim_pending(&mut pending, "refresh"));
+        assert_eq!(pending.len(), 1);
+        assert!(claim_pending(&mut pending, "switch macbook off"));
+        assert_eq!(pending.len(), 2);
+        pending.remove("refresh");
+        assert!(claim_pending(&mut pending, "refresh"));
+    }
+
+    #[test]
+    fn update_alert_prefers_error_then_available_then_up_to_date() {
+        let update = |error: Option<&str>,
+                      current: Option<&str>,
+                      latest: Option<&str>,
+                      available: Option<bool>,
+                      checked_at: Option<i64>| UpdateInfo {
+            checked_at,
+            ok_at: None,
+            error: error.map(String::from),
+            current: current.map(String::from),
+            latest: latest.map(String::from),
+            available,
+            published_at: None,
+            url: None,
+            notes: None,
+            blocked: None,
+            dev_cli: None,
+        };
+        let failed = update(Some("offline"), Some("1.4.5"), None, Some(false), Some(0));
+        assert_eq!(
+            update_alert_text(Some(&failed)),
+            tf("Check failed at %@: %@", &[&hm(0), &"offline"])
+        );
+        assert!(!update_alert_text(Some(&failed)).contains("latest version"));
+        let failed_newer = update(
+            Some("offline"),
+            Some("1.4.5"),
+            Some("1.4.6"),
+            Some(true),
+            Some(0),
+        );
+        assert!(update_alert_text(Some(&failed_newer)).contains("offline"));
+        assert!(!update_alert_text(Some(&failed_newer)).contains("1.4.6"));
+        let available = update(None, Some("1.4.5"), Some("1.4.6"), Some(true), Some(0));
+        assert_eq!(
+            update_alert_text(Some(&available)),
+            "Sidekick 1.4.6 is available\nInstalled: 1.4.5"
+        );
+        let current = update(None, Some("1.4.5"), Some("1.4.5"), Some(false), Some(0));
+        assert_eq!(
+            update_alert_text(Some(&current)),
+            tf(
+                "Sidekick %@ is the latest version. Checked %@.",
+                &[&"1.4.5", &hm(0)]
+            )
+        );
+        assert_eq!(update_alert_text(None), "Not checked yet.");
     }
 
     #[test]
