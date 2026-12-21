@@ -244,10 +244,11 @@ codes as bash 1.4.5:
   nonblocking `TcpListener` bound to 127.0.0.1:<port>) and logs `web page on 127.0.0.1:<port> (pid <pid>)`
   with the watch process's own pid. No Ruby or Python child is spawned. The server answers GET/HEAD only
   (405 otherwise) for `/` -> `index.html`, `board.json` and static assets (css/js/svg/png/ico/json/txt
-  content types), 404 for missing files/directories (no listing), rejects `..`/percent-encoded traversal
-  and NUL, canonicalizes and requires the path to stay under `state/web/` (symlinks out are 404), sends
-  `X-Content-Type-Options: nosniff` + `Connection: close`, caps the request line/head size and uses a
-  total 5 s read deadline. It is deliberately a minimal static responder (no ranges, conditional requests
+  content types), 404 for missing files/directories (no listing), rejects dot segments (`.`/`..`,
+  raw or percent-encoded), encoded slash/backslash, NUL, `//`, absolute-URI and non-`/` targets (400),
+  walks the path from a pinned root dir fd with `openat` + `O_NOFOLLOW` per component (any symlink, even
+  inside the root, is 404), sends `X-Content-Type-Options: nosniff` + `Connection: close`, caps the
+  request line/head size and uses a total 5 s read deadline. It is deliberately a minimal static responder (no ranges, conditional requests
   or keep-alive). Lifecycle: the handle owns a stop flag and join handle; `stop()` flips the flag and joins
   the accept thread (listener dropped, port released), and watch stops it on SIGTERM/exit and on a
   `web.login` mode switch, then starts the other mode on the next cycle. With `web.login=true` it removes
@@ -330,6 +331,33 @@ state files and log lines as `rust/web/server.rb` (the behavior reference):
   `sed -i '' 's/^./0/' SHA256SUMS`; when the zip's sha256 already starts with `0` (1/16, e.g. `01cc0b91`)
   the file does not change and the update test installs instead of failing (15 FAIL AC66..AC67).
   `rust/tests/compat/` stays untouched.
+
+## Static server hardening (SATURN e9f9ed4 review)
+
+- **Paths**: only origin-form targets with one leading `/` are accepted; 400 for `%2f`/`%2F`, `%5c`/`%5C`
+  or raw `\`, NUL (`%00` or raw), `//` anywhere, absolute-URI (`http://...`, `//host`), `.`/`..`/`%2e`
+  dot segments (rejected instead of normalized away) and non-UTF-8 or `:` segments.
+- **Symlink/TOCTOU**: `StaticServer::start` pins the canonical root as a directory fd; each directory
+  component is opened with `openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`, the final component with
+  `openat(O_RDONLY|O_NOFOLLOW|O_CLOEXEC)`; `fstat` must say regular file and bytes are read from that fd.
+  No symlink is followed in any component, so symlinks inside or outside the root return 404 and a
+  file↔outside-symlink swap race serves only the regular file (200) or 404, never outside bytes.
+- **Streams/limits**: accepted sockets are switched back to blocking (`macOS` inherits nonblocking from
+  the nonblocking listener); each read uses `SO_RCVTIMEO` for the remaining part of the total 5 s
+  deadline, and `WouldBlock`/`TimedOut` only becomes 408 once that deadline passed (fragmented requests
+  with 20/100/500 ms gaps succeed; an idle or stalled one gets 408 at ~5 s). Writes have a 5 s timeout;
+  at most 64 concurrent connection threads (atomic counter; excess accepted sockets are closed without
+  a reply and no thread is spawned); the 300 ms post-reply drain is unchanged.
+- **Request parsing**: request line must be exactly `METHOD SP TARGET SP VERSION` with `HTTP/1.0` or
+  `HTTP/1.1`; header lines need a non-empty token name, `:` and a printable value (malformed line,
+  obs-fold, duplicate `Host`/`Content-Length`, or non-numeric `Content-Length` = 400); request line
+  >8 KiB = 414; head including the final CRLFCRLF >16 KiB = 431, checked before accepting a terminator
+  that arrived in a read pushing the buffer past the cap; one request per connection (trailing bytes
+  are drained, never parsed as a second request).
+- **Test flake fix**: the `staticsrv` fixture bound port 0, dropped the listener and immediately rebound
+  that port in `StaticServer::start`; parallel unit tests could get the same ephemeral port back and
+  panic with `AddrInUse` (3/20 runs failed at `staticsrv.rs:387`). The fixture now allocates unique
+  ports from a mutex-guarded counter in 20000–39999 with an `AddrInUse` retry.
 
 ## Known gaps (from bash, kept)
 

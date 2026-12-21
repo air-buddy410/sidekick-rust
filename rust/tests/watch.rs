@@ -132,6 +132,22 @@ fn http_status(port: u16, path: &str) -> Option<u16> {
     head.lines().next()?.split_whitespace().nth(1)?.parse().ok()
 }
 
+fn http_status_fragmented(port: u16, gap_ms: u64) -> Option<u16> {
+    let mut s = TcpStream::connect_timeout(
+        &SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_millis(300),
+    )
+    .ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    s.write_all(b"GET / HT").ok()?;
+    std::thread::sleep(Duration::from_millis(gap_ms));
+    s.write_all(b"TP/1.0\r\nHost: 127.0.0.1\r\n\r\n").ok()?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).ok()?;
+    let head = std::str::from_utf8(&buf).ok()?;
+    head.lines().next()?.split_whitespace().nth(1)?.parse().ok()
+}
+
 fn wait_for(secs: f64, mut f: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs_f64(secs);
     loop {
@@ -359,6 +375,11 @@ fn watch_static_server_runs_in_process_stops_and_restarts_on_a_new_port() {
     let child = launch(port1);
     let watch_pid = child.id() as i32;
     let up1 = wait_for(10.0, || http_status(port1, "/") == Some(200));
+    let reject_slash = wait_for(10.0, || {
+        http_status(port1, "/sub%2findex.html") == Some(400)
+            && http_status(port1, "//index.html") == Some(400)
+    });
+    let accept_frag = http_status_fragmented(port1, 100) == Some(200);
     let log1 = fs::read_to_string(&log_path).unwrap_or_default();
     let logged_pid1 = pid_after(&log1, &format!("web page on 127.0.0.1:{port1} (pid "));
     let status1 = stop(child);
@@ -376,6 +397,14 @@ fn watch_static_server_runs_in_process_stops_and_restarts_on_a_new_port() {
     let released2 = TcpListener::bind(("127.0.0.1", port2)).is_ok();
 
     assert!(up1, "static page never answered on {port1}: {log1}");
+    assert!(
+        reject_slash,
+        "static server accepted encoded/double slash on {port1}"
+    );
+    assert!(
+        accept_frag,
+        "static server rejected a fragmented GET on {port1}"
+    );
     assert_eq!(
         logged_pid1,
         Some(watch_pid),
