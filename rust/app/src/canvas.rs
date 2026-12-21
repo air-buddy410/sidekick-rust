@@ -272,12 +272,7 @@ pub fn link(
         Up::Down => th.fail,
         Up::Off => th.text2,
     };
-    let (dash, round_cap) = match l {
-        Link::Cable => (vec![], false),
-        Link::Lan => (vec![lw * 3.2, lw * 1.6], false),
-        Link::Wifi => (vec![0.01, lw * 2.1], true),
-        Link::Vpn => (vec![lw * 4.5, lw * 1.6, lw * 0.9, lw * 1.6], false),
-    };
+    let (dash, round_cap) = dash(l, lw);
     let c = link_curve(a, b);
     let pieces = if up == Up::Up {
         vec![c]
@@ -297,6 +292,16 @@ pub fn link(
     for (p, dir) in [(a, 1.0), (b, -1.0)] {
         let r = Rect::new(p.0 + dir * pw * 0.3 - pw / 2.0, p.1 - ph / 2.0, pw, ph);
         out.push(round(r, lw * 0.6, Some((color, 1.0)), None));
+    }
+}
+
+/// Dash pattern of a cable by path (DBD §3); true = round caps (the dotted Wi-Fi line).
+pub fn dash(l: Link, lw: f64) -> (Vec<f64>, bool) {
+    match l {
+        Link::Cable => (vec![], false),
+        Link::Lan => (vec![lw * 3.2, lw * 1.6], false),
+        Link::Wifi => (vec![0.01, lw * 2.1], true),
+        Link::Vpn => (vec![lw * 4.5, lw * 1.6, lw * 0.9, lw * 1.6], false),
     }
 }
 

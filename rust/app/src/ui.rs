@@ -828,10 +828,34 @@ pub fn perform(s: Surface, a: Act) {
     }
 }
 
-/// macOS's own About panel: name, icon and version from Info.plist; credits as README §Credits.
+/// The CLI the app runs, as `sidekick version` tells it; a demo shows its own version (the app and
+/// its CLI ship together). Local and quick: `version` reads no config and no network.
+fn about_cli(st: &Store) -> String {
+    if st.demo.is_some() {
+        return format!("CLI {}", st.app_version);
+    }
+    match st
+        .paths
+        .run_cli_with_timeout(&["version"], None, &[], &[0], Some(Duration::from_secs(2)))
+    {
+        Ok(d) => format!(
+            "CLI {}",
+            sidekick_app::workers::cli_version(&d).unwrap_or_else(|| "?".into())
+        ),
+        Err(e) => e,
+    }
+}
+
+/// macOS's own About panel: name, icon and version from Info.plist; the CLI version and the
+/// credits as README §Credits.
 pub fn about(mtm: MainThreadMarker) {
-    UI.with_borrow(|u| u.as_ref().map(|u| u.panel.orderOut(None)));
+    let cli = UI.with_borrow(|u| {
+        let u = u.as_ref()?;
+        u.panel.orderOut(None);
+        Some(about_cli(&u.store))
+    });
     let lines = [
+        cli.unwrap_or_default(),
         t("Made by Bruno + @Air_Buddy"),
         t("Built with Hermes Agent"),
         // README keeps this line in English in both languages; U+00A0 keeps each name on one line

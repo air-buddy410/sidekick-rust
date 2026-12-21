@@ -17,7 +17,8 @@ use objc2_app_kit::{
 use objc2_foundation::{NSDate, NSDateFormatter, NSLocale, NSObject, NSPoint, NSRect, NSSize};
 use sidekick_app::demo::Demo;
 use sidekick_app::model::{
-    JobRecord, Outcome, RunningJob, Status, fmt_dur, fmt_wait, fmt_waited, hm, parse_ts, short_dir,
+    JobRecord, Outcome, Queued, RunningJob, Status, fmt_dur, fmt_wait, fmt_waited, hm, parse_ts,
+    short_dir,
 };
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
@@ -306,7 +307,14 @@ fn layout(u: &mut Ui) {
         let ch = match u.page {
             Page::Overview => overview(&mut cx, &wn.doc, dw, u.w_releasing.as_deref()),
             Page::History => history(&mut cx, &wn.doc, dw, u.filter, u.sel.as_deref()),
-            Page::Board => crate::pages::board(&mut cx, &wn.doc, dw, u.all_done, u.stale),
+            Page::Board => crate::pages::board(
+                &mut cx,
+                &wn.doc,
+                dw,
+                u.all_done,
+                u.stale,
+                u.w_releasing.as_deref(),
+            ),
             Page::Quota => crate::pages::quota(&mut cx, &wn.doc, dw),
             Page::Workers => crate::pages::workers(&mut cx, &wn.doc, dw),
             Page::Tools => crate::screens::tools(&mut cx, &wn.doc, dw, &u.forms.tools),
@@ -758,7 +766,18 @@ fn job_table(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, s: &Status) -> f
     if head {
         cx.hair(doc, x + 12.0, cy, w - 24.0);
         cy += 1.0;
-        cy += queue_table(cx, doc, x, cy, w, s);
+        let title = |n: &str| st.title(Some(n));
+        cy += queue_table(
+            cx,
+            doc,
+            x,
+            cy,
+            w,
+            &s.queue,
+            &title,
+            st.wait_minutes,
+            st.now(),
+        );
     }
     cx.hair(doc, x + 12.0, cy, w - 24.0);
     cy += 1.0;
@@ -786,13 +805,24 @@ fn job_table(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, s: &Status) -> f
     cy - y
 }
 
-/// S18 queue (D-33): oldest first, read only; the panel grows with the list.
-fn queue_table(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, s: &Status) -> f64 {
-    let (th, st) = (cx.th, cx.st);
+/// S18 queue (D-33): oldest first, read only; the panel grows with the list. A worker's board
+/// copy passes the host's waitMinutes and its own time (D-42b).
+#[allow(clippy::too_many_arguments)]
+pub fn queue_table(
+    cx: &mut Cx,
+    doc: &NSView,
+    x: f64,
+    y: f64,
+    w: f64,
+    queue: &[Queued],
+    title: &dyn Fn(&str) -> String,
+    lim: i64,
+    now: i64,
+) -> f64 {
+    let th = cx.th;
     let mut cy = y;
     cx.symbol(doc, "hourglass", 12.0, th.text2, x + 18.0, cy + 10.0);
     let mut lx = x + 40.0;
-    let lim = st.wait_minutes;
     let mut tail = format!("· {}", t("oldest first"));
     if lim > 0 {
         // C-6: the limit comes from queue.waitMinutes; 0 = no sentence about a limit
@@ -800,7 +830,7 @@ fn queue_table(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, s: &Status) ->
     }
     for (txt, f, col) in [
         (t("Waiting for a slot"), font(13.0, Wt::Semibold), th.text),
-        (s.queue.len().to_string(), digits(13.0), th.text2),
+        (queue.len().to_string(), digits(13.0), th.text2),
         (tail, font(12.0, Wt::Regular), th.text2),
     ] {
         let l = cx.label(&txt, &f, col);
@@ -811,7 +841,7 @@ fn queue_table(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, s: &Status) ->
     cy += 36.0;
     cx.hair(doc, x + 12.0, cy, w - 24.0);
     cy += 1.0;
-    if s.queue.is_empty() {
+    if queue.is_empty() {
         put(
             doc,
             &cx.label(&t("No jobs waiting."), &font(13.0, Wt::Regular), th.text2),
@@ -853,12 +883,11 @@ fn queue_table(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, s: &Status) ->
     });
     header(cx, doc, cy, 32.0, &cols, &names, 6);
     cy += 32.0;
-    let now = st.now();
-    for q in &s.queue {
+    for q in queue {
         let since = parse_ts(&q.since);
         let mut pos = c(q.pos.to_string(), digits(13.0), th.text2);
         pos.right = true;
-        let names: Vec<String> = q.workers.iter().map(|w| st.title(Some(w))).collect();
+        let names: Vec<String> = q.workers.iter().map(|w| title(w)).collect();
         let mut wf = c(names.join(", "), font(13.0, Wt::Regular), th.text2);
         wf.middle = true;
         let mut wait = c(
