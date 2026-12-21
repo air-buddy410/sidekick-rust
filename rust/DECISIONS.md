@@ -600,11 +600,33 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   `releases/latest`), release download base and install URL all use the new repo. The app demo's update
   notes/tag URLs point there too. Download link: `https://github.com/air-buddy410/sidekick-rust/releases/latest`
   (README names it the release page; no tag or release is created by this change).
-- **Compat harness deviation**: `rust/tests/compat/cli.sh` stays the unchanged 1.4.5 harness and still asserts
-  the old `air-buddy410/sidekick` URL in two tests ("BSD 10.3 notes ... url built from the version" and "U81
-  one GET to releases/latest"). Running `env -u CODEX_HOME /bin/bash rust/tests/compat/cli.sh` once gave
-  **565 ok / 8 FAIL** (brief expected 566/7; the second URL assertion is the extra delta): the two URL tests
-  plus the six pre-existing AC76 `Theme.swift` tests (the harness reads `rust/app/Sources/Theme.swift`, which
-  the Rust app replaces). `rust/tests/compat/v14.sh` gave **129 ok / 3 FAIL** (pre-existing T97 app-source
-  checks). `rust/spec` and `rust/tests` (outside `tests/compat`) had no old-repo URL to change.
+- **Compat harness deviation (UREPO `air-buddy410/sidekick-rust`)**: `rust/tests/compat/` stays the
+  unchanged 1.4.5 harness. Expected `cli.sh` FAILs are exactly these 8, no others:
+  1. `AC76 web --ok light = Theme.swift` — reads `rust/app/Sources/Theme.swift`, which the Rust app replaces.
+  2. `AC76 web --ok dark = Theme.swift` — same.
+  3. `AC76 web --caution light = Theme.swift` — same.
+  4. `AC76 web --caution dark = Theme.swift` — same.
+  5. `AC76 web --caution-fill light = Theme.swift` — same.
+  6. `AC76 web --caution-fill dark = Theme.swift` — same.
+  7. `BSD 10.3 notes are text, url built from the version, not taken from the answer` (`cli.sh:1396`) —
+     asserts `.url == https://github.com/air-buddy410/sidekick/releases/tag/v1.3.3`, but `update.rs` `UREPO`
+     now builds `https://github.com/air-buddy410/sidekick-rust/releases/tag/v1.3.3`.
+  8. `U81 one GET to releases/latest, nothing downloaded` (`cli.sh:1398`) — asserts the GET goes to
+     `api.github.com/repos/air-buddy410/sidekick/releases/latest`, but `UREPO` now requests
+     `api.github.com/repos/air-buddy410/sidekick-rust/releases/latest`.
+  Q48 (`cli.sh:1427-1428`) is unaffected: it passes the old URL explicitly through `SIDEKICK_UPDATE_API`.
+  **Acceptance**: `env -u CODEX_HOME TZ=UTC /bin/bash rust/tests/compat/cli.sh` = **565 ok / 8 FAIL**, FAIL
+  list exactly the 6 AC76 + 2 URL tests above, no other FAIL (the documented `cli.sh:1460` digest-prefix flake
+  can add 15 AC66..AC67 FAILs on an unlucky run; rerun); `rust/tests/compat/v14.sh` = **129 ok / 3 FAIL**,
+  exactly the 3 pre-existing T97 app-source checks (`T97 app: · auto mark only when jobs[].auto is true
+  (Machines cell)`, `T97 app: · auto mark only when JobRecord.auto is true (History)`, `T97 no other app source
+  prints the mark`) because `rust/app/Sources/*.swift` does not exist. `rust/spec` and `rust/tests` (outside
+  `tests/compat`) had no old-repo URL to change.
+- **AC14 near local midnight (time-sensitive harness fixture, not a product bug)**: the T14 fixtures take
+  `N=$(date +%s)` and stamp done cards within the last two minutes (`t_don` N-60, `oc-done` N-100, `cc-done`
+  N-120; `cli.sh:372,401,421-422`). Both the Rust CLI (`day0()` in `src/main.rs`) and bash 1.4.5
+  (`cli/sidekick:1408`) drop source "done" cards stamped before local midnight ("Done today"). If the harness
+  starts in the first two minutes after local midnight, those stamps fall before `day0` and the kanban /
+  claude / opencode AC14 checks fail; running with `TZ=UTC` while WITA is just past midnight (UTC is still
+  the previous day) passes all AC14 checks. `rust/tests/compat/` stays untouched; no product change.
 
