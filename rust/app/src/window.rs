@@ -20,7 +20,9 @@ use sidekick_app::model::{
 };
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
-use sidekick_app::view::{Filter, Page, matches, shown_job, visible_selection, window_height};
+use sidekick_app::view::{
+    Filter, Page, REFRESH, matches, shown_job, visible_selection, window_height,
+};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
@@ -264,7 +266,7 @@ fn window_header(cx: &mut Cx, bar: &NSView, w: f64, note: Option<&str>) {
         put(bar, &l, x, 13.0, lw, 17.0);
         x -= 12.0;
     }
-    let busy = cx.busy("refresh");
+    let busy = cx.busy(REFRESH);
     let label = t("Refresh");
     let b = cx.button(&label, Act::Refresh, false);
     if let Some(img) = symbol_image("arrow.clockwise", 13.0) {

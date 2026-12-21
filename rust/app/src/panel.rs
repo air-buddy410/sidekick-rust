@@ -14,7 +14,9 @@ use sidekick_app::model::{
 };
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
-use sidekick_app::view::{Dev, Entry, Topo, entries, in_anchor, out_anchor, step};
+use sidekick_app::view::{
+    Dev, Entry, REFRESH, Topo, entries, fix_key, in_anchor, out_anchor, step,
+};
 use sidekick_app::workers::worker_sub;
 
 /// Status item click: open (with a refresh now, as D1) or close the panel.
@@ -323,7 +325,7 @@ fn render(u: &mut Ui) {
 
 /// S3 headline: the fix button right-aligned at `rx`; returns the width it takes.
 pub fn fix_button(cx: &mut Cx, parent: &NSView, rx: f64, y: f64, p: &Problem) -> f64 {
-    let busy = p.args.as_ref().is_some_and(|a| cx.busy(&a.join(" ")));
+    let busy = fix_key(p).is_some_and(|k| cx.busy(&k));
     let b = cx.button(&p.button, Act::Fix(p.clone()), true);
     b.setEnabled(!busy);
     let bw = cx.button_w(&b);
@@ -370,7 +372,7 @@ pub fn problem_block(
         put(parent, &l, x + 12.0, cy, inner, h);
         cy += h + 8.0;
     }
-    let busy = p.args.as_ref().is_some_and(|a| cx.busy(&a.join(" ")));
+    let busy = fix_key(p).is_some_and(|k| cx.busy(&k));
     let b = cx.button(&p.button, Act::Fix(p.clone()), true);
     b.setEnabled(!busy);
     let bw = cx.button_w(&b);
@@ -1006,6 +1008,7 @@ fn menu_jobs(cx: &mut Cx, parent: &NSView, y0: f64, width: f64, s: &Status) -> f
 }
 
 /// A menu item: title left, shortcut (or "1.4.6 available") right; highlighted while focused.
+/// Refresh while one runs: disabled, spinner in place of ⌘R (Return/⌘R still hit the pending gate).
 #[allow(clippy::too_many_arguments)]
 fn menu_row(
     cx: &mut Cx,
@@ -1029,14 +1032,24 @@ fn menu_row(
             26.0,
         );
     }
-    let fg = if focused { th.on_accent } else { th.text };
+    let busy = matches!(a, Act::Refresh) && cx.busy(REFRESH);
+    let fg = match (focused, busy) {
+        (true, _) => th.on_accent,
+        (false, true) => th.text2,
+        (false, false) => th.text,
+    };
     let b = cx.button(title, a, false);
     b.setBordered(false);
     b.setAlignment(NSTextAlignment::Left);
     b.setAttributedTitle(&attributed(title, &font(14.0, Wt::Regular), &color(fg)));
     key_equivalent(&b, key);
     b.setAccessibilityLabel(Some(&ns(ax.unwrap_or(title))));
+    b.setEnabled(!busy);
     put(parent, &b, 16.0, y, width - 32.0, 26.0);
+    if busy {
+        cx.spinner(parent, width - 16.0 - 16.0, y + 5.0);
+        return;
+    }
     let k = cx.label(
         key,
         &font(13.0, Wt::Regular),

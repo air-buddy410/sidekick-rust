@@ -25,12 +25,13 @@ use objc2_foundation::{
     NSRange, NSRect, NSSize, NSString, NSURL,
 };
 use sidekick_app::glyph;
-use sidekick_app::model::{Problem, ProblemKind, hm};
+use sidekick_app::model::{Problem, hm};
 use sidekick_app::store::Store;
 use sidekick_app::strings::{t, tf};
 use sidekick_app::theme::{Tokens, tokens};
 use sidekick_app::view::{
-    Entry, Filter, Page, claim_pending, pick_default, update_alert_text, visible_selection,
+    Entry, Filter, Page, REFRESH, claim_pending, fix_key, pick_default, update_alert_text,
+    visible_selection,
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -416,7 +417,7 @@ pub fn refresh_now() {
     });
     // U134: the button answers for at least 0.6 s, then shows "Checked hh:mm" briefly.
     bg_min(
-        "refresh".into(),
+        REFRESH.into(),
         Store::refresh,
         Some(refresh_done),
         Duration::from_millis(600),
@@ -455,10 +456,10 @@ fn refresh_done() {
 pub fn perform(s: Surface, a: Act) {
     let mtm = mtm();
     match a {
-        Act::Fix(p) => match (p.kind, p.args) {
-            (ProblemKind::Setup, _) => window::open(Some(Page::Setup)),
-            (_, Some(args)) => bg(
-                args.join(" "),
+        Act::Fix(p) => match (fix_key(&p), p.args) {
+            (None, _) => window::open(Some(Page::Setup)),
+            (Some(key), Some(args)) => bg(
+                key,
                 move |st| st.act(&args.iter().map(String::as_str).collect::<Vec<_>>()),
                 None,
             ),

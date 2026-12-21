@@ -1,6 +1,6 @@
 //! What the windows show, without AppKit (wave D3): pages, the S2 keyboard order, the history
 //! filter, the window height and the topology geometry of `App.swift` / `Window.swift` / `Theme.swift`.
-use crate::model::{JobRecord, Outcome, hm};
+use crate::model::{JobRecord, Outcome, Problem, ProblemKind, hm};
 use crate::strings::{t, tf};
 use crate::workers::UpdateInfo;
 use std::collections::BTreeSet;
@@ -150,6 +150,18 @@ pub fn shown_job<'a>(h: &'a [JobRecord], f: Filter, sel: Option<&str>) -> Option
 /// One running action per key: a duplicate leaves the existing claim busy.
 pub fn claim_pending(pending: &mut BTreeSet<String>, key: &str) -> bool {
     pending.insert(key.to_string())
+}
+
+/// Pending key of `Store::refresh` from Refresh, ⌘R or a fix without CLI args: one gate for all.
+pub const REFRESH: &str = "refresh";
+
+/// Pending key a fix runs under (`perform`): its CLI args, else a refresh; Setup only opens a page.
+pub fn fix_key(p: &Problem) -> Option<String> {
+    match (p.kind, &p.args) {
+        (ProblemKind::Setup, _) => None,
+        (_, Some(a)) => Some(a.join(" ")),
+        (_, None) => Some(REFRESH.into()),
+    }
 }
 
 /// D3 update alert: a failed check is never drawn as "latest version".
@@ -433,6 +445,34 @@ mod tests {
         assert_eq!(pending.len(), 2);
         pending.remove("refresh");
         assert!(claim_pending(&mut pending, "refresh"));
+    }
+
+    #[test]
+    fn s2_fix_and_refresh_share_the_refresh_busy_gate() {
+        let p = |kind, args: Option<Vec<String>>| Problem {
+            kind,
+            worker: None,
+            title: String::new(),
+            body: String::new(),
+            button: String::new(),
+            args,
+        };
+        let cli = p(ProblemKind::Cli, None);
+        let ssd = p(
+            ProblemKind::Ssd,
+            Some(vec!["remount".into(), "mini".into()]),
+        );
+        assert_eq!(fix_key(&p(ProblemKind::Setup, None)), None);
+        assert_eq!(fix_key(&cli).as_deref(), Some(REFRESH));
+        assert_eq!(fix_key(&ssd).as_deref(), Some("remount mini"));
+        // menu Refresh / ⌘R running: Refresh row and the arg-less Fix draw busy, a second click is a no-op
+        let mut pending = BTreeSet::new();
+        assert!(claim_pending(&mut pending, REFRESH));
+        assert!(pending.contains(&fix_key(&cli).unwrap()));
+        assert!(!claim_pending(&mut pending, &fix_key(&cli).unwrap()));
+        assert!(!pending.contains(&fix_key(&ssd).unwrap()));
+        pending.remove(REFRESH);
+        assert!(!pending.contains(REFRESH));
     }
 
     #[test]
