@@ -84,6 +84,10 @@ impl Worker {
                 .max_jobs
                 .is_some_and(|m| self.running.unwrap_or(0) >= m)
     }
+    /// Saklar shows intent: an unreachable worker is still switched on.
+    pub fn wanted(&self) -> bool {
+        !(self.switch == "off" && self.reason.as_deref() == Some("manual"))
+    }
     pub fn link(&self) -> Option<Link> {
         match self.path.as_deref()? {
             "cable" => Some(Link::Cable),
@@ -188,6 +192,9 @@ impl Status {
     pub fn is_worker(&self) -> bool {
         self.role.as_deref() == Some("worker")
     }
+    pub fn worker(&self, n: &str) -> Option<&Worker> {
+        self.workers.iter().find(|w| w.name == n)
+    }
     pub fn jobs_on(&self, n: &str) -> usize {
         self.jobs
             .iter()
@@ -203,35 +210,7 @@ impl Status {
     }
 }
 
-/// The config keys the app reads, each on its own like `Store.refresh`: one odd value never hides
-/// the others, and nothing is ever written back.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Config {
-    pub role: Option<String>,
-    /// clamped to 10..300 s; none = 30
-    pub poll_seconds: u64,
-    pub workers: Vec<String>,
-}
-
-impl Config {
-    pub fn parse(d: &[u8]) -> Option<Config> {
-        let v: Value = serde_json::from_slice(d).ok()?;
-        Some(Config {
-            role: v["role"].as_str().map(String::from),
-            poll_seconds: v["pollSeconds"]
-                .as_i64()
-                .map_or(30, |s| s.clamp(10, 300) as u64),
-            workers: v["workers"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|w| w["name"].as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        })
-    }
-}
+pub use crate::config::Config;
 
 /// One merged line pair of state/jobs.jsonl (BSD §3): start + end of a job id.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -240,16 +219,83 @@ pub struct JobRecord {
     pub cmd: String,
     pub dir: String,
     pub machine: Option<String>,
+    pub fallback: bool,
     pub label: Option<String>,
+    pub kind: Option<String>,
+    pub quiet: bool,
     /// Unix seconds
     pub start: i64,
     pub exit: Option<i64>,
     pub duration_ms: Option<i64>,
     /// none = still running
     pub status: Option<String>,
+    /// time in the queue; expired = the workers it waited for
+    pub wait_ms: Option<i64>,
+    pub workers: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Running,
+    Ok,
+    OnHost,
+    Failed,
+    Interrupted,
+    PullFailed,
+    Rejected,
+    Expired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    Start,
+    Done,
+    Failed,
 }
 
 impl JobRecord {
+    /// R20: label, else the first 80 characters of the command (same as `watch`).
+    pub fn name(&self) -> String {
+        self.label
+            .clone()
+            .unwrap_or_else(|| self.cmd.chars().take(80).collect())
+    }
+    /// Same rule as `watch` (R25): rejected is the user's own mistake, shown in the terminal at once.
+    pub fn failed(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(|s| s != "ok" && s != "rejected")
+    }
+    pub fn outcome(&self) -> Outcome {
+        match self.status.as_deref() {
+            None => Outcome::Running,
+            Some("ok") if self.fallback => Outcome::OnHost,
+            Some("ok") => Outcome::Ok,
+            Some("interrupted") => Outcome::Interrupted,
+            Some("pull-failed") => Outcome::PullFailed,
+            Some("rejected") => Outcome::Rejected,
+            Some("expired") => Outcome::Expired,
+            _ => {
+                if self.exit == Some(3) {
+                    Outcome::Rejected
+                } else {
+                    Outcome::Failed
+                }
+            }
+        }
+    }
+    /// Expired counts with the failures (brief K24 B4): it needs action, though it is drawn warn, not fail.
+    pub fn is_problem(&self) -> bool {
+        matches!(
+            self.outcome(),
+            Outcome::Failed
+                | Outcome::Interrupted
+                | Outcome::PullFailed
+                | Outcome::Rejected
+                | Outcome::Expired
+        )
+    }
+
     /// Newest first, at most `keep`. A half-written last line (CLI still appending) is skipped.
     pub fn parse(text: &str, keep: usize) -> Vec<JobRecord> {
         let mut by_id: HashMap<String, JobRecord> = HashMap::new();
@@ -278,8 +324,27 @@ impl JobRecord {
             if let Some(x) = s("machine") {
                 r.machine = Some(x);
             }
+            if let Some(v) = v["fallback"].as_bool() {
+                r.fallback = v;
+            }
             if let Some(x) = s("label") {
                 r.label = Some(x);
+            }
+            if let Some(x) = s("kind") {
+                r.kind = Some(x);
+            }
+            if let Some(v) = v["quiet"].as_bool() {
+                r.quiet = v;
+            }
+            if let Some(v) = v["waitMs"].as_i64() {
+                r.wait_ms = Some(v);
+            }
+            if let Some(a) = v["workers"].as_array() {
+                r.workers = Some(
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect(),
+                );
             }
             if ev == "start" {
                 r.start = ts;
@@ -295,6 +360,45 @@ impl JobRecord {
         let mut out: Vec<JobRecord> = by_id.into_values().collect();
         out.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| a.id.cmp(&b.id)));
         out.truncate(keep);
+        out
+    }
+
+    /// R25 U1 U2 (same rule as `watch`): what to post for events not in `seen` ("<id> s" / "<id> e").
+    /// long 0 = start and finish; N = no start, finish only at N s or more. Failed always; quiet only when failed.
+    pub fn notices<'a>(
+        h: &'a [JobRecord],
+        seen: &std::collections::BTreeSet<String>,
+        long: i64,
+    ) -> Vec<(&'a JobRecord, Notice)> {
+        let mut out = Vec::new();
+        for r in h {
+            if r.status.is_some() {
+                if seen.contains(&format!("{} e", r.id)) {
+                    continue;
+                }
+                if r.failed() {
+                    out.push((r, Notice::Failed));
+                } else if !r.quiet
+                    && r.status.as_deref() == Some("ok")
+                    && (long == 0 || r.duration_ms.unwrap_or(0) / 1000 >= long)
+                {
+                    out.push((r, Notice::Done));
+                }
+            } else if !seen.contains(&format!("{} s", r.id)) && long == 0 && !r.quiet {
+                out.push((r, Notice::Start));
+            }
+        }
+        out
+    }
+
+    pub fn events(h: &[JobRecord]) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for r in h {
+            out.insert(format!("{} s", r.id));
+            if r.status.is_some() {
+                out.insert(format!("{} e", r.id));
+            }
+        }
         out
     }
 }
@@ -347,6 +451,7 @@ pub fn parse_ts(s: &str) -> Option<i64> {
 pub struct Paths {
     pub home: PathBuf,
     config: PathBuf,
+    user_home: PathBuf,
     /// the CLI the app runs; none = not found
     pub cli: Option<PathBuf>,
 }
@@ -368,6 +473,7 @@ impl Paths {
         Paths {
             home,
             config,
+            user_home: user_home.to_path_buf(),
             cli: cli_path(user_home, resources),
         }
     }
@@ -391,6 +497,30 @@ impl Paths {
     }
     pub fn watch_pid(&self) -> PathBuf {
         self.home.join("state/watch/pid")
+    }
+    pub fn user_home(&self) -> &Path {
+        &self.user_home
+    }
+    pub fn log(&self, id: &str) -> PathBuf {
+        self.home.join("state/logs").join(format!("{id}.log"))
+    }
+    pub fn health_file(&self, name: &str) -> PathBuf {
+        self.home.join("state/health").join(format!("{name}.json"))
+    }
+    pub fn quota_file(&self) -> PathBuf {
+        self.home.join("state/quota.json")
+    }
+    pub fn update_file(&self) -> PathBuf {
+        self.home.join("state/update.json")
+    }
+    pub fn sync_file(&self) -> PathBuf {
+        self.home.join("state/update/sync.json")
+    }
+    pub fn update_run_log(&self) -> PathBuf {
+        self.home.join("state/update/app-run.log")
+    }
+    pub fn nine_router_db(&self) -> PathBuf {
+        self.user_home.join(".9router/db/data.sqlite")
     }
 
     /// Runs the CLI. `input` goes to stdin, `env` is added to the app's environment, `ok` = exit
@@ -513,13 +643,37 @@ pub enum ProblemKind {
     Port,
 }
 
-/// The one problem worth showing first (DBD §5); its fix button comes with the full S2 (D2).
+impl ProblemKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            ProblemKind::Setup => "setup",
+            ProblemKind::Cli => "cli",
+            ProblemKind::Unreachable => "unreachable",
+            ProblemKind::Ssd => "ssd",
+            ProblemKind::Port => "port",
+        }
+    }
+}
+
+/// The one problem worth showing first (DBD §5), with the single action that fixes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Problem {
     pub kind: ProblemKind,
     pub worker: Option<String>,
     pub title: String,
     pub body: String,
+    pub button: String,
+    pub args: Option<Vec<String>>,
+}
+
+impl Problem {
+    pub fn key(&self) -> String {
+        format!(
+            "{}-{}",
+            self.kind.key(),
+            self.worker.as_deref().unwrap_or("")
+        )
+    }
 }
 
 /// What the menu bar and the panel show, from the last refresh.
@@ -575,86 +729,120 @@ impl Snapshot {
     }
 
     pub fn problems(&self) -> Vec<Problem> {
-        let p = |kind, worker: Option<&str>, title: String, body: String| Problem {
-            kind,
-            worker: worker.map(String::from),
-            title,
-            body,
-        };
-        if !self.has_config {
-            return vec![p(
-                ProblemKind::Setup,
-                None,
-                t("Sidekick is not set up yet"),
-                t("Answer a few questions so Sidekick knows your workers and data folder."),
-            )];
-        }
-        let mut out = Vec::new();
-        if let Some(e) = &self.cli_error {
-            out.push(p(
-                ProblemKind::Cli,
-                None,
-                t("The sidekick CLI is not answering"),
-                e.clone(),
-            ));
-        }
-        let Some(s) = &self.status else { return out };
-        let others = s.workers.iter().any(|w| w.up() == Up::Up);
-        // locked has its own line in the Overview list (T51)
-        for w in s
-            .workers
-            .iter()
-            .filter(|w| w.up() == Up::Down && !w.locked())
-        {
-            let body = if others {
-                t("New jobs go to the other workers.")
-            } else {
-                t("New jobs run on this Mac.")
-            };
-            out.push(p(
-                ProblemKind::Unreachable,
-                Some(&w.name),
-                tf("%@ unreachable", &[&w.title()]),
-                body,
-            ));
-        }
-        // K32 U108: run uses rsync over vpn, no mount
-        for w in s.workers.iter().filter(|w| {
-            w.up() == Up::Up && w.ssd == Some(false) && w.path.as_deref() != Some("vpn")
-        }) {
-            out.push(p(
-                ProblemKind::Ssd,
-                Some(&w.name),
-                t("Shared SSD disconnected"),
-                tf(
-                    "%@ cannot open files on the shared drive until it is back.",
-                    &[&w.title()],
-                ),
-            ));
-        }
-        for w in s.workers.iter().filter(|w| w.up() == Up::Up) {
-            for (port, _) in w
-                .ports
-                .iter()
-                .flatten()
-                .filter(|(_, ok)| **ok == Some(false))
-            {
-                out.push(p(
-                    ProblemKind::Port,
-                    Some(&w.name),
-                    tf("Model proxy down on %@", &[&w.title()]),
-                    tf(
-                        "Port %@ is not forwarded, so jobs there cannot reach the proxy on the host.",
-                        &[port],
-                    ),
-                ));
-            }
-        }
-        out
+        compute_problems(
+            self.has_config,
+            false,
+            self.cli_error.as_deref(),
+            self.status.as_ref(),
+        )
     }
     pub fn top(&self) -> Option<Problem> {
         self.problems().into_iter().next()
     }
+}
+
+/// The ordered problem list shared by `Snapshot` (D1) and `Store` (D2).
+pub fn compute_problems(
+    has_config: bool,
+    demo: bool,
+    cli_error: Option<&str>,
+    status: Option<&Status>,
+) -> Vec<Problem> {
+    let p = |kind,
+             worker: Option<&str>,
+             title: String,
+             body: String,
+             button: &str,
+             args: Option<Vec<String>>| Problem {
+        kind,
+        worker: worker.map(String::from),
+        title,
+        body,
+        button: button.to_string(),
+        args,
+    };
+    if !demo && !has_config {
+        return vec![p(
+            ProblemKind::Setup,
+            None,
+            t("Sidekick is not set up yet"),
+            t("Answer a few questions so Sidekick knows your workers and data folder."),
+            &t("Set up Sidekick"),
+            None,
+        )];
+    }
+    let mut out = Vec::new();
+    if let Some(e) = cli_error {
+        out.push(p(
+            ProblemKind::Cli,
+            None,
+            t("The sidekick CLI is not answering"),
+            e.to_string(),
+            &t("Refresh"),
+            None,
+        ));
+    }
+    let Some(s) = status else { return out };
+    let others = s.workers.iter().any(|w| w.up() == Up::Up);
+    // locked has its own line in the Overview list (T51)
+    for w in s
+        .workers
+        .iter()
+        .filter(|w| w.up() == Up::Down && !w.locked())
+    {
+        let body = if others {
+            t("New jobs go to the other workers.")
+        } else {
+            t("New jobs run on this Mac.")
+        };
+        out.push(p(
+            ProblemKind::Unreachable,
+            Some(&w.name),
+            tf("%@ unreachable", &[&w.title()]),
+            body,
+            &t("Try again"),
+            Some(vec!["check".into(), w.name.clone()]),
+        ));
+    }
+    // K32 U108: run uses rsync over vpn, no mount
+    for w in s
+        .workers
+        .iter()
+        .filter(|w| w.up() == Up::Up && w.ssd == Some(false) && w.path.as_deref() != Some("vpn"))
+    {
+        out.push(p(
+            ProblemKind::Ssd,
+            Some(&w.name),
+            t("Shared SSD disconnected"),
+            tf(
+                "%@ cannot open files on the shared drive until it is back.",
+                &[&w.title()],
+            ),
+            &t("Reconnect SSD"),
+            Some(vec!["remount".into(), w.name.clone()]),
+        ));
+    }
+    for w in s.workers.iter().filter(|w| w.up() == Up::Up) {
+        for (port, _) in w
+            .ports
+            .iter()
+            .flatten()
+            .filter(|(_, ok)| **ok == Some(false))
+        {
+            out.push(p(
+                ProblemKind::Port,
+                Some(&w.name),
+                tf("Model proxy down on %@", &[&w.title()]),
+                tf(
+                    "Port %@ is not forwarded, so jobs there cannot reach the proxy on the host.",
+                    &[port],
+                ),
+                &t("Refresh"),
+                None,
+            ));
+        }
+    }
+    out
 }
 
 impl Default for Snapshot {
@@ -724,6 +912,302 @@ pub fn short_dir(p: &str, root: Option<&str>) -> String {
         return parts[2..].join("/");
     }
     p.to_string()
+}
+
+/// 3 significant digits, at most 1 decimal (`12.4 GB` · `318 GB` · `1.2 TB`), decimal units like Finder.
+pub fn bytes_parts(b: Option<i64>) -> Option<(String, String)> {
+    let b = b?;
+    let mut v = b as f64;
+    let mut i = 0usize;
+    let units = ["B", "kB", "MB", "GB", "TB", "PB"];
+    while v >= 999.5 && i < units.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    let digits = usize::from(v < 99.95);
+    let mut s = format!("{v:.digits$}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if crate::strings::lang() == "id" {
+        s = s.replace('.', ",");
+    }
+    Some((s, units[i].to_string()))
+}
+
+pub fn fmt_bytes(b: Option<i64>) -> Option<String> {
+    bytes_parts(b).map(|(n, u)| format!("{n} {u}"))
+}
+
+/// "3 h 10 min" / "24 min": waiting time on decide cards.
+pub fn fmt_wait(sec: i64) -> String {
+    let m = (sec.max(0)) / 60;
+    let h = m / 60;
+    if h == 0 {
+        return tf("%lld min", &[&m]);
+    }
+    if m % 60 == 0 {
+        tf("%lld h", &[&h])
+    } else {
+        tf("%lld h %lld min", &[&h, &(m % 60)])
+    }
+}
+
+/// Time in the queue, whole minutes (brief C-6: "60 min", not "1 h"); the limit is at most 1440.
+pub fn fmt_waited(ms: Option<i64>) -> String {
+    tf("%lld min", &[&(ms.unwrap_or(0) / 60_000)])
+}
+
+/// EN "1.24M" "610K", ID "1,24 jt" "610 rb" (3 significant digits).
+pub fn fmt_tokens(n: Option<i64>) -> String {
+    let n = n.unwrap_or(0);
+    let a = (n as f64).abs();
+    let (div, idx) = if a >= 1e12 {
+        (1e12, 4)
+    } else if a >= 1e9 {
+        (1e9, 3)
+    } else if a >= 1e6 {
+        (1e6, 2)
+    } else if a >= 1e3 {
+        (1e3, 1)
+    } else {
+        (1.0, 0)
+    };
+    let scaled = a / div;
+    let digits = if scaled < 10.0 {
+        2
+    } else if scaled < 100.0 {
+        1
+    } else {
+        0
+    };
+    let mut s = format!("{scaled:.digits$}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    let id = crate::strings::lang() == "id";
+    if id {
+        s = s.replace('.', ",");
+    }
+    let units = if id {
+        ["", " rb", " jt", " M", " T"]
+    } else {
+        ["", "K", "M", "B", "T"]
+    };
+    format!("{}{}{}", if n < 0 { "-" } else { "" }, s, units[idx])
+}
+
+/// "9 days": waiting time on stale cards, at least 1.
+pub fn fmt_days(sec: i64) -> String {
+    let d = (sec / 86400).max(1);
+    if d == 1 {
+        t("1 day")
+    } else {
+        tf("%lld days", &[&d])
+    }
+}
+
+/// EN "a, b and c", ID "a, b, dan c" (PUEBI comma before dan).
+pub fn and_list<S: AsRef<str>>(l: &[S]) -> String {
+    if l.len() <= 1 {
+        return l
+            .first()
+            .map(|s| s.as_ref().to_string())
+            .unwrap_or_default();
+    }
+    let sep = if l.len() > 2 {
+        let s = t("list.and3");
+        if s == "list.and3" {
+            " and ".to_string()
+        } else {
+            s
+        }
+    } else {
+        t(" and ")
+    };
+    let head: Vec<&str> = l[..l.len() - 1].iter().map(AsRef::as_ref).collect();
+    format!("{}{}{}", head.join(", "), sep, l[l.len() - 1].as_ref())
+}
+
+/// "2 of 2 jobs · full · 3 waiting" → "2 of 2 jobs · full\n3 waiting": the break replaces the last " · ".
+pub fn wrap_at_last_dot(s: &str) -> String {
+    match s.rfind(" · ") {
+        Some(i) => format!("{}\n{}", &s[..i], &s[i + 4..]),
+        None => s.to_string(),
+    }
+}
+
+/// Unix seconds to ISO-8601 UTC (`2026-12-21T02:39:25Z`).
+pub fn iso(ts: i64) -> String {
+    let days = ts.div_euclid(86400);
+    let secs = ts.rem_euclid(86400);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+fn local_tm(ts: i64) -> libc::tm {
+    // SAFETY: a zeroed `tm` is a valid out-parameter for localtime_r.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let t = ts as libc::time_t;
+    // SAFETY: localtime_r writes into our tm and reads only `t`.
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    tm
+}
+
+/// Local wall clock "14:32" (24-hour; Swift's `hm` follows the user's short time style).
+pub fn hm(ts: i64) -> String {
+    let tm = local_tm(ts);
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+/// Local (year, month 0-11, day) for same-day checks.
+pub fn local_ymd(ts: i64) -> (i32, i32, i32) {
+    let tm = local_tm(ts);
+    (tm.tm_year + 1900, tm.tm_mon, tm.tm_mday)
+}
+
+/// "Sat 5 Dec" in local time, English or Indonesian abbreviations.
+pub fn day_month(ts: i64) -> String {
+    let tm = local_tm(ts);
+    let id = crate::strings::lang() == "id";
+    let wd = if id {
+        ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"]
+    } else {
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    };
+    let mo = if id {
+        [
+            "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+        ]
+    } else {
+        [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ]
+    };
+    let w = wd.get(tm.tm_wday as usize).copied().unwrap_or("");
+    let m = mo.get(tm.tm_mon as usize).copied().unwrap_or("");
+    format!("{w} {} {m}", tm.tm_mday)
+}
+
+/// `[32m` style SGR colour codes removed, like Swift's regex.
+fn strip_ansi(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == 0x1b && b.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while b
+                .get(j)
+                .is_some_and(|c| c.is_ascii_digit() || *c == b';' || *c == b'?')
+            {
+                j += 1;
+            }
+            if b.get(j).is_some_and(u8::is_ascii_alphabetic) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Last `n` lines of a log without reading the whole file: only the final 16 kB (R22).
+pub fn tail(path: &Path, n: usize) -> Vec<String> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let end = f.seek(SeekFrom::End(0)).unwrap_or(0);
+    let from = end.saturating_sub(16_384);
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = strip_ansi(&String::from_utf8_lossy(&buf));
+    let mut lines: Vec<String> = text
+        .split(['\n', '\r'])
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    if from > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if lines.len() > n {
+        lines.split_off(lines.len() - n)
+    } else {
+        lines
+    }
+}
+
+pub mod serde_ts {
+    use super::{Value, parse_ts};
+    use serde::Deserialize;
+
+    pub fn opt<'de, D>(d: D) -> Result<Option<i64>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let v = Option::<Value>::deserialize(d)?;
+        match v {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => parse_ts(&s)
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom(format!("bad timestamp: {s}"))),
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .map(Some)
+                .ok_or_else(|| serde::de::Error::custom("bad timestamp number")),
+            _ => Err(serde::de::Error::custom("bad timestamp")),
+        }
+    }
+
+    pub fn req<'de, D>(d: D) -> Result<i64, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let v = Value::deserialize(d)?;
+        match v {
+            Value::String(s) => {
+                parse_ts(&s).ok_or_else(|| serde::de::Error::custom(format!("bad timestamp: {s}")))
+            }
+            Value::Number(n) => n
+                .as_i64()
+                .ok_or_else(|| serde::de::Error::custom("bad timestamp number")),
+            _ => Err(serde::de::Error::custom("bad timestamp")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -862,11 +1346,15 @@ mod tests {
         assert_eq!(c(r#"{"pollSeconds":15}"#).poll_seconds, 15);
         assert_eq!(c(r#"{}"#).poll_seconds, 30);
         let odd = c(r#"{"pollSeconds":"x","role":"worker","workers":[{"name":"mb"},{"lan":"x"}]}"#);
+        assert_eq!((odd.poll_seconds, odd.role.as_str()), (30, "worker"));
         assert_eq!(
-            (odd.poll_seconds, odd.role.as_deref()),
-            (30, Some("worker"))
+            odd.workers
+                .unwrap()
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mb"]
         );
-        assert_eq!(odd.workers, ["mb"]);
         assert!(Config::parse(b"{").is_none());
     }
 
@@ -962,8 +1450,16 @@ mod tests {
         assert!(sn.has_config);
         assert_eq!(sn.poll_seconds(), 12);
         let c = sn.config.as_ref().unwrap();
-        assert_eq!(c.role.as_deref(), Some("worker"));
-        assert_eq!(c.workers, ["mb"]);
+        assert_eq!(c.role, "worker");
+        assert_eq!(
+            c.workers
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>(),
+            ["mb"]
+        );
         let def = Paths::new(Some(home.clone().into()), None, none, none);
         assert_eq!(def.config(), home.join("config.json"));
         let empty = Paths::new(Some(home.clone().into()), Some("".into()), none, none);
@@ -1014,5 +1510,211 @@ mod tests {
         assert!(sn.status.is_some() && sn.cli_error.is_some() && sn.poll_seconds() == 12);
         assert_eq!(sn.checked_at, Some(7));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_record_outcomes_and_extras_follow_selfcheck() {
+        let l = concat!(
+            r#"{"id":"a","event":"start","ts":"2026-11-27T13:00:00+08:00","cmd":"make","dir":"/w","machine":"macbook","fallback":false}"#,
+            "\n",
+            r#"{"id":"b","event":"start","ts":"2026-11-27T13:05:00+08:00","cmd":"x","dir":"/w","machine":"host","fallback":true}"#,
+            "\n",
+            r#"{"id":"a","event":"end","ts":"2026-11-27T13:01:00+08:00","exit":1,"durationMs":60000,"status":"failed"}"#,
+            "\n",
+            r#"{"id":"b","event":"end","ts":"2026-11-27T13:06:00+08:00","exit":0,"durationMs":1000,"status":"ok"}"#,
+            "\n",
+            r#"{"id":"c","event":"end","ts":"2026-11-27T13:10:00+08:00","cmd":"y","machine":null,"exit":3,"durationMs":0,"status":"rejected"}"#,
+            "\n",
+            r#"{"id":"d","event":"start","ts":"2026-11-27T13:20:00+08:00","cmd":"z"}"#,
+            "\n",
+            r#"{"id":"e","event":"sta"#
+        );
+        let r = JobRecord::parse(l, 200);
+        assert_eq!(
+            r.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
+            ["d", "c", "b", "a"]
+        );
+        assert_eq!(
+            r.iter().map(JobRecord::outcome).collect::<Vec<_>>(),
+            [
+                Outcome::Running,
+                Outcome::Rejected,
+                Outcome::OnHost,
+                Outcome::Failed
+            ]
+        );
+        assert_eq!(
+            (r[3].cmd.as_str(), r[3].duration_ms, r[3].machine.as_deref()),
+            ("make", Some(60000), Some("macbook"))
+        );
+        assert_eq!(JobRecord::parse(l, 2).len(), 2);
+        assert_eq!(r[0].name(), "z");
+
+        // T17: label/kind/quiet
+        let lj = JobRecord::parse(
+            r#"{"id":"q","event":"start","ts":"2026-11-27T13:00:00+08:00","cmd":"c","label":"render promo","kind":"external","quiet":true}"#,
+            1,
+        );
+        assert_eq!(
+            (
+                lj[0].label.as_deref(),
+                lj[0].kind.as_deref(),
+                lj[0].quiet,
+                lj[0].name().as_str()
+            ),
+            (Some("render promo"), Some("external"), true, "render promo")
+        );
+        assert!(!lj[0].failed());
+
+        // T57: expired with waitMs and workers; exit 3 without status maps to rejected
+        let ex = JobRecord::parse(
+            r#"{"id":"x","event":"end","ts":"2026-12-02T12:47:00+08:00","cmd":"ffmpeg","machine":null,"exit":null,"durationMs":0,"status":"expired","waitMs":3600000,"workers":["a"]}"#,
+            1,
+        );
+        assert_eq!(ex[0].outcome(), Outcome::Expired);
+        assert!(ex[0].is_problem() && ex[0].failed());
+        assert_eq!(
+            (ex[0].wait_ms, ex[0].workers.clone()),
+            (Some(3_600_000), Some(vec!["a".into()]))
+        );
+        let e3 = JobRecord {
+            id: "e".into(),
+            status: Some("failed".into()),
+            exit: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(e3.outcome(), Outcome::Rejected);
+
+        // notices and events (R25) including quiet and long job rules
+        let rec = |id: &str, st: Option<&str>, sec: i64, q: bool| JobRecord {
+            id: id.into(),
+            exit: Some(if st == Some("ok") { 0 } else { 1 }),
+            duration_ms: st.map(|_| sec * 1000),
+            status: st.map(String::from),
+            quiet: q,
+            ..Default::default()
+        };
+        let h = vec![
+            rec("run", None, 0, false),
+            rec("fast", Some("ok"), 3, false),
+            rec("long", Some("ok"), 90, false),
+            rec("qok", Some("ok"), 90, true),
+            rec("qbad", Some("failed"), 2, true),
+            rec("rej", Some("rejected"), 0, false),
+        ];
+        let ids = |long: i64, seen: std::collections::BTreeSet<String>| -> Vec<String> {
+            JobRecord::notices(&h, &seen, long)
+                .into_iter()
+                .map(|(r, n)| {
+                    format!(
+                        "{}:{}",
+                        r.id,
+                        match n {
+                            Notice::Start => "start",
+                            Notice::Done => "done",
+                            Notice::Failed => "failed",
+                        }
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            ids(0, Default::default()),
+            ["run:start", "fast:done", "long:done", "qbad:failed"]
+        );
+        assert_eq!(ids(60, Default::default()), ["long:done", "qbad:failed"]);
+        let mut seen_set = std::collections::BTreeSet::new();
+        seen_set.insert("long s".to_string());
+        seen_set.insert("fast s".to_string());
+        seen_set.insert("fast e".to_string());
+        assert_eq!(ids(0, seen_set), ["run:start", "long:done", "qbad:failed"]);
+        assert!(JobRecord::notices(&h, &JobRecord::events(&h), 0).is_empty());
+    }
+
+    #[test]
+    fn fmt_bytes_tokens_iso_and_wrapping() {
+        let cases: [(i64, &str); 6] = [
+            (12_440_000_000, "12.4 GB"),
+            (318_200_000_000, "318 GB"),
+            (1_210_000_000_000, "1.2 TB"),
+            (999_700_000_000, "1 TB"),
+            (99_970_000_000, "100 GB"),
+            (5, "5 B"),
+        ];
+        for (v, s) in cases {
+            assert_eq!(fmt_bytes(Some(v)).unwrap(), s, "{v}");
+        }
+        assert_eq!(fmt_bytes(None), None);
+        assert_eq!(fmt_tokens(Some(0)), "0");
+        assert!(fmt_tokens(Some(1_240_000)).starts_with('1'));
+        assert!(fmt_tokens(Some(610_000)).starts_with("610"));
+        assert_eq!(fmt_days(9 * 86400 + 5), "9 days");
+        assert_eq!(fmt_days(10), "1 day");
+        assert_eq!(fmt_wait(24 * 60), "24 min");
+        assert_eq!(fmt_wait(3 * 3600 + 10 * 60), "3 h 10 min");
+        assert_eq!(fmt_waited(Some(3_600_000)), "60 min");
+        assert_eq!(
+            wrap_at_last_dot("2 of 2 jobs · full · 3 waiting"),
+            "2 of 2 jobs · full\n3 waiting"
+        );
+        assert_eq!(wrap_at_last_dot("No jobs"), "No jobs");
+        assert_eq!(and_list(&["a"]), "a");
+        assert_eq!(and_list(&["a", "b"]), "a and b");
+        assert_eq!(and_list(&["a", "b", "c"]), "a, b and c");
+        assert_eq!(
+            iso(parse_ts("2026-12-21T02:39:25Z").unwrap()),
+            "2026-12-21T02:39:25Z"
+        );
+        assert_eq!(iso(0), "1970-01-01T00:00:00Z");
+        assert_eq!(hm(0).len(), 5);
+        assert!(hm(0).contains(':'));
+    }
+
+    #[test]
+    fn tail_reads_the_last_16k_strips_ansi_and_skips_empty_lines() {
+        let dir = std::env::temp_dir().join(format!("sk-app-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lf = dir.join("job.log");
+        let mut text: String = (1..=20000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str("\nx\ry\n");
+        std::fs::write(&lf, text).unwrap();
+        assert_eq!(
+            tail(&lf, 5),
+            ["line 19998", "line 19999", "line 20000", "x", "y"]
+        );
+        std::fs::write(&lf, "a\n\n\u{1b}[32mb\u{1b}[0m").unwrap();
+        assert_eq!(tail(&lf, 5), ["a", "b"]);
+        assert!(tail(&dir.join("none"), 5).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_status_decodes_since_label_and_metrics() {
+        let ws = Status::parse(
+            br#"{"ts":"2026-11-29T13:00:00+08:00","role":"worker","cpuPct":12,"memFreeBytes":5,"diskFreeBytes":6,"ssd":true,"ports":{},
+             "jobs":[{"id":"j","label":"render promo","cmd":"npx x","since":"2026-11-29T12:57:00+08:00"},{"cmd":"make","elapsed":"1-01:02:03"}]}"#,
+        )
+        .unwrap();
+        assert!(ws.is_worker() && ws.workers.is_empty());
+        assert_eq!(ws.host.as_ref().unwrap().ssd, Some(true));
+        assert_eq!(ws.jobs[0].label.as_deref(), Some("render promo"));
+        let ts = parse_ts(&ws.ts).unwrap();
+        assert_eq!(
+            ws.jobs[0].start(Some(ts)),
+            parse_ts("2026-11-29T12:57:00+08:00")
+        );
+        assert_eq!(ws.jobs[1].start(Some(ts)), Some(ts - 90123));
+        assert_eq!(etime_seconds("05:07"), 307);
+        let s = Status::parse(MIXED.as_bytes()).unwrap();
+        assert!(s.worker("a").is_some() && s.worker("missing").is_none());
+        assert!(s.worker("a").unwrap().wanted());
+        let off = Status::parse(
+            br#"{"ts":"2026-11-29T13:00:00+08:00","jobs":[],"workers":[{"name":"x","switch":"off","reason":"manual"}]}"#,
+        )
+        .unwrap();
+        assert!(!off.workers[0].wanted());
     }
 }

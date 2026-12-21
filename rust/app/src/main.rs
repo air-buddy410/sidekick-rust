@@ -71,7 +71,10 @@ fn selftest(catalog: &std::path::Path) {
     assert!(w.is_worker() && w.host.is_some());
     let c = Config::parse(br#"{"role":"host","pollSeconds":5,"workers":[{"name":"mb"}]}"#)
         .expect("config");
-    assert_eq!((c.poll_seconds, c.workers.len()), (10, 1));
+    assert_eq!(
+        (c.poll_seconds, c.workers.as_ref().map_or(0, Vec::len)),
+        (10, 1)
+    );
     assert_eq!(Catalog::load(catalog, "en").tf("Quit", &[]), "Quit");
     assert_eq!(
         Catalog::load(catalog, "id").tf("Quit", &[]),

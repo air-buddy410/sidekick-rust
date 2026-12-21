@@ -1,0 +1,1953 @@
+//! Store (Model.swift/Board.swift/Quota.swift/Workers.swift/Update.swift): state and operations
+//! without AppKit. The UI polls `refresh()` and calls the action methods; nothing here draws.
+use crate::board::{Board, Note, Tone, Usage, action_note};
+use crate::config::{Config, WorkerOpts};
+use crate::demo::Demo;
+use crate::model::{
+    Problem, Snapshot, Status, Up, Worker, and_list, compute_problems, fmt_dur, fmt_waited, hm,
+    parse_ts, tail,
+};
+use crate::quota::{
+    QState, Quota, quota_problems as quota_problem_count, source_title, window_adj,
+};
+use crate::strings::{t, tf};
+use crate::workers::{
+    Awake, Doctor, HCardState, Health, SSHResult, SyncFile, SyncW, ToolsReport, UpdateInfo,
+    WorkerStats, app_version, awake_holds, look_count, stage_text,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// Persistent-in-memory part of `Store.notify()`: what was already announced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyState {
+    pub seen_events: Option<BTreeSet<String>>,
+    pub notified: BTreeSet<String>,
+    pub first_seen: BTreeMap<String, i64>,
+}
+
+/// R9 / AC5: one notification when a problem appears, not one per poll; jobs follow R25 (R27).
+/// A worker posts nothing (U11). Pure: returns the notifications to send and the next state.
+pub fn notifications(
+    prev: &NotifyState,
+    role: Option<&str>,
+    problems: &[Problem],
+    history: &[crate::model::JobRecord],
+    long_job_seconds: i64,
+    title_of: &dyn Fn(Option<&str>) -> String,
+) -> (Vec<Notification>, NotifyState) {
+    if role == Some("worker") {
+        return (Vec::new(), prev.clone());
+    }
+    let mut next = prev.clone();
+    let mut out = Vec::new();
+    let keys: BTreeSet<String> = problems.iter().map(Problem::key).collect();
+    for p in problems {
+        let key = p.key();
+        if !prev.notified.contains(&key) {
+            out.push(Notification {
+                id: key,
+                title: p.title.clone(),
+                body: p.body.clone(),
+            });
+        }
+    }
+    next.notified = keys.clone();
+    next.first_seen.retain(|k, _| keys.contains(k));
+    if let Some(seen) = &prev.seen_events {
+        for (r, n) in crate::model::JobRecord::notices(history, seen, long_job_seconds) {
+            let m = title_of(r.machine.as_deref());
+            let d = r.duration_ms.map(|ms| fmt_dur(ms / 1000));
+            let note = match n {
+                crate::model::Notice::Start => Notification {
+                    id: format!("{} s", r.id),
+                    title: tf("Job started: %@", &[&r.name()]),
+                    body: m,
+                },
+                crate::model::Notice::Done => Notification {
+                    id: format!("{} e", r.id),
+                    title: tf("Job finished: %@", &[&r.name()]),
+                    body: [Some(m), d]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                },
+                crate::model::Notice::Failed if r.outcome() == crate::model::Outcome::Expired => {
+                    Notification {
+                        id: format!("{} e", r.id),
+                        title: tf("Job expired: %@", &[&r.name()]),
+                        body: tf("Not run: waited %@", &[&fmt_waited(r.wait_ms)]),
+                    }
+                }
+                crate::model::Notice::Failed => Notification {
+                    id: format!("{} e", r.id),
+                    title: tf("Job failed: %@", &[&r.name()]),
+                    body: [Some(m), r.exit.map(|e| tf("Exit %lld", &[&e])), d]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                },
+            };
+            out.push(note);
+        }
+    }
+    next.seen_events = Some(crate::model::JobRecord::events(history));
+    (out, next)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookAt {
+    pub sym: String,
+    pub title: String,
+    pub hint: String,
+}
+
+#[derive(Debug)]
+pub struct Store {
+    pub paths: crate::model::Paths,
+    pub demo: Option<String>,
+    pub fixed_now: Option<i64>,
+    pub app_version: String,
+    pub status: Option<Status>,
+    pub cli_error: Option<String>,
+    pub action_error: Option<String>,
+    pub checked_at: Option<i64>,
+    pub history: Vec<crate::model::JobRecord>,
+    pub pending: BTreeSet<String>,
+    pub poll_seconds: u64,
+    pub role: Option<String>,
+    pub ssh_results: BTreeMap<String, SSHResult>,
+    pub ssh_testing: BTreeSet<String>,
+    pub long_job_seconds: i64,
+    pub wait_minutes: i64,
+    pub clean_gb: i64,
+    pub board: Option<Board>,
+    pub board_error: Option<String>,
+    pub report_running: bool,
+    pub board_note: Option<Note>,
+    pub quota: Option<Quota>,
+    pub quota_reading: bool,
+    pub quota_error: Option<String>,
+    pub quota_auto: bool,
+    pub quota_minutes: i64,
+    pub quota_low: i64,
+    pub caffeinate: BTreeSet<String>,
+    /// D3/app sets this true to hold real `/usr/bin/caffeinate` processes; tests keep it false.
+    pub manage_awake: bool,
+    caffeinate_procs: BTreeMap<String, Child>,
+    pub health: BTreeMap<String, Health>,
+    pub stats: Option<WorkerStats>,
+    pub keep_awake: bool,
+    pub awake: Option<Awake>,
+    pub update: Option<UpdateInfo>,
+    pub update_checking: bool,
+    pub update_stage: Option<String>,
+    pub update_note: Option<Note>,
+    pub update_auto: bool,
+    pub show_update: bool,
+    pub sync: BTreeMap<String, SyncW>,
+    pub seen_failures_at: i64,
+    pub last_link: BTreeMap<String, crate::model::Link>,
+    pub notify_state: NotifyState,
+    pub outgoing: Vec<Notification>,
+    pub config: Option<Config>,
+    pub has_config: bool,
+    pub last_update_tried_at: i64,
+    pub quota_at: i64,
+    pub last_announcement: Option<String>,
+    pub demo_keychain_allowed: bool,
+    pub demo_acted: BTreeSet<String>,
+    pub demo_update_kind: String,
+    pub demo_quota_off: bool,
+    pub demo_synced: BTreeSet<String>,
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+impl Store {
+    pub fn new(paths: crate::model::Paths) -> Store {
+        Store {
+            paths,
+            demo: None,
+            fixed_now: None,
+            app_version: app_version(),
+            status: None,
+            cli_error: None,
+            action_error: None,
+            checked_at: None,
+            history: Vec::new(),
+            pending: BTreeSet::new(),
+            poll_seconds: 30,
+            role: None,
+            ssh_results: BTreeMap::new(),
+            ssh_testing: BTreeSet::new(),
+            long_job_seconds: 60,
+            wait_minutes: 60,
+            clean_gb: 20,
+            board: None,
+            board_error: None,
+            report_running: true,
+            board_note: None,
+            quota: None,
+            quota_reading: false,
+            quota_error: None,
+            quota_auto: true,
+            quota_minutes: 5,
+            quota_low: 10,
+            caffeinate: BTreeSet::new(),
+            manage_awake: true,
+            caffeinate_procs: BTreeMap::new(),
+            health: BTreeMap::new(),
+            stats: None,
+            keep_awake: false,
+            awake: None,
+            update: None,
+            update_checking: false,
+            update_stage: None,
+            update_note: None,
+            update_auto: true,
+            show_update: false,
+            sync: BTreeMap::new(),
+            seen_failures_at: 0,
+            last_link: BTreeMap::new(),
+            notify_state: NotifyState::default(),
+            outgoing: Vec::new(),
+            config: None,
+            has_config: false,
+            last_update_tried_at: 0,
+            quota_at: 0,
+            last_announcement: None,
+            demo_keychain_allowed: false,
+            demo_acted: BTreeSet::new(),
+            demo_update_kind: "available".into(),
+            demo_quota_off: false,
+            demo_synced: BTreeSet::new(),
+        }
+    }
+
+    pub fn with_demo(paths: crate::model::Paths, scene: &str) -> Store {
+        let mut s = Store::new(paths);
+        s.demo = Some(scene.to_string());
+        s.seen_failures_at = Demo::seen_failures_at();
+        if scene.starts_with("v13") {
+            s.app_version = "1.3.0".into();
+        }
+        s
+    }
+
+    pub fn now(&self) -> i64 {
+        if let Some(n) = self.fixed_now {
+            return n;
+        }
+        if let Some(scene) = &self.demo {
+            return Demo::now_for(scene);
+        }
+        now_epoch()
+    }
+
+    pub fn checking(&self) -> bool {
+        self.status.is_none() && self.cli_error.is_none()
+    }
+
+    pub fn workers(&self) -> &[Worker] {
+        self.status.as_ref().map_or(&[], |s| &s.workers)
+    }
+
+    pub fn job_count(&self) -> usize {
+        self.status.as_ref().map_or(0, |s| s.jobs.len())
+    }
+
+    pub fn host_title(&self) -> String {
+        self.status
+            .as_ref()
+            .and_then(|s| s.host.as_ref())
+            .and_then(|h| h.kind.clone())
+            .unwrap_or_else(|| t("Host"))
+    }
+
+    pub fn title(&self, machine: Option<&str>) -> String {
+        if self.status.as_ref().is_some_and(Status::is_worker) {
+            return self.host_title();
+        }
+        match machine {
+            None | Some("host") => t("Mac mini"),
+            Some(m) => self
+                .status
+                .as_ref()
+                .and_then(|s| s.worker(m))
+                .map(|w| w.title().to_string())
+                .unwrap_or_else(|| m.to_string()),
+        }
+    }
+
+    pub fn has_config(&self) -> bool {
+        self.has_config
+    }
+
+    pub fn problems(&self) -> Vec<Problem> {
+        compute_problems(
+            self.has_config,
+            self.demo.is_some(),
+            self.cli_error.as_deref(),
+            self.status.as_ref(),
+        )
+    }
+
+    pub fn top(&self) -> Option<Problem> {
+        self.problems().into_iter().next()
+    }
+
+    pub fn decide_count(&self) -> usize {
+        self.board.as_ref().map_or(0, |b| {
+            b.cards.iter().filter(|c| c.state == "decide").count()
+        })
+    }
+
+    pub fn link(&self, w: &Worker) -> crate::model::Link {
+        w.link()
+            .or_else(|| self.last_link.get(&w.name).copied())
+            .unwrap_or(crate::model::Link::Lan)
+    }
+
+    pub fn load_config(&self) -> Option<Config> {
+        if self.demo.is_some() {
+            if self.role.as_deref() == Some("worker") {
+                let mut c = Config {
+                    role: "worker".into(),
+                    ..Config::default()
+                };
+                c.worker = Some(WorkerOpts {
+                    keep_awake: Some(true),
+                    disable_sleep: None,
+                });
+                return Some(c);
+            }
+            let names: Vec<String> = self.workers().iter().map(|w| w.name.clone()).collect();
+            return Some(Demo::config(&names));
+        }
+        std::fs::read(self.paths.config())
+            .ok()
+            .and_then(|d| Config::parse(&d))
+    }
+
+    pub fn refresh(&mut self) {
+        let now = self.now();
+        if let Some(scene) = self.demo.clone() {
+            if self.status.is_none() {
+                self.status = Demo::status(&scene);
+            }
+            self.role = Some(
+                self.status
+                    .as_ref()
+                    .and_then(|s| s.role.clone())
+                    .unwrap_or_else(|| "host".into()),
+            );
+            self.history = Demo::history(&scene);
+            self.checked_at = Some(now);
+            self.has_config = true;
+            self.config = self.load_config();
+            self.load_board(false, false);
+            if self.quota.is_none() {
+                self.load_quota(false);
+            }
+            if self.health.is_empty() {
+                self.load_health(false);
+            }
+            if self.update.is_none() {
+                self.load_update(false);
+            }
+            return;
+        }
+        let data = std::fs::read(self.paths.config()).ok();
+        self.has_config = data.is_some();
+        self.config = data.as_deref().and_then(Config::parse);
+        if let Some(v) = data
+            .as_deref()
+            .and_then(|d| serde_json::from_slice::<Value>(d).ok())
+        {
+            if let Some(s) = v.get("pollSeconds").and_then(Value::as_i64) {
+                self.poll_seconds = s.clamp(10, 300) as u64;
+            }
+            self.role = v.get("role").and_then(Value::as_str).map(String::from);
+            if let Some(s) = v
+                .get("notify")
+                .and_then(|n| n.get("longJobSeconds"))
+                .and_then(Value::as_i64)
+            {
+                self.long_job_seconds = s;
+            }
+            self.wait_minutes = v
+                .pointer("/queue/waitMinutes")
+                .and_then(Value::as_i64)
+                .unwrap_or(60);
+            self.clean_gb = v
+                .pointer("/clean/thresholdGB")
+                .and_then(Value::as_i64)
+                .unwrap_or(20);
+            self.keep_awake = v
+                .pointer("/worker/keepAwake")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let q = v.get("quota");
+            self.quota_auto = q
+                .and_then(|q| q.get("auto"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            self.quota_minutes = q
+                .and_then(|q| q.get("minutes"))
+                .and_then(Value::as_i64)
+                .unwrap_or(5);
+            self.quota_low = q
+                .and_then(|q| q.get("lowPct"))
+                .and_then(Value::as_i64)
+                .unwrap_or(10);
+            self.update_auto = v
+                .pointer("/update/auto")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+        }
+        match self
+            .paths
+            .run_cli(&["status", "--json"], None, &[], &[0])
+            .and_then(|d| Status::parse(&d))
+        {
+            Ok(s) => {
+                self.status = Some(s);
+                self.cli_error = None;
+            }
+            Err(e) => self.cli_error = Some(e),
+        }
+        self.checked_at = Some(now);
+        let jobs_text = std::fs::read_to_string(self.paths.jobs()).unwrap_or_default();
+        self.history = crate::model::JobRecord::parse(&jobs_text, 200);
+        if let Some(s) = &self.status {
+            for w in &s.workers {
+                if let Some(l) = w.link() {
+                    self.last_link.insert(w.name.clone(), l);
+                }
+            }
+        }
+        self.run_notify();
+        self.load_board(false, false);
+        if self.role.as_deref() != Some("worker") {
+            self.load_health(false);
+        }
+        if self.role.as_deref() == Some("worker") {
+            self.load_awake();
+        }
+        let flags = if self.role.as_deref() == Some("worker") {
+            awake_holds(
+                self.keep_awake,
+                self.awake.as_ref().and_then(|a| a.ac),
+                self.awake.as_ref().and_then(|a| a.jobs),
+            )
+        } else {
+            Vec::new()
+        };
+        self.hold_awake(&flags);
+        let qdue = if self.role.as_deref() == Some("worker") {
+            now - self.quota_at >= self.quota_minutes * 60
+        } else {
+            self.board.as_ref().and_then(|b| b.quota.as_ref()).is_some()
+        };
+        if qdue {
+            self.quota_at = now;
+            self.load_quota(false);
+        }
+        self.load_update(false);
+    }
+
+    fn run_notify(&mut self) {
+        let problems = self.problems();
+        let (notes, state) = {
+            let title_of = |m: Option<&str>| self.title(m);
+            notifications(
+                &self.notify_state,
+                self.role.as_deref(),
+                &problems,
+                &self.history,
+                self.long_job_seconds,
+                &title_of,
+            )
+        };
+        self.outgoing = notes;
+        self.notify_state = state;
+    }
+
+    pub fn load_board(&mut self, direct: bool, fresh: bool) {
+        if let Some(scene) = self.demo.clone() {
+            let mut b = Demo::board_for(&scene);
+            if let Some(b) = &mut b {
+                b.cards.retain(|c| !self.demo_acted.contains(&c.id));
+            }
+            self.board = b;
+            self.board_error = None;
+            self.report_running = true;
+            return;
+        }
+        let pid = std::fs::read_link(self.paths.watch_pid())
+            .ok()
+            .and_then(|p| p.to_string_lossy().trim().parse::<i32>().ok());
+        self.report_running = pid.is_some_and(|p| {
+            // SAFETY: kill(pid, 0) only checks that the process exists.
+            unsafe { libc::kill(p, 0) == 0 }
+        });
+        // fresh: right after an action board.json is up to a poll old, so ask the CLI
+        if self.report_running
+            && !fresh
+            && let Ok(d) = std::fs::read(self.paths.board())
+            && let Ok(b) = Board::decode(&d)
+        {
+            self.board = Some(b);
+            self.board_error = None;
+            return;
+        }
+        if !direct && self.board.is_none() {
+            return;
+        }
+        match self
+            .paths
+            .run_cli(&["board", "--json"], None, &[], &[0])
+            .and_then(|d| Board::decode(&d))
+        {
+            Ok(mut b) => {
+                if self.paths.nine_router_db().exists() {
+                    b.usage = self
+                        .paths
+                        .run_cli(&["usage", "--json"], None, &[], &[0])
+                        .ok()
+                        .and_then(|d| serde_json::from_slice::<Usage>(&d).ok())
+                        .or_else(|| Some(Usage::default()));
+                }
+                self.board = Some(b);
+                self.board_error = None;
+            }
+            Err(e) => self.board_error = Some(e),
+        }
+    }
+
+    pub fn load_health(&mut self, with_stats: bool) {
+        if self.demo.is_some() {
+            self.health = Demo::health();
+            if with_stats {
+                self.stats = Demo::stats();
+            }
+            return;
+        }
+        let mut next = BTreeMap::new();
+        if let Some(s) = &self.status {
+            for w in &s.workers {
+                if let Ok(d) = std::fs::read(self.paths.health_file(&w.name))
+                    && let Ok(h) = Health::decode(&d)
+                {
+                    next.insert(w.name.clone(), h);
+                }
+            }
+        }
+        if next != self.health {
+            self.health = next;
+        }
+        if with_stats
+            && let Ok(d) = self.paths.run_cli(&["stats", "--json"], None, &[], &[0])
+            && let Ok(st) = WorkerStats::decode(&d)
+        {
+            self.stats = Some(st);
+        }
+    }
+
+    pub fn load_awake(&mut self) {
+        if self.demo.is_some() {
+            self.awake = Some(Demo::awake());
+            return;
+        }
+        if let Ok(d) = self.paths.run_cli(&["awake", "--json"], None, &[], &[0, 1])
+            && let Ok(a) = serde_json::from_slice::<Awake>(&d)
+        {
+            self.awake = Some(a);
+        }
+    }
+
+    pub fn load_quota(&mut self, keychain: bool) {
+        let worker = self.role.as_deref() == Some("worker");
+        if self.demo.is_some() {
+            if keychain {
+                self.quota_reading = true;
+                self.demo_keychain_allowed = true;
+                self.quota_reading = false;
+            }
+            self.quota = Demo::quota_with(worker, self.demo_keychain_allowed);
+            self.quota_auto = !self.demo_quota_off;
+            return;
+        }
+        if !keychain
+            && !worker
+            && self.report_running
+            && let Some(q) = self.board.as_ref().and_then(|b| b.quota.clone())
+        {
+            self.quota = Some(q);
+            self.quota_error = None;
+            return;
+        }
+        if !self.quota_auto && !keychain {
+            return;
+        }
+        self.quota_reading = true;
+        let args: &[&str] = if keychain {
+            &["quota", "--json", "--keychain"]
+        } else {
+            &["quota", "--json"]
+        };
+        match self
+            .paths
+            .run_cli(args, None, &[], &[0])
+            .and_then(|d| Quota::decode(&d))
+        {
+            Ok(q) => {
+                self.quota = Some(q);
+                self.quota_error = None;
+            }
+            Err(e) => {
+                self.quota_error = Some(e);
+            }
+        }
+        self.quota_reading = false;
+    }
+
+    pub fn load_update(&mut self, check: bool) {
+        if self.demo.is_some() {
+            if check {
+                self.update_checking = true;
+                self.update_checking = false;
+            }
+            let kind = if self.demo_update_kind.is_empty() {
+                "available"
+            } else {
+                self.demo_update_kind.as_str()
+            };
+            let worker = self.role.as_deref() == Some("worker");
+            self.update = Demo::update(kind, worker);
+            let scene = self.demo.clone().unwrap_or_default();
+            self.sync = if scene.starts_with("v13") {
+                Demo::sync("pending")
+            } else {
+                BTreeMap::new()
+            };
+            if kind == "installing" {
+                self.update_stage = Some(stage_text(
+                    "waiting for 1 running or queued job(s) to finish (sidekick update --force skips this)",
+                ));
+            }
+            return;
+        }
+        if check {
+            self.update_checking = true;
+            if let Ok(d) =
+                self.paths
+                    .run_cli(&["update", "--check", "--json"], None, &[], &[0, 1, 10])
+            {
+                self.update = UpdateInfo::decode(&d).ok();
+            }
+            self.update_checking = false;
+            return;
+        }
+        if let Ok(d) = std::fs::read(self.paths.update_file())
+            && let Ok(u) = UpdateInfo::decode(&d)
+            && self.update.as_ref() != Some(&u)
+        {
+            self.update = Some(u);
+        }
+        let now = self.now();
+        let worker = self.role.as_deref() == Some("worker");
+        if self.update_auto
+            && (worker || !self.report_running)
+            && now - self.last_update_tried_at >= 3600
+        {
+            self.last_update_tried_at = now;
+            if let Ok(d) = self.paths.run_cli(
+                &["update", "--check", "--auto", "--json"],
+                None,
+                &[],
+                &[0, 1, 10],
+            ) {
+                self.update = UpdateInfo::decode(&d).ok();
+            }
+        }
+        if let Ok(d) = std::fs::read(self.paths.sync_file())
+            && let Ok(sf) = serde_json::from_slice::<SyncFile>(&d)
+        {
+            self.sync = sf
+                .workers
+                .into_iter()
+                .map(|w| (w.name.clone(), w))
+                .collect();
+        }
+    }
+
+    pub fn quota_problems(&self) -> usize {
+        quota_problem_count(self.quota.as_ref(), self.quota_low)
+    }
+
+    pub fn look_at(&self) -> Vec<LookAt> {
+        let mut out = Vec::new();
+        if let Some(q) = &self.quota {
+            let low = q.low_pct.unwrap_or(self.quota_low);
+            let h = q.machines.iter().find(|m| m.name == "host");
+            for m in q
+                .machines
+                .iter()
+                .filter(|m| m.state != "off" && !m.same_as(h))
+            {
+                let on = if m.name == "local" || m.name == "host" {
+                    self.host_title()
+                } else {
+                    self.title(Some(&m.name))
+                };
+                for s in &m.sources {
+                    match s.state(low, false, false) {
+                        QState::Low | QState::Out => {
+                            let Some(w) = s.wins().iter().max_by(|a, b| {
+                                a.used_pct
+                                    .partial_cmp(&b.used_pct)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            }) else {
+                                continue;
+                            };
+                            let left = ((100.0 - w.used_pct).round() as i64).max(0);
+                            let sym = if left == 0 {
+                                "xmark.octagon.fill"
+                            } else {
+                                "exclamationmark.triangle.fill"
+                            };
+                            let title = tf(
+                                "%@ on %@: %lld%% left in the %@ window",
+                                &[&source_title(&s.name), &on, &left, &window_adj(&w.name)],
+                            );
+                            let hint = w
+                                .reset_at
+                                .map(|r| tf("Resets %@.", &[&hm(r)]))
+                                .unwrap_or_default();
+                            out.push(LookAt {
+                                sym: sym.into(),
+                                title,
+                                hint,
+                            });
+                        }
+                        QState::Login => {
+                            out.push(LookAt {
+                                sym: "person.crop.circle.badge.exclamationmark".into(),
+                                title: tf("%@ on %@ needs login", &[&source_title(&s.name), &on]),
+                                hint: tf("Open %@ CLI once on %@.", &[&source_title(&s.name), &on]),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for w in self
+            .workers()
+            .iter()
+            .filter(|w| !w.locked() && w.up() == Up::Up)
+        {
+            let Some(h) = self.health.get(&w.name) else {
+                continue;
+            };
+            if look_count(h.warns().len(), self.sync.get(&w.name)) == 0 {
+                continue;
+            }
+            let name_of = |k: &str| -> String {
+                match k {
+                    "thermal" => t("heat"),
+                    "disk" => t("disk"),
+                    "autoUpdate" => t("automatic macOS updates"),
+                    "app" => t("an older app"),
+                    "battery" => t("battery"),
+                    "rebooted" => t("a restart"),
+                    "sleepDisabled" => t("a sleep setting"),
+                    _ => k.to_string(),
+                }
+            };
+            let mut list: Vec<String> = h.warns().iter().map(|k| name_of(k)).collect();
+            if self.sync.get(&w.name).is_some_and(|s| s.state == "failed") {
+                list.push(t("an app update"));
+            }
+            let joined = and_list(&list);
+            let title = if list.len() == 1 {
+                tf("%@: 1 item to look at", &[&w.title()])
+            } else {
+                tf("%@: %lld items to look at", &[&w.title(), &list.len()])
+            };
+            let mut chars = joined.chars();
+            let first = chars
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_default();
+            let cap = format!("{first}{}", chars.as_str());
+            out.push(LookAt {
+                sym: "exclamationmark.triangle".into(),
+                title,
+                hint: tf("%@. See Workers.", &[&cap]),
+            });
+        }
+        for w in self.workers().iter().filter(|w| w.locked()) {
+            let since = w
+                .since
+                .as_deref()
+                .and_then(parse_ts)
+                .map(hm)
+                .unwrap_or_else(|| "?".into());
+            out.push(LookAt {
+                sym: "lock".into(),
+                title: tf(
+                    "%@ has been at its password screen since %@",
+                    &[&w.title(), &since],
+                ),
+                hint: tf(
+                    "Type the password on the %@. Sidekick reconnects by itself.",
+                    &[&w.title()],
+                ),
+            });
+        }
+        out
+    }
+
+    pub fn card_state(&self, w: &Worker) -> HCardState {
+        if w.locked() {
+            return HCardState::Locked;
+        }
+        match w.up() {
+            Up::Down => return HCardState::Lost,
+            Up::Off => return HCardState::Off,
+            Up::Up => {}
+        }
+        let Some(h) = self.health.get(&w.name) else {
+            return HCardState::None;
+        };
+        if h.state == "failed" {
+            return HCardState::Failed;
+        }
+        if look_count(h.warns().len(), self.sync.get(&w.name)) == 0 {
+            HCardState::Healthy
+        } else {
+            HCardState::Problems
+        }
+    }
+
+    pub fn worker_problems(&self) -> usize {
+        self.workers()
+            .iter()
+            .filter(|w| self.card_state(w) < HCardState::Healthy)
+            .count()
+    }
+
+    pub fn unseen_failures(&self) -> usize {
+        self.history
+            .iter()
+            .filter(|j| j.is_problem() && j.start > self.seen_failures_at)
+            .count()
+    }
+
+    pub fn mark_failures_seen(&mut self) {
+        self.seen_failures_at = self.now();
+    }
+
+    /// U62/U77/U95: hold `/usr/bin/caffeinate <flag> -w <pid>` while the flag is wanted, release
+    /// the rest. Tests set `manage_awake = false` so no real process is spawned.
+    pub fn hold_awake(&mut self, flags: &[String]) {
+        self.caffeinate = flags.iter().cloned().collect();
+        if !self.manage_awake {
+            return;
+        }
+        let wanted: BTreeSet<&str> = flags.iter().map(String::as_str).collect();
+        let drop: Vec<String> = self
+            .caffeinate_procs
+            .keys()
+            .filter(|f| !wanted.contains(f.as_str()))
+            .cloned()
+            .collect();
+        for f in drop {
+            if let Some(mut c) = self.caffeinate_procs.remove(&f) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        let pid = std::process::id().to_string();
+        for f in flags {
+            if self.caffeinate_procs.contains_key(f) {
+                continue;
+            }
+            if let Ok(c) = Command::new("/usr/bin/caffeinate")
+                .args([f.as_str(), "-w", pid.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                self.caffeinate_procs.insert(f.clone(), c);
+            }
+        }
+    }
+
+    pub fn awake_flags(&self) -> Vec<String> {
+        self.caffeinate.iter().cloned().collect()
+    }
+
+    pub fn since(&mut self, key: &str, now: i64) -> i64 {
+        *self
+            .notify_state
+            .first_seen
+            .entry(key.to_string())
+            .or_insert(now)
+    }
+
+    pub fn ssd_since(&mut self, w: &Worker) -> i64 {
+        if self.demo.is_some() {
+            Demo::ssd_lost()
+        } else {
+            let now = self.now();
+            self.since(&format!("ssd-{}", w.name), now)
+        }
+    }
+
+    pub fn announce_text(&self, args: &[&str]) -> Option<String> {
+        if let Some(e) = &self.action_error {
+            return Some(e.clone());
+        }
+        match args.first().copied() {
+            Some("switch") => {
+                let name = args.get(1).copied().unwrap_or("");
+                let w = self.title(Some(name));
+                if args.last().copied() == Some("off") {
+                    Some(tf("%@ released", &[&w]))
+                } else {
+                    Some(tf("%@ is a worker again", &[&w]))
+                }
+            }
+            Some("remount") => Some(t("Shared SSD connected again")),
+            Some("check") => {
+                let name = args.get(1).copied().unwrap_or("");
+                let w = self.title(Some(name));
+                let up = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.worker(name))
+                    .is_some_and(|w| w.up() == Up::Up);
+                if up {
+                    Some(tf("%@ reachable again", &[&w]))
+                } else {
+                    Some(tf("%@ still unreachable", &[&w]))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn pending_key(args: &[&str]) -> String {
+        args.join(" ")
+    }
+
+    pub fn is_pending(&self, args: &[&str]) -> bool {
+        self.pending.contains(&Self::pending_key(args))
+    }
+
+    /// Runs one CLI action; pending holds its key while it runs; announce text is kept on the store.
+    pub fn act(&mut self, args: &[&str]) {
+        let key = Self::pending_key(args);
+        if self.pending.contains(&key) {
+            return;
+        }
+        self.pending.insert(key.clone());
+        self.action_error = None;
+        if self.demo.is_some() {
+            let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            self.status = Demo::apply(&owned, self.status.take());
+        } else {
+            if let Err(e) = self.paths.run_cli(args, None, &[], &[0]) {
+                self.action_error = Some(e);
+            }
+            self.refresh();
+        }
+        self.pending.remove(&key);
+        self.last_announcement = self.announce_text(args);
+    }
+
+    pub fn set_worker(&mut self, w: &Worker, on: bool) {
+        let args = ["switch", w.name.as_str(), if on { "on" } else { "off" }];
+        self.act(&args);
+    }
+
+    pub fn save(&mut self, c: &Config) -> Result<(), String> {
+        if self.demo.is_some() {
+            return Ok(());
+        }
+        // A41: moving the setting to off releases first; with the setting off `awake` never touches it again
+        if c.role == "worker"
+            && !c.sleep_off()
+            && self.load_config().is_some_and(|old| old.sleep_off())
+        {
+            let _ = self.paths.run_cli(&["awake", "off"], None, &[], &[0, 1]);
+        }
+        let old = std::fs::read(self.paths.config()).ok();
+        let data = c.encoded_keeping(old.as_deref());
+        self.paths
+            .run_cli(&["config", "set"], Some(&data), &[], &[0])?;
+        self.refresh();
+        Ok(())
+    }
+
+    pub fn doctor(&mut self, draft: Option<&Config>) -> Result<Doctor, String> {
+        if self.demo.is_some() {
+            let cfg = draft.cloned().or_else(|| self.load_config());
+            return Ok(Demo::doctor(cfg.as_ref()));
+        }
+        if let Some(c) = draft {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let f = std::env::temp_dir().join(format!(
+                "sidekick-draft-{}-{}.json",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&f, c.encoded()).map_err(|e| e.to_string())?;
+            let f_str = f.to_string_lossy().to_string();
+            let r = self
+                .paths
+                .run_cli(
+                    &["doctor", "--json"],
+                    None,
+                    &[("SIDEKICK_CONFIG", &f_str)],
+                    &[0, 1],
+                )
+                .and_then(|d| Doctor::decode(&d));
+            let _ = std::fs::remove_file(&f);
+            return r;
+        }
+        self.paths
+            .run_cli(&["doctor", "--json"], None, &[], &[0, 1])
+            .and_then(|d| Doctor::decode(&d))
+    }
+
+    pub fn ssh_test(&mut self, alias: &str) -> Option<SSHResult> {
+        let a = alias.trim().to_string();
+        if a.is_empty() || self.ssh_testing.contains(&a) {
+            return None;
+        }
+        self.ssh_testing.insert(a.clone());
+        let res = if self.demo.is_some() {
+            if a.starts_with("air") && a.ends_with("-vpn") {
+                SSHResult {
+                    alias: a.clone(),
+                    ok: false,
+                    error: Some("ssh: connect to host air-vpn port 22: Operation timed out".into()),
+                    fix: Some(
+                        "(user) on air: System Settings > General > Sharing > Remote Login on"
+                            .into(),
+                    ),
+                }
+            } else {
+                SSHResult {
+                    alias: a.clone(),
+                    ok: true,
+                    error: None,
+                    fix: None,
+                }
+            }
+        } else {
+            let arg = a.clone();
+            match self
+                .paths
+                .run_cli(&["ssh-test", &arg], None, &[], &[0, 1])
+                .and_then(|d| serde_json::from_slice::<SSHResult>(&d).map_err(|e| e.to_string()))
+            {
+                Ok(r) => r,
+                Err(e) => SSHResult {
+                    alias: a.clone(),
+                    ok: false,
+                    error: Some(e),
+                    fix: None,
+                },
+            }
+        };
+        self.ssh_testing.remove(&a);
+        self.ssh_results.insert(a, res.clone());
+        Some(res)
+    }
+
+    pub fn tools(&mut self) -> Result<ToolsReport, String> {
+        if self.demo.is_some() {
+            let synced = self.demo_synced.clone();
+            return Ok(Demo::tools(self.status.as_ref(), &synced));
+        }
+        self.paths
+            .run_cli(&["tools", "--json"], None, &[], &[0])
+            .and_then(|d| ToolsReport::decode(&d))
+    }
+
+    pub fn board_action(&mut self, action: &str, id: &str, text: Option<&str>) -> String {
+        if self.demo.is_some() {
+            self.demo_acted.insert(id.to_string());
+            self.load_board(true, false);
+            return if action == "close" {
+                "closed".into()
+            } else {
+                "ready".into()
+            };
+        }
+        let input = text.map(str::as_bytes);
+        let r = match self
+            .paths
+            .run_cli(&["board", action, id, "--json"], input, &[], &[0, 1, 4])
+        {
+            Ok(d) => serde_json::from_slice::<Value>(&d)
+                .ok()
+                .and_then(|v| v.get("result").and_then(Value::as_str).map(String::from))
+                .unwrap_or_else(|| "failed".into()),
+            Err(e) => format!("error:{e}"),
+        };
+        self.load_board(true, true);
+        r
+    }
+
+    pub fn read_install_result(&mut self) {
+        if self.demo.is_some() {
+            return;
+        }
+        let path = self.paths.update_run_log();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return;
+        };
+        let Ok(modified) = meta.modified() else {
+            return;
+        };
+        let mtime = modified
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        if self.now() - mtime >= 600 {
+            return;
+        }
+        let Ok(s) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let _ = std::fs::remove_file(&path);
+        if s.contains("old app is back") {
+            self.update_note = Some(Note {
+                text: t(
+                    "The update was cancelled: the new app did not start. The old app is back.",
+                ),
+                tone: Tone::Fail,
+            });
+        } else if s.contains("installed Sidekick") {
+            self.update_note = Some(Note {
+                text: tf("Sidekick was updated to %@.", &[&self.app_version]),
+                tone: Tone::Ok,
+            });
+        } else {
+            return;
+        }
+        self.show_update = true;
+    }
+
+    /// Text for one board action result (re-exported for D3).
+    pub fn action_note(&self, r: &str, a: &str, agent: &str) -> Note {
+        action_note(r, a, agent)
+    }
+
+    /// Snapshot compatibility: menu-bar view of the current data.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            has_config: self.has_config,
+            config: self.config.clone(),
+            status: self.status.clone(),
+            cli_error: self.cli_error.clone(),
+            checked_at: self.checked_at,
+        }
+    }
+
+    /// First/last lines of a job log, like Model.swift `tail`.
+    pub fn job_log(&self, id: &str, n: usize) -> Vec<String> {
+        tail(self.paths.log(id).as_path(), n)
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        for (_, mut c) in std::mem::take(&mut self.caffeinate_procs) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{JobRecord, Link};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("sk-store-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn write(path: &Path, s: &str) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, s).unwrap();
+    }
+
+    const SCRIPT: &str = r#"#!/bin/sh
+D="__BASE__"
+echo "$*" >> "$D/calls.log"
+if [ -f "$D/fail_$1" ]; then echo "sidekick: boom" >&2; exit 2; fi
+case "$1" in
+status) cat "$D/status.json" ;;
+config) cat > "$D/config.in"; echo saved ;;
+doctor) if [ -n "$SIDEKICK_CONFIG" ]; then cp "$SIDEKICK_CONFIG" "$D/draft.seen"; echo "$SIDEKICK_CONFIG" >> "$D/env.log"; fi; cat "$D/doctor.json" ;;
+ssh-test) cat "$D/ssh.json" ;;
+tools) cat "$D/tools.json" ;;
+board)
+  if [ "$2" = "--json" ]; then cat "$D/board.json"; else cat > "$D/board.in"; cat "$D/board_action.json"; if [ -f "$D/board_exit4" ]; then exit 4; fi; fi ;;
+usage) cat "$D/usage.json" ;;
+quota) cat "$D/quota.json" ;;
+awake) if [ "$2" = "--json" ]; then cat "$D/awake.json"; else :; fi ;;
+update) cat "$D/update.json" ;;
+switch|check|remount) : ;;
+*) echo "sidekick: unexpected $*" >&2; exit 2 ;;
+esac
+"#;
+
+    fn setup(name: &str) -> (PathBuf, crate::model::Paths) {
+        let base = tmp(name);
+        let home = base.join("home");
+        let user = base.join("user");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&user).unwrap();
+        let script = base.join("sidekick");
+        write(
+            &script,
+            &SCRIPT.replace("__BASE__", &base.to_string_lossy()),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut p = crate::model::Paths::new(
+            Some(home.into_os_string()),
+            None,
+            &user,
+            Path::new("/nonexistent"),
+        );
+        p.cli = Some(script);
+        (base, p)
+    }
+
+    fn host_status() -> String {
+        r#"{"ts":"2026-12-21T10:39:25+08:00","role":"host","dataRoot":"/Volumes/W","host":{"kind":"Mac mini","ssd":true,"ports":{}},"workers":[{"name":"macbook","kind":"MacBook Air","switch":"on","path":"cable","ssd":true,"ports":{},"running":1,"maxJobs":2,"waiting":0},{"name":"b","kind":"MacBook Pro","switch":"off","reason":"unreachable","ports":{}}],"jobs":[],"queue":[]}"#.into()
+    }
+
+    fn put_board_fixture(base: &Path, with_quota: bool) {
+        let quota = if with_quota {
+            r#","quota":{"ts":"2026-12-21T10:30:00+08:00","minutes":5,"lowPct":10,"machines":[{"name":"host","state":"ok","ts":"2026-12-21T10:30:00+08:00","sources":[]}]}"#
+        } else {
+            ""
+        };
+        write(
+            &base.join("board.json"),
+            &format!(
+                r#"{{"ts":"2026-12-21T10:39:25+08:00","sources":[],"cards":[],"workers":[],"usage":{{"since":null,"rows":[]}}{quota}}}"#
+            ),
+        );
+    }
+
+    fn put_update_fixture(base: &Path) {
+        write(
+            &base.join("update.json"),
+            r#"{"checkedAt":"2026-12-21T10:00:00+08:00","okAt":null,"error":null,"current":"1.4.5","cli":"1.4.5","latest":"1.4.6","available":true,"publishedAt":null,"url":null,"notes":null,"blocked":null,"devCli":false}"#,
+        );
+    }
+
+    fn put_doctor_fixture(base: &Path) {
+        write(
+            &base.join("doctor.json"),
+            r#"{"checks":[{"target":"host","check":"config","ok":true,"fix":null}],"ok":true}"#,
+        );
+    }
+
+    fn put_tools_fixture(base: &Path) {
+        write(
+            &base.join("tools.json"),
+            r#"{"workers":[{"name":"macbook","state":"on cable","missing":{"brew":["ffmpeg"],"cask":[],"npm":[],"uv":[]}}]}"#,
+        );
+    }
+
+    fn put_ssh_fixture(base: &Path) {
+        write(
+            &base.join("ssh.json"),
+            r#"{"alias":"macbook-lan","ok":true,"error":null,"fix":null}"#,
+        );
+    }
+
+    fn put_quota_fixture(base: &Path) {
+        write(
+            &base.join("quota.json"),
+            r#"{"ts":"2026-12-21T10:00:00+08:00","minutes":5,"lowPct":10,"machines":[{"name":"host","state":"ok","ts":"2026-12-21T10:00:00+08:00","sources":[{"name":"codex","state":"ok","plan":"Plus","checkedAt":"2026-12-21T10:00:00+08:00","okAt":"2026-12-21T10:00:00+08:00","limited":false,"windows":[{"name":"5h","usedPct":91,"resetAt":"2026-12-21T15:10:00+08:00"}]}]}]}"#,
+        );
+    }
+
+    fn calls(base: &Path) -> String {
+        fs::read_to_string(base.join("calls.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn refresh_reads_config_status_history_board_health_and_quota() {
+        let (base, p) = setup("refresh");
+        write(
+            &p.config(),
+            r#"{"version":1,"role":"host","dataRoot":"/Volumes/W","pollSeconds":12,"notify":{"longJobSeconds":45},"queue":{"waitMinutes":0},"clean":{"thresholdGB":25},"worker":{"keepAwake":true},"quota":{"auto":true,"minutes":7,"lowPct":20},"update":{"auto":false},"workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        write(
+            &p.jobs(),
+            concat!(
+                r#"{"id":"a","event":"start","ts":"2026-12-21T10:00:00+08:00","cmd":"make","dir":"/d","machine":"macbook"}"#,
+                "\n",
+                r#"{"id":"a","event":"end","ts":"2026-12-21T10:01:00+08:00","exit":0,"durationMs":60000,"status":"ok"}"#,
+                "\n",
+                r#"{"id":"b","event":"start","ts":"2026-12-21T10:02:00+08:00","cmd":"x","dir":"/d","machine":"macbook"}"#,
+                "\n"
+            ),
+        );
+        let pid = std::process::id().to_string();
+        write(&p.watch_pid(), "");
+        fs::remove_file(p.watch_pid()).unwrap();
+        std::os::unix::fs::symlink(&pid, p.watch_pid()).unwrap();
+        put_board_fixture(&base, true);
+        write(
+            &p.board(),
+            &fs::read_to_string(base.join("board.json")).unwrap(),
+        );
+        write(
+            &p.health_file("macbook"),
+            r#"{"name":"macbook","state":"ok","checkedAt":"2026-12-21T10:00:00+08:00","cores":10,"warn":[]}"#,
+        );
+        put_update_fixture(&base);
+        write(
+            &p.update_file(),
+            r#"{"checkedAt":"2026-12-21T10:00:00+08:00","current":"1.4.5","latest":"1.4.6","available":true}"#,
+        );
+        write(
+            &p.sync_file(),
+            r#"{"workers":[{"name":"studio","app":"1.2.0","state":"pending","reason":"busy","since":"2026-12-21T10:00:00+08:00"}]}"#,
+        );
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.refresh();
+        assert!(s.has_config && s.config.is_some());
+        assert_eq!(s.poll_seconds, 12);
+        assert_eq!(s.role.as_deref(), Some("host"));
+        assert_eq!(s.long_job_seconds, 45);
+        assert_eq!(s.wait_minutes, 0);
+        assert_eq!(s.clean_gb, 25);
+        assert!(s.keep_awake);
+        assert_eq!((s.quota_auto, s.quota_minutes, s.quota_low), (true, 7, 20));
+        assert!(!s.update_auto);
+        assert_eq!(s.checked_at, Some(1_000_000));
+        assert_eq!(s.history.len(), 2);
+        assert!(s.status.is_some() && s.health.len() == 1 && s.health["macbook"].cores == Some(10));
+        assert!(s.report_running && s.board.is_some() && s.board_error.is_none());
+        assert!(s.quota.is_some());
+        assert!(s.update.is_some() && s.sync.contains_key("studio"));
+        let c = calls(&base);
+        assert!(c.contains("status --json"));
+        assert!(!c.contains("board --json"));
+        assert!(!c.contains("quota --json"));
+        assert!(!c.contains("update --check"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_notifications_problem_once_and_new_job_events() {
+        let (base, p) = setup("notify");
+        write(
+            &p.config(),
+            r#"{"role":"host","dataRoot":"/d","notify":{"longJobSeconds":60},"workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        write(
+            &p.jobs(),
+            r#"{"id":"j1","event":"start","ts":"2026-12-21T10:00:00+08:00","cmd":"make","dir":"/d","machine":"macbook","label":"build"}"#,
+        );
+        put_board_fixture(&base, false);
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.refresh();
+        // first refresh: problem notification for b, no job notices (seenEvents baseline)
+        assert_eq!(s.outgoing.len(), 1);
+        assert_eq!(s.outgoing[0].id, "unreachable-b");
+        assert!(
+            s.notify_state
+                .seen_events
+                .as_ref()
+                .unwrap()
+                .contains("j1 s")
+        );
+        s.refresh();
+        assert!(s.outgoing.is_empty(), "problem announced once");
+        // new end event on a long-enough job
+        let mut text = fs::read_to_string(p.jobs()).unwrap();
+        text.push_str(
+            "\n{\"id\":\"j1\",\"event\":\"end\",\"ts\":\"2026-12-21T10:01:30+08:00\",\"exit\":0,\"durationMs\":90000,\"status\":\"ok\"}",
+        );
+        write(&p.jobs(), &text);
+        s.refresh();
+        assert_eq!(s.outgoing.len(), 1);
+        assert_eq!(s.outgoing[0].id, "j1 e");
+        assert_eq!(s.outgoing[0].title, "Job finished: build");
+        assert_eq!(s.outgoing[0].body, "MacBook Air · 1 min 30 s");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn notifications_pure_rules_and_worker_silence() {
+        let rec = |id: &str, st: Option<&str>, sec: i64, quiet: bool| JobRecord {
+            id: id.into(),
+            exit: if st == Some("ok") { Some(0) } else { Some(1) },
+            duration_ms: st.map(|_| sec * 1000),
+            status: st.map(String::from),
+            quiet,
+            ..Default::default()
+        };
+        let h = vec![
+            rec("run", None, 0, false),
+            rec("fast", Some("ok"), 3, false),
+            rec("long", Some("ok"), 90, false),
+            rec("qok", Some("ok"), 90, true),
+            rec("qbad", Some("failed"), 2, true),
+            rec("rej", Some("rejected"), 0, false),
+        ];
+        let ids = |long: i64, seen: BTreeSet<String>| -> Vec<String> {
+            let prev = NotifyState {
+                seen_events: Some(seen),
+                ..Default::default()
+            };
+            notifications(&prev, Some("host"), &[], &h, long, &|_| "m".into())
+                .0
+                .into_iter()
+                .map(|n| n.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(0, BTreeSet::new()),
+            ["run s", "fast e", "long e", "qbad e"]
+        );
+        assert_eq!(ids(60, BTreeSet::new()), ["long e", "qbad e"]);
+        let seen = BTreeSet::from([
+            "long s".to_string(),
+            "fast s".to_string(),
+            "fast e".to_string(),
+        ]);
+        assert_eq!(ids(0, seen), ["run s", "long e", "qbad e"]);
+        assert!(ids(0, JobRecord::events(&h)).is_empty());
+
+        // first call (seen_events none) posts no job messages and sets the baseline
+        let (n, st) = notifications(&NotifyState::default(), Some("host"), &[], &h, 0, &|_| {
+            "MacBook Air".into()
+        });
+        assert!(n.is_empty());
+        assert_eq!(st.seen_events, Some(JobRecord::events(&h)));
+
+        // message formatting: done, expired, failed, start
+        let done = JobRecord {
+            id: "d".into(),
+            cmd: "c".into(),
+            machine: Some("macbook".into()),
+            duration_ms: Some(90_000),
+            status: Some("ok".into()),
+            ..Default::default()
+        };
+        let exp = JobRecord {
+            id: "x".into(),
+            cmd: "ffmpeg".into(),
+            status: Some("expired".into()),
+            wait_ms: Some(3_600_000),
+            ..Default::default()
+        };
+        let fail = JobRecord {
+            id: "f".into(),
+            cmd: "z".into(),
+            machine: Some("macbook".into()),
+            status: Some("failed".into()),
+            exit: Some(1),
+            duration_ms: Some(48_000),
+            ..Default::default()
+        };
+        let start = JobRecord {
+            id: "s".into(),
+            cmd: "make".into(),
+            machine: None,
+            ..Default::default()
+        };
+        let prev = NotifyState {
+            seen_events: Some(BTreeSet::new()),
+            ..Default::default()
+        };
+        let (n, _) = notifications(
+            &prev,
+            Some("host"),
+            &[],
+            &[done.clone(), exp, fail, start],
+            0,
+            &|m| match m {
+                Some("macbook") => "MacBook Air".into(),
+                _ => "Mac mini".into(),
+            },
+        );
+        assert_eq!(n.len(), 4);
+        assert_eq!(n[0].body, "MacBook Air · 1 min 30 s");
+        assert_eq!(n[1].title, "Job expired: ffmpeg");
+        assert_eq!(n[1].body, "Not run: waited 60 min");
+        assert_eq!(n[2].body, "MacBook Air · Exit 1 · 48 s");
+        assert_eq!(n[3].title, "Job started: make");
+        assert_eq!(n[3].body, "Mac mini");
+
+        // worker posts nothing; problems once + first_seen pruned
+        let (n, st) = notifications(
+            &NotifyState::default(),
+            Some("worker"),
+            &[],
+            std::slice::from_ref(&done),
+            0,
+            &|_| "x".into(),
+        );
+        assert!(n.is_empty() && st.seen_events.is_none());
+        let p = Problem {
+            kind: crate::model::ProblemKind::Unreachable,
+            worker: Some("w".into()),
+            title: "w unreachable".into(),
+            body: "b".into(),
+            button: "Try again".into(),
+            args: None,
+        };
+        let (n1, st1) = notifications(
+            &NotifyState::default(),
+            Some("host"),
+            std::slice::from_ref(&p),
+            &[],
+            0,
+            &|_| "x".into(),
+        );
+        let (n2, _) = notifications(&st1, Some("host"), &[p], &[], 0, &|_| "x".into());
+        assert_eq!(n1.len(), 1);
+        assert_eq!(n1[0].id, "unreachable-w");
+        assert!(n2.is_empty());
+    }
+
+    #[test]
+    fn direct_board_usage_and_error_paths() {
+        let (base, p) = setup("board");
+        write(
+            &p.config(),
+            r#"{"role":"host","dataRoot":"/d","update":{"auto":false},"workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        put_board_fixture(&base, false);
+        write(
+            &base.join("usage.json"),
+            r#"{"since":null,"rows":[{"provider":"p","model":"m","requests":3,"input":10,"cached":2,"output":5}]}"#,
+        );
+        write(&p.nine_router_db(), "");
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.refresh();
+        assert!(s.board.is_none(), "no watch, not direct");
+        s.load_board(true, false);
+        assert!(s.board.is_some());
+        assert_eq!(
+            s.board
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .rows
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        let c = calls(&base);
+        assert!(c.contains("board --json") && c.contains("usage --json"));
+        fs::remove_file(base.join("usage.json")).unwrap();
+        s.load_board(true, false);
+        assert!(
+            s.board
+                .as_ref()
+                .unwrap()
+                .usage
+                .as_ref()
+                .unwrap()
+                .rows
+                .is_none()
+        );
+        fs::remove_file(base.join("board.json")).unwrap();
+        s.load_board(true, false);
+        assert!(s.board_error.is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn act_pending_error_announce_and_demo_apply() {
+        let (base, p) = setup("act");
+        write(
+            &p.config(),
+            r#"{"role":"host","dataRoot":"/d","update":{"auto":false},"workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        put_board_fixture(&base, false);
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.refresh();
+        s.act(&["switch", "macbook", "off"]);
+        assert_eq!(s.action_error, None);
+        assert_eq!(s.last_announcement.as_deref(), Some("MacBook Air released"));
+        assert!(calls(&base).contains("switch macbook off"));
+        assert!(!s.is_pending(&["switch", "macbook", "off"]));
+        s.act(&["remount", "macbook"]);
+        assert_eq!(
+            s.last_announcement.as_deref(),
+            Some("Shared SSD connected again")
+        );
+        s.act(&["check", "macbook"]);
+        assert_eq!(
+            s.last_announcement.as_deref(),
+            Some("MacBook Air reachable again")
+        );
+        write(&base.join("fail_check"), "");
+        s.act(&["check", "macbook"]);
+        assert_eq!(s.action_error.as_deref(), Some("boom"));
+        assert_eq!(s.last_announcement.as_deref(), Some("boom"));
+        fs::remove_file(base.join("fail_check")).unwrap();
+        // pending guard skips a duplicate while the key is held
+        s.pending.insert("switch macbook off".into());
+        let before = calls(&base).matches("switch macbook off").count();
+        s.act(&["switch", "macbook", "off"]);
+        assert_eq!(calls(&base).matches("switch macbook off").count(), before);
+        s.pending.clear();
+
+        // demo apply changes in-memory status only
+        let (dhome, dp) = setup("act-demo");
+        let mut d = Store::with_demo(dp, "1w-normal");
+        d.refresh();
+        d.act(&["switch", "macbook", "off"]);
+        assert_eq!(d.status.as_ref().unwrap().workers[0].up(), Up::Off);
+        assert_eq!(d.last_announcement.as_deref(), Some("MacBook Pro released"));
+        assert!(!calls(&dhome).contains("status"));
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&dhome);
+    }
+
+    #[test]
+    fn save_doctor_ssh_tools_and_board_action() {
+        let (base, p) = setup("ops");
+        write(
+            &p.config(),
+            r#"{"version":1,"role":"host","dataRoot":"/old","workers":[{"name":"macbook","lan":"mb-lan"}],"telegram":{"chatId":"42"},"tools":{"exclude":["x"],"versions":[{"check":"c"}]}}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        put_board_fixture(&base, false);
+        put_doctor_fixture(&base);
+        put_ssh_fixture(&base);
+        put_tools_fixture(&base);
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        let mut c = Config::parse(
+            br#"{"version":1,"role":"host","dataRoot":" /Volumes/W ","workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        )
+        .unwrap();
+        c.poll_seconds = 30;
+        s.save(&c).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(base.join("config.in")).unwrap()).unwrap();
+        assert_eq!(saved["dataRoot"], "/Volumes/W");
+        assert_eq!(saved["telegram"]["chatId"], "42");
+        assert!(saved["tools"].get("versions").is_some());
+        assert!(calls(&base).contains("config set"));
+        write(&base.join("fail_config"), "");
+        assert!(s.save(&c).unwrap_err().contains("boom"));
+        fs::remove_file(base.join("fail_config")).unwrap();
+
+        put_doctor_fixture(&base);
+        let doc = s.doctor(None).unwrap();
+        assert!(doc.ok);
+        assert!(!base.join("draft.seen").exists());
+        let doc2 = s.doctor(Some(&c)).unwrap();
+        assert!(doc2.ok);
+        let seen = fs::read(base.join("draft.seen")).unwrap();
+        assert_eq!(seen, c.encoded());
+        let env_path = fs::read_to_string(base.join("env.log")).unwrap();
+        assert!(!Path::new(env_path.trim()).exists(), "draft temp removed");
+
+        put_tools_fixture(&base);
+        let tools = s.tools().unwrap();
+        assert_eq!(tools.workers[0].name, "macbook");
+        let ssh = s.ssh_test(" macbook-lan ").unwrap();
+        assert!(ssh.ok && ssh.alias == "macbook-lan");
+        assert!(s.ssh_test("   ").is_none());
+        write(&base.join("fail_ssh-test"), "");
+        let bad = s.ssh_test("macbook-lan").unwrap();
+        assert!(!bad.ok && bad.error.as_deref() == Some("boom"));
+        fs::remove_file(base.join("fail_ssh-test")).unwrap();
+
+        write(&base.join("board_action.json"), r#"{"result":"ready"}"#);
+        assert_eq!(s.board_action("answer", "id1", Some("hello")), "ready");
+        assert_eq!(fs::read_to_string(base.join("board.in")).unwrap(), "hello");
+        assert!(calls(&base).contains("board answer id1 --json"));
+        write(&base.join("board_action.json"), r#"{"result":"changed"}"#);
+        write(&base.join("board_exit4"), "");
+        assert_eq!(s.board_action("close", "id1", None), "changed");
+        fs::remove_file(base.join("board_exit4")).unwrap();
+        write(&base.join("fail_board"), "");
+        assert_eq!(s.board_action("close", "id1", None), "error:boom");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quota_look_at_card_state_and_problems() {
+        let (base, p) = setup("look");
+        let mut s = Store::new(p);
+        s.demo = None;
+        s.has_config = true;
+        s.role = Some("host".into());
+        s.quota_low = 10;
+        s.status = Demo::status("v13");
+        s.quota = Demo::quota(false);
+        s.health = Demo::health();
+        s.sync = Demo::sync("failed");
+        s.seen_failures_at = 0;
+        assert_eq!(s.quota_problems(), 2);
+        let look = s.look_at();
+        assert!(
+            look.iter()
+                .any(|l| l.title == "Codex on Mac mini: 9% left in the 5-hour window")
+        );
+        assert!(
+            look.iter()
+                .any(|l| l.title == "Codex on Mac Studio needs login")
+        );
+        assert!(
+            look.iter()
+                .any(|l| l.title == "Mac Studio: 5 items to look at")
+        );
+        assert!(look.iter().any(|l| {
+            l.title
+                .starts_with("MacBook Air has been at its password screen since ")
+        }));
+        assert_eq!(look.len(), 4);
+        // card states and counts
+        let ws = s.workers().to_vec();
+        assert_eq!(s.card_state(&ws[0]), HCardState::Healthy);
+        assert_eq!(s.card_state(&ws[1]), HCardState::Problems);
+        assert_eq!(s.card_state(&ws[2]), HCardState::Locked);
+        assert_eq!(s.worker_problems(), 2);
+        let mut offw = ws[0].clone();
+        offw.switch = "off".into();
+        offw.reason = Some("manual".into());
+        assert_eq!(s.card_state(&offw), HCardState::Off);
+        let mut lost = ws[0].clone();
+        lost.switch = "off".into();
+        lost.reason = Some("unreachable".into());
+        assert!(lost.wanted());
+        assert_eq!(s.card_state(&lost), HCardState::Lost);
+        let mut down = ws[0].clone();
+        down.switch = "off".into();
+        down.reason = Some("manual".into());
+        assert!(!down.wanted());
+        // history failures counted against seen_failures_at
+        s.history = Demo::history("v13");
+        assert_eq!(s.unseen_failures(), 2);
+        s.fixed_now = Some(1_800_000_000);
+        s.mark_failures_seen();
+        assert_eq!(s.unseen_failures(), 0);
+        assert_eq!(s.link(&ws[0]), Link::Cable);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_quota_keychain_awake_hold_flags_and_update_gate() {
+        let (base, p) = setup("quota");
+        write(
+            &p.config(),
+            r#"{"role":"worker","dataRoot":"/d","worker":{"keepAwake":true},"quota":{"auto":true,"minutes":5},"update":{"auto":true}}"#,
+        );
+        write(
+            &base.join("status.json"),
+            r#"{"ts":"2026-12-21T10:39:36+08:00","role":"worker","cpuPct":10,"memFreeBytes":1000,"diskFreeBytes":2000,"ssd":true,"ports":{},"jobs":[]}"#,
+        );
+        put_quota_fixture(&base);
+        write(
+            &base.join("awake.json"),
+            r#"{"want":1,"sleepDisabled":true,"rule":true,"reason":"job","ac":false,"jobs":2}"#,
+        );
+        write(
+            &base.join("update.json"),
+            r#"{"checkedAt":"2026-12-21T10:00:00+08:00","okAt":null,"error":null,"current":"1.4.5","cli":"1.4.5","latest":"1.4.6","available":true,"publishedAt":null,"url":null,"notes":null,"blocked":null,"devCli":false}"#,
+        );
+        write(
+            &p.update_file(),
+            r#"{"checkedAt":"2026-12-21T10:00:00+08:00","current":"1.4.5","latest":"1.4.6","available":true}"#,
+        );
+        write(
+            &p.sync_file(),
+            r#"{"workers":[{"name":"studio","app":"1.2.0","state":"pending","reason":"busy","since":null}]}"#,
+        );
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.manage_awake = false;
+        s.refresh();
+        assert_eq!(s.role.as_deref(), Some("worker"));
+        assert!(s.awake.is_some());
+        assert_eq!(s.awake_flags(), ["-i", "-s"]);
+        assert!(calls(&base).contains("awake --json"));
+        assert!(calls(&base).contains("quota --json"));
+        assert!(s.quota.is_some());
+        assert_eq!(s.sync.len(), 1);
+        assert_eq!(s.outgoing.len(), 0, "worker posts nothing");
+        // auto check gated once per hour on a worker
+        let n1 = calls(&base).matches("update --check --auto --json").count();
+        s.refresh();
+        let n2 = calls(&base).matches("update --check --auto --json").count();
+        assert_eq!(n1, 1);
+        assert_eq!(n2, 1);
+        s.load_update(true);
+        assert!(calls(&base).contains("update --check --json"));
+        s.load_quota(true);
+        assert!(calls(&base).contains("quota --json --keychain"));
+        assert!(!s.quota_reading);
+        s.hold_awake(&[]);
+        assert!(s.awake_flags().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_install_result_mark_seen_and_ssd_since() {
+        let (base, p) = setup("install");
+        let mut s = Store::new(p.clone());
+        s.app_version = "1.4.5".into();
+        write(&p.update_run_log(), "installed Sidekick 1.4.5\n");
+        s.read_install_result();
+        assert!(s.show_update);
+        assert_eq!(
+            s.update_note.as_ref().map(|n| (n.text.as_str(), n.tone)),
+            Some(("Sidekick was updated to 1.4.5.", Tone::Ok))
+        );
+        assert!(!p.update_run_log().exists());
+        write(&p.update_run_log(), "old app is back\n");
+        s.show_update = false;
+        s.read_install_result();
+        assert!(s.show_update);
+        assert_eq!(s.update_note.as_ref().map(|n| n.tone), Some(Tone::Fail));
+        // old run log is ignored and kept
+        write(&p.update_run_log(), "installed Sidekick 1.4.5\n");
+        s.fixed_now = Some(now_epoch() + 3600);
+        s.read_install_result();
+        assert!(p.update_run_log().exists());
+
+        s.fixed_now = Some(1_800_000_000);
+        s.history = vec![JobRecord {
+            id: "f".into(),
+            status: Some("failed".into()),
+            exit: Some(1),
+            start: 1_700_000_000,
+            ..Default::default()
+        }];
+        assert_eq!(s.unseen_failures(), 1);
+        s.mark_failures_seen();
+        assert_eq!(s.unseen_failures(), 0);
+        let w = Worker {
+            name: "macbook".into(),
+            kind: None,
+            switch: "on".into(),
+            reason: None,
+            since: None,
+            path: None,
+            latency_ms: None,
+            ssd: None,
+            ports: None,
+            cpu_pct: None,
+            mem_free_bytes: None,
+            disk_free_bytes: None,
+            iface: None,
+            busy: None,
+            running: None,
+            max_jobs: None,
+            waiting: None,
+        };
+        let a = s.ssd_since(&w);
+        let b = s.ssd_since(&w);
+        assert_eq!(a, b);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn demo_store_refresh_board_action_quota_ssh_tools_doctor() {
+        let (base, p) = setup("demo");
+        let mut s = Store::with_demo(p.clone(), "v13");
+        s.refresh();
+        assert!(s.status.is_some());
+        assert_eq!(s.role.as_deref(), Some("host"));
+        assert_eq!(s.history.len(), 4);
+        assert!(s.board.is_some());
+        assert!(s.quota.is_some() && !s.health.is_empty() && s.update.is_some());
+        assert_eq!(s.sync.len(), 1);
+        assert_eq!(s.checked_at, Some(Demo::now_for("v13")));
+        assert_eq!(s.seen_failures_at, Demo::seen_failures_at());
+        assert_eq!(s.app_version, "1.3.0");
+        assert_eq!(s.unseen_failures(), 2);
+        s.mark_failures_seen();
+        assert_eq!(s.unseen_failures(), 0);
+        let before = s.board.as_ref().unwrap().cards.len();
+        assert_eq!(
+            s.board_action("answer", "hermes-kanban:t_ex01", Some("ok")),
+            "ready"
+        );
+        assert_eq!(s.board.as_ref().unwrap().cards.len(), before - 1);
+        let sha = s.ssh_test("air-vpn").unwrap();
+        assert!(!sha.ok && sha.error.as_deref().unwrap().contains("timed out"));
+        assert!(sha.fix.is_some());
+        assert!(s.ssh_test("macbook-lan").unwrap().ok);
+        assert_eq!(s.tools().unwrap().workers.len(), 3);
+        assert!(!s.doctor(None).unwrap().ok);
+        s.load_quota(true);
+        assert!(s.demo_keychain_allowed);
+        assert_eq!(s.quota.as_ref().unwrap().machines[0].sources[0].state, "ok");
+        assert!(calls(&base).is_empty(), "demo never calls the CLI");
+
+        let mut w = Store::with_demo(p.clone(), "v13-worker");
+        w.refresh();
+        assert_eq!(w.role.as_deref(), Some("worker"));
+        assert_eq!(
+            w.quota.as_ref().unwrap().machines[0].sources[1].state,
+            "permit"
+        );
+        w.load_quota(true);
+        assert_eq!(w.quota.as_ref().unwrap().machines[0].sources[1].state, "ok");
+        let _ = fs::remove_dir_all(&base);
+    }
+}
