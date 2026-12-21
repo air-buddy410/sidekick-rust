@@ -78,6 +78,7 @@ impl Machine {
     pub fn same_as(&self, h: Option<&Machine>) -> bool {
         let Some(h) = h else { return false };
         if self.name == "host"
+            || self.name == h.name
             || self.sources.is_empty()
             || !self.sources.iter().all(|s| s.state == "ok")
             || !h.sources.iter().all(|s| s.state == "ok")
@@ -92,6 +93,12 @@ impl Machine {
                     .is_some_and(|x| x.wins() == s.wins())
         })
     }
+}
+
+/// D-25/C-4: fold a machine into the host's line only when a different host row with numbers was
+/// already drawn above it (a worker's local machine is never folded into itself).
+pub fn folds_into_host(m: &Machine, h: Option<&Machine>, host_before: bool) -> bool {
+    host_before && h.is_some_and(|h| !h.sources.is_empty() && m.same_as(Some(h)))
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -442,5 +449,29 @@ mod tests {
         assert!(quota_head(10).contains("10%"));
         assert!(quota_head(0).ends_with("off."));
         assert!(!quota_head(0).contains("10%"));
+    }
+
+    #[test]
+    fn worker_local_never_folds_into_itself_and_host_rows_still_fold() {
+        let q = Demo::quota(true).unwrap();
+        let local = &q.machines[0];
+        assert_eq!(local.name, "local");
+        assert!(!local.same_as(Some(local)));
+        assert!(!folds_into_host(local, Some(local), true));
+        let mut single = local.clone();
+        single.sources.truncate(1);
+        single.sources[0].windows.as_mut().unwrap()[0].used_pct = 91.0;
+        assert!(!single.same_as(Some(&single)));
+        assert!(!folds_into_host(&single, Some(&single), true));
+        assert_eq!(single.sources[0].wins()[0].used_pct, 91.0);
+
+        let qh = Demo::quota(false).unwrap();
+        let host = qh.machines.iter().find(|m| m.name == "host");
+        let mb = &qh.machines[1];
+        assert_eq!(mb.name, "macbook");
+        assert!(mb.same_as(host));
+        assert!(folds_into_host(mb, host, true));
+        assert!(!folds_into_host(mb, host, false));
+        assert!(!folds_into_host(host.unwrap(), host, false));
     }
 }

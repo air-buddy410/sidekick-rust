@@ -27,7 +27,7 @@ use objc2_foundation::{
 use sidekick_app::glyph;
 use sidekick_app::model::{Problem, hm};
 use sidekick_app::platform::post_notification;
-use sidekick_app::store::Store;
+use sidekick_app::store::{SharedStore, Store};
 use sidekick_app::strings::{t, tf};
 use sidekick_app::theme::{Tokens, tokens};
 use sidekick_app::view::{
@@ -35,8 +35,9 @@ use sidekick_app::view::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 define_class!(
@@ -184,7 +185,7 @@ pub struct Ui {
     pub win: Option<window::Win>,
     /// what the views draw: a copy of the shared Store from the last refresh or action
     pub store: Store,
-    shared: Arc<Mutex<Store>>,
+    shared: SharedStore,
     /// asks the poll thread for a refresh now (panel opened)
     poke: Sender<()>,
     /// actions still running (switch, fix, refresh): their controls show a spinner
@@ -219,24 +220,6 @@ thread_local! {
 
 pub fn mtm() -> MainThreadMarker {
     MainThreadMarker::new().expect("UI code runs on the main thread")
-}
-
-fn lock(s: &Mutex<Store>) -> MutexGuard<'_, Store> {
-    s.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// After a refresh or an action, on the worker thread: what the copy needs that a draw cannot
-/// compute without writing (the first time a lost SSD was seen).
-fn prep(s: &mut Store) {
-    let lost: Vec<_> = s
-        .workers()
-        .iter()
-        .filter(|w| w.up() == sidekick_app::model::Up::Up && w.ssd == Some(false))
-        .cloned()
-        .collect();
-    for w in &lost {
-        s.ssd_since(w);
-    }
 }
 
 /// Install stages are read every 500 ms while `sidekick update` runs (Swift `Update.swift`).
@@ -291,7 +274,12 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     // readInstallResult found a result: S20 shows it once (Update.swift)
     let update_sheet = store.show_update;
     let copy = store.clone();
-    let shared = Arc::new(Mutex::new(store));
+    let shared = SharedStore::with_publisher(
+        store,
+        Arc::new(|copy: Store| {
+            DispatchQueue::main().exec_async(move || show(copy));
+        }),
+    );
     let poll = shared.clone();
     UI.set(Some(Ui {
         item,
@@ -322,51 +310,48 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     std::thread::spawn(move || {
         let mut last_refresh: Option<Instant> = None;
         let mut last_stage: Option<Instant> = None;
+        let refreshing = Arc::new(AtomicBool::new(false));
         loop {
-            let (wait, notes) = {
-                let mut s = lock(&poll);
-                let now = Instant::now();
-                let since = |t: Option<Instant>| {
-                    t.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
-                };
-                let due = poll_due(
-                    since(last_refresh),
-                    since(last_stage),
-                    s.installing(),
-                    s.poll_seconds,
-                );
-                if due.stage && s.poll_install() {
-                    last_stage = Some(Instant::now());
-                }
-                if due.refresh {
-                    s.refresh();
-                    last_refresh = Some(Instant::now());
-                }
-                prep(&mut s);
-                let copy = s.clone();
-                let now = Instant::now();
-                let since = |t: Option<Instant>| {
-                    t.map_or(Duration::MAX, |t| now.saturating_duration_since(t))
-                };
-                let wait = poll_due(
-                    since(last_refresh),
-                    since(last_stage),
-                    s.installing(),
-                    s.poll_seconds,
-                )
-                .wait;
-                // Notifications: the pure list from `notifications()`; demo stays quiet.
-                let notes = if s.demo.is_some() {
-                    Vec::new()
-                } else {
-                    std::mem::take(&mut s.outgoing)
-                };
-                DispatchQueue::main().exec_async(move || show(copy));
-                (wait, notes)
-            };
-            for n in notes {
+            let now = Instant::now();
+            let since =
+                |t: Option<Instant>| t.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+            let due = poll_due(
+                since(last_refresh),
+                since(last_stage),
+                poll.installing(),
+                poll.poll_seconds(),
+            );
+            if due.stage {
+                poll.poll_install();
+                last_stage = Some(Instant::now());
+            }
+            if due.refresh && !refreshing.load(Ordering::SeqCst) {
+                refreshing.store(true, Ordering::SeqCst);
+                last_refresh = Some(Instant::now());
+                let r = poll.clone();
+                let flag = refreshing.clone();
+                std::thread::spawn(move || {
+                    r.refresh();
+                    flag.store(false, Ordering::SeqCst);
+                });
+            }
+            for n in poll.take_outgoing() {
                 post_notification(&n.id, &n.title, &n.body);
             }
+            let now = Instant::now();
+            let since =
+                |t: Option<Instant>| t.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+            let mut wait = poll_due(
+                since(last_refresh),
+                since(last_stage),
+                poll.installing(),
+                poll.poll_seconds(),
+            )
+            .wait;
+            if refreshing.load(Ordering::SeqCst) {
+                wait = Duration::from_millis(100);
+            }
+            wait = wait.min(Duration::from_millis(500));
             match rx.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -411,13 +396,13 @@ pub fn render_all() {
 }
 
 /// Runs `job` on the shared Store off the main thread; `key` marks the controls busy meanwhile.
-pub fn bg(key: String, job: impl FnOnce(&mut Store) + Send + 'static, after: Option<fn()>) {
+pub fn bg(key: String, job: impl FnOnce(SharedStore) + Send + 'static, after: Option<fn()>) {
     bg_min(key, job, after, Duration::ZERO);
 }
 
 fn bg_min(
     key: String,
-    job: impl FnOnce(&mut Store) + Send + 'static,
+    job: impl FnOnce(SharedStore) + Send + 'static,
     after: Option<fn()>,
     min_busy: Duration,
 ) {
@@ -433,22 +418,17 @@ fn bg_min(
     };
     render_all();
     std::thread::spawn(move || {
-        let mut s = lock(&shared);
-        job(&mut s);
-        prep(&mut s);
-        let copy = s.clone();
+        job(shared.clone());
+        shared.publish();
         let delay = min_busy.saturating_sub(started.elapsed());
-        // Enqueue while holding the Store lock so snapshots arrive on main in completion order.
         DispatchQueue::main().exec_async(move || {
             if delay.is_zero() {
                 UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
-                show(copy);
+                render_all();
                 if let Some(f) = after {
                     f();
                 }
             } else {
-                // publish first while still busy; the delayed clear must not reorder snapshots
-                show(copy);
                 let finish = move || {
                     UI.with_borrow_mut(|u| u.as_mut().map(|u| u.pending.remove(&key)));
                     match after {
@@ -464,7 +444,6 @@ fn bg_min(
                 }
             }
         });
-        drop(s);
     });
 }
 
@@ -476,7 +455,7 @@ pub fn mark_failures_seen() {
         Some(u.shared.clone())
     });
     if let Some(s) = shared {
-        std::thread::spawn(move || lock(&s).mark_failures_seen());
+        std::thread::spawn(move || s.mark_failures_seen());
     }
 }
 
@@ -511,7 +490,7 @@ fn set_worker(name: String, on: bool) {
     bg(
         switch_key(&name, on),
         move |s| {
-            if let Some(w) = s.status.as_ref().and_then(|st| st.worker(&name)).cloned() {
+            if let Some(w) = s.worker(&name) {
                 s.set_worker(&w, on);
             }
         },
@@ -529,7 +508,7 @@ pub fn refresh_now() {
     // U134: the button answers for at least 0.6 s, then shows "Checked hh:mm" briefly.
     bg_min(
         REFRESH.into(),
-        Store::refresh,
+        |s| s.refresh(),
         Some(refresh_done),
         Duration::from_millis(600),
     );
@@ -575,12 +554,16 @@ pub fn load_page(p: Page) {
     }
 }
 
-fn worker_job(key: String, name: String, job: fn(&mut Store, &sidekick_app::model::Worker)) {
+fn worker_job(
+    key: String,
+    name: String,
+    job: impl FnOnce(&SharedStore, &sidekick_app::model::Worker) + Send + 'static,
+) {
     bg(
         key,
         move |s| {
-            if let Some(w) = s.status.as_ref().and_then(|st| st.worker(&name)).cloned() {
-                job(s, &w);
+            if let Some(w) = s.worker(&name) {
+                job(&s, &w);
             }
         },
         None,
@@ -598,7 +581,10 @@ pub fn perform(s: Surface, a: Act) {
             (None, _) => window::open(Some(Page::Setup)),
             (Some(key), Some(args)) => bg(
                 key,
-                move |st| st.act(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+                move |st| {
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    st.act(&refs);
+                },
                 None,
             ),
             _ => refresh_now(),
@@ -642,7 +628,7 @@ pub fn perform(s: Surface, a: Act) {
         Act::UpdateClose(later) => {
             with_ui(|u| u.update_sheet = false);
             if later {
-                bg("update later".into(), Store::set_update_later, None);
+                bg("update later".into(), |st| st.set_update_later(), None);
             }
             window::render_if_visible();
         }
@@ -660,23 +646,19 @@ pub fn perform(s: Surface, a: Act) {
                 &t("Install"),
             ) {
                 // the poll thread follows the stages every 500 ms once it sees the installer
-                bg("update install".into(), Store::install_update, Some(poke));
+                bg(
+                    "update install".into(),
+                    |st| st.install_update(),
+                    Some(poke),
+                );
             }
         }
-        Act::CancelInstall => bg("update cancel".into(), Store::cancel_install, None),
+        Act::CancelInstall => bg("update cancel".into(), |st| st.cancel_install(), None),
         Act::CardMain(id) => pages::card_main(&id),
         Act::CardClose(id) => pages::card_close(&id),
         Act::OpenCard(id) => pages::open_card(&id),
         Act::OpenUrl(url) => pages::open_https(&url),
-        Act::WatchInstall => bg(
-            pages::WATCH.into(),
-            |s| {
-                // Swift ignores the result too: the banner stays while watch does not run
-                let _ = s.paths.run_cli(&["watch", "install"], None, &[], &[0]);
-                s.load_board(false, false);
-            },
-            None,
-        ),
+        Act::WatchInstall => bg(pages::WATCH.into(), |s| s.watch_install(), None),
         Act::AllDone => {
             with_ui(|u| u.all_done = true);
             window::render_if_visible();
@@ -692,7 +674,7 @@ pub fn perform(s: Surface, a: Act) {
             None,
         ),
         Act::CheckUpdates(name) => {
-            worker_job(format!("updates {name}"), name, Store::check_updates)
+            worker_job(format!("updates {name}"), name, |s, w| s.check_updates(w))
         }
         Act::PushApp(name) => {
             let (title, have, app) = UI
@@ -715,7 +697,7 @@ pub fn perform(s: Surface, a: Act) {
                 ),
                 &t("Update app"),
             ) {
-                worker_job(format!("updates push {name}"), name, Store::push_app);
+                worker_job(format!("updates push {name}"), name, |s, w| s.push_app(w));
             }
         }
         Act::OpenUpdateSettings(name) => bg(
@@ -723,7 +705,7 @@ pub fn perform(s: Surface, a: Act) {
             move |s| s.open_update_settings(&name),
             None,
         ),
-        Act::CloseUpdates => bg("close updates".into(), |s| s.updates = None, None),
+        Act::CloseUpdates => bg("close updates".into(), |s| s.close_updates(), None),
         Act::About => about(mtm),
         Act::Settings => window::open(Some(Page::Settings)),
         Act::Quit => NSApplication::sharedApplication(mtm).terminate(None),

@@ -4,6 +4,7 @@ use crate::node::{Ctx, entries, json_file};
 use crate::run::cap;
 use crate::{bash, bash_ok, bash_out, die, iso, js, now_s, qnow, sq, usage};
 use serde_json::{Map, Value};
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -268,16 +269,36 @@ fn mv_cmd(a: &str, b: &str) -> bool {
     bash_ok(&format!("mv {} {}", sq(a), sq(b)))
 }
 
-fn uswap(a: &str, b: &str) -> bool {
-    let ruby = env_nonempty("SIDEKICK_RUBY").unwrap_or_else(|| "/usr/bin/ruby".into());
+fn ruby_swap(ruby: &str, a: &str, b: &str) -> bool {
     let script = r#"require "fiddle"; f = Fiddle::Function.new(Fiddle.dlopen(nil)["renamex_np"], [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT], Fiddle::TYPE_INT); exit(f.call(ARGV[0], ARGV[1], 2) == 0 ? 0 : 1)"#;
-    Command::new(&ruby)
+    Command::new(ruby)
         .args(["-e", script, a, b])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+fn native_swap(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (CString::new(a), CString::new(b)) else {
+        return false;
+    };
+    // SAFETY: renamex_np only reads the two NUL-terminated path strings during the call and
+    // RENAME_SWAP exchanges them atomically.
+    unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) == 0 }
+}
+
+fn uswap_with(a: &str, b: &str, ruby_override: Option<&str>) -> bool {
+    match ruby_override {
+        Some(ruby) => ruby_swap(ruby, a, b),
+        None => native_swap(a, b),
+    }
+}
+
+fn uswap(a: &str, b: &str) -> bool {
+    let ruby = env_nonempty("SIDEKICK_RUBY");
+    uswap_with(a, b, ruby.as_deref())
 }
 
 fn queue_info(ctx: &Ctx, msg: &str) -> bool {
@@ -1336,5 +1357,85 @@ mod tests {
         assert_eq!(raw_value(v.get("b").unwrap()).as_deref(), Some("true"));
         assert_eq!(raw_value(v.get("c").unwrap()), None);
         assert_eq!(raw_value(v.get("d").unwrap()).as_deref(), Some("2"));
+    }
+
+    fn uswap_tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sk-uswap-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn uswap_native_swaps_two_files() {
+        let dir = uswap_tmp("ok");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        assert!(uswap_with(a.to_str().unwrap(), b.to_str().unwrap(), None));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "A");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uswap_native_missing_target_fails() {
+        let dir = uswap_tmp("notarget");
+        let (a, b) = (dir.join("a"), dir.join("missing"));
+        fs::write(&a, "A").unwrap();
+        assert!(!uswap_with(a.to_str().unwrap(), b.to_str().unwrap(), None));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert!(!b.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uswap_native_missing_source_fails() {
+        let dir = uswap_tmp("nosource");
+        let (a, b) = (dir.join("missing"), dir.join("b"));
+        fs::write(&b, "B").unwrap();
+        assert!(!uswap_with(a.to_str().unwrap(), b.to_str().unwrap(), None));
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert!(!a.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uswap_ruby_override_false_prevents_native_swap() {
+        let dir = uswap_tmp("rubyfalse");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        assert!(!uswap_with(
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            Some("/usr/bin/false")
+        ));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uswap_ruby_override_runs_instead_of_native() {
+        let dir = uswap_tmp("rubyscript");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let ruby = dir.join("fake-ruby");
+        fs::write(
+            &ruby,
+            "#!/bin/sh\na=$3; b=$4; t=\"$a.tmp\"\n/bin/mv \"$a\" \"$t\" && /bin/mv \"$b\" \"$a\" && /bin/mv \"$t\" \"$b\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&ruby, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(uswap_with(
+            a.to_str().unwrap(),
+            b.to_str().unwrap(),
+            Some(ruby.to_str().unwrap())
+        ));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "A");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

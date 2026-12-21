@@ -15,12 +15,16 @@ pub fn notification_auth_allowed(bundle_id: Option<&str>) -> bool {
     bundle_id.is_some()
 }
 
+fn bundle_identifier() -> Option<String> {
+    NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+}
+
 /// R9: asks for alert+sound permission once (Swift `Store.init`); the answer is ignored.
 pub fn request_notification_auth() {
     use objc2_user_notifications::{UNAuthorizationOptions, UNUserNotificationCenter};
-    let id = NSBundle::mainBundle()
-        .bundleIdentifier()
-        .map(|id| id.to_string());
+    let id = bundle_identifier();
     if !notification_auth_allowed(id.as_deref()) {
         return;
     }
@@ -36,6 +40,10 @@ pub fn post_notification(id: &str, title: &str, body: &str) {
     use objc2_user_notifications::{
         UNMutableNotificationContent, UNNotificationRequest, UNUserNotificationCenter,
     };
+    let bundle = bundle_identifier();
+    if !notification_auth_allowed(bundle.as_deref()) {
+        return;
+    }
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(title));
     content.setBody(&NSString::from_str(body));
@@ -109,9 +117,25 @@ pub fn login_agent_on(home: &Path) -> bool {
     login_agent_path(home).is_file()
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Swift `writeLoginAgent` plist: `/usr/bin/open -a <bundle>` runs at load.
 pub fn login_agent_plist(bundle_path: &str) -> String {
-    let (label, bundle) = (LOGIN_AGENT_LABEL, bundle_path);
+    let label = LOGIN_AGENT_LABEL;
+    let bundle = xml_escape(bundle_path);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -294,6 +318,16 @@ mod tests {
     }
 
     #[test]
+    fn notifications_are_no_ops_without_a_bundle_identifier() {
+        let bundle = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|id| id.to_string());
+        assert!(bundle.is_none(), "cargo test runs outside an app bundle");
+        assert!(!notification_auth_allowed(bundle.as_deref()));
+        post_notification("sk-test", "Sidekick", "body");
+    }
+
+    #[test]
     fn login_agent_plist_matches_swift_and_set_login_falls_back_to_it() {
         let bundle = "/Applications/Sidekick.app";
         let plist = login_agent_plist(bundle);
@@ -309,6 +343,12 @@ mod tests {
                 "</dict></plist>"
             )
         );
+        let special = "/Applications/A & B <Sidekick> \"x\" 'y'.app";
+        let escaped = login_agent_plist(special);
+        assert!(escaped.contains(
+            "<string>/Applications/A &amp; B &lt;Sidekick&gt; &quot;x&quot; &apos;y&apos;.app</string>"
+        ));
+        assert!(!escaped.contains("<Sidekick>"));
         let home = tmp("agent");
         let calls = RefCell::new(Vec::new());
         // SMAppService refuses an ad-hoc app: the LaunchAgent opens the bundle instead

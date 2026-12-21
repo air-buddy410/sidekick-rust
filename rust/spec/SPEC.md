@@ -64,8 +64,8 @@ state and output, so the app and the existing harness keep working. The user run
   `SIDEKICK_APP` / `SIDEKICK_APP_REMOTE` (default `/Applications/Sidekick.app` / `/Applications`),
   `SIDEKICK_AUTO` / `SIDEKICK_JOB` / `SIDEKICK_AUTO_REAL` (shims and `run --auto`),
   `SIDEKICK_UPDATE_API` / `SIDEKICK_UPDATE_DL` (default GitHub release API/download bases),
-  `SIDEKICK_UPDATE_POLL` (seconds while waiting for host jobs, default 5), `SIDEKICK_RUBY` (swap helper,
-  default `/usr/bin/ruby`),
+  `SIDEKICK_UPDATE_POLL` (seconds while waiting for host jobs, default 5), `SIDEKICK_RUBY` (optional
+  Ruby swap-helper override; by default `update` uses `renamex_np` directly),
   `SIDEKICK_STATS_NOW` (epoch used for the stats week), `SIDEKICK_QUOTA_API_CODEX` / `_CLAUDE` /
   `_OPENROUTER` / `_ANTIGRAVITY` (provider base URLs), `SIDEKICK_TELEGRAM_API` (default
   `https://api.telegram.org`), `SIDEKICK_CLOCK` (`YYYY-MM-DD HH:MM`, fixes board/quota time in tests),
@@ -106,7 +106,8 @@ state and output, so the app and the existing harness keep working. The user run
   `tailscale`, `nc`, `scutil`, `bash` for `brew`/`npm`/`uv`/`sysctl`, `sudo` (awake), `sqlite3` (read-only
   `-json`), `column`, `cksum`, `date`, `security` (Keychain), `hermes` (board actions), `orca`, `mo` and
   `taskpolicy` (clean, in `CLEAN_SH`), `git` (clean ignore check, in `CLEAN_SH`); for update/MCP `zipinfo`,
-  `ditto`, `codesign`, `xattr`, `plutil`, `sw_vers`, `ruby` (`renamex_np`), `launchctl`, `open`, `osascript`,
+  `ditto`, `codesign`, `xattr`, `plutil`, `sw_vers`, `renamex_np` (native `RENAME_SWAP`; `ruby` only when
+  `SIDEKICK_RUBY` is set), `launchctl`, `open`, `osascript`,
   `pgrep`, `pkill`, `curl` (GitHub API/downloads) and the single `self` binary for MCP tool calls; for
   `watch` also `jq` (the bash message/quota/heavy/board programs, so `watch` needs `jq` like bash 1.4.5),
   `getconf`, `id`, `ps` (through `bash -c` for exported test functions), `date`, `/usr/bin/ruby` (static

@@ -192,7 +192,7 @@ The four remaining non-watch commands of bash 1.4.5 are ported with the same out
   cap, asset digest match. `update [--force]`: same blocked checks (git checkout, no app, not writable), bundle
   download with one allowed redirect, sha256 + API digest checks, zip root/`..`/symlink checks via `zipinfo`,
   `ditto` unpack, `codesign`/bundle id/version/Resources `VERSION`/min macOS checks (`v3`/`unewer`), host wait
-  for `run` jobs/queue (unless `--force`), ruby `renamex_np` swap (respects `SIDEKICK_RUBY`) or two moves,
+  for `run` jobs/queue (unless `--force`), native `renamex_np` swap (`SIDEKICK_RUBY` optional override) or two moves,
   reopen/rollback with 15 s/10 s pgrep loops, `~/.sidekick/push`, LaunchAgent kickstart, `update.log`,
   `state/update.json` refresh and host `update sync` unless `update.syncWorkers=false`. `update` on
   INT/TERM/HUP returns 130 after removing the download folder. `update back|--back`: the two moves and reopen,
@@ -469,4 +469,37 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
 - **Notifications without a bundle**: `platform::request_notification_auth` returns early when
   `NSBundle.mainBundle.bundleIdentifier` is nil (`cargo run`, bare binary), since
   UNUserNotificationCenter throws without a bundle; a bundled app requests alert+sound like Swift.
+
+## App wave D4a-fix: lock across I/O, quota worker compare, platform guards, native uswap
+
+- **SharedStore lock across CLI I/O**: `store.rs` `SharedStore` wraps `Arc<Mutex<Store>>` and a publisher
+  callback (`with_publisher` in `ui.rs` queues `show(copy)` on the main queue while the store lock is held,
+  so snapshots arrive in mutation order). Each long operation locks only to gather inputs and mutate the
+  pre-I/O state (`quota_reading`, `update_checking`, `updates_pending`, `install_starting`, `update_stage`),
+  publishes that snapshot, releases the lock for `run_cli`, then locks briefly to merge the result. Every
+  kind has a monotonic `AtomicU64` token (refresh, board, stats, awake, quota, update, updates, settings,
+  push); a merge is dropped if a newer operation of that kind started, and refresh checks its token before
+  each sub-step so a slow old refresh aborts instead of overwriting a newer one. `load_quota` publishes the
+  reading state before the CLI starts; `install_update` publishes Starting/install_starting before spawning
+  and attaches the `Installer` under a brief lock; `poll_install`, `cancel_install`, and the publish/cancel
+  paths never hold the lock during CLI work. `ui.rs` poll loop spawns each `refresh` on its own thread (one
+  in flight) and keeps ticking for `poll_install` every 500 ms, pokes and outgoing notifications; `bg`
+  closures receive `SharedStore` and the UI pending gate still rejects duplicate actions. Tests (fake slow
+  CLI): `slow_refresh_does_not_block_snapshot_poll_cancel_or_actions`,
+  `slow_quota_publishes_reading_before_io_and_clears_it_after`, `slow_push_does_not_block_refresh`,
+  `slow_refresh_result_does_not_overwrite_a_newer_refresh`.
+- **Quota worker compare (TAHAN-3)**: `quota.rs` `Machine::same_as` rejects the same machine name as well
+  as `host`, so a worker's `local` row is never folded into itself; `folds_into_host` requires the host row
+  to be a different machine with sources already drawn above (a worker now shows its own 5h 9% / reset
+  numbers). Host folding for a matching worker is unchanged. Tests:
+  `worker_local_never_folds_into_itself_and_host_rows_still_fold` plus the existing demo fold assertions.
+- **Platform guards**: `platform.rs` `login_agent_plist` XML-escapes `& < > " '` in the bundle path;
+  `post_notification` uses the same bundle-identifier guard as `request_notification_auth` and does nothing
+  outside an app bundle. Tests: `login_agent_plist_matches_swift_and_set_login_falls_back_to_it` (special
+  path escaping) and `notifications_are_no_ops_without_a_bundle_identifier`.
+- **Native uswap**: `update.rs` `uswap` calls `libc::renamex_np(..., RENAME_SWAP)` directly (no Ruby spawn)
+  and keeps `SIDEKICK_RUBY` as an optional override (`ruby_swap` when the env is non-empty), so
+  `SIDEKICK_RUBY=/usr/bin/false` still forces the existing two-move fallback; `uswap_with` is unit-tested
+  for swap success, missing target/source failure, and override use (`uswap_native_*`,
+  `uswap_ruby_override_*`). `tests/compat` is unchanged.
 
