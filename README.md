@@ -13,7 +13,20 @@ It requires macOS 14 or later and runs without Swift or Ruby.
 
 ## Install
 
-Release page: <https://github.com/air-buddy410/sidekick-rust/releases/latest> (`Sidekick-<V>.zip`, `Sidekick-<V>.dmg`, `SHA256SUMS` for the `v<V>` tag). Move `Sidekick.app` to `/Applications` and open it. `sidekick update` follows this repository's releases.
+Release page: <https://github.com/air-buddy410/sidekick-rust/releases/latest> (`Sidekick-<V>.zip`, `Sidekick-<V>.dmg`, `SHA256SUMS` for the `v<V>` tag).
+
+From the terminal (Rust 1.4.5, one bundle with the app, CLI and web server):
+
+    V=1.4.5
+    curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
+    curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
+    (cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)
+    ditto -x -k /tmp/Sidekick-$V.zip /tmp/sk-install
+    rm -rf /Applications/Sidekick.app && ditto /tmp/sk-install/Sidekick.app /Applications/Sidekick.app
+    ln -sf /Applications/Sidekick.app/Contents/Resources/sidekick ~/.local/bin/sidekick
+    open /Applications/Sidekick.app
+
+Or drag `Sidekick.app` from the `.dmg` to Applications. The first time, open the app and pick Host or Worker; the background report and login page are installed from the app (`sidekick watch install` in a shell). `sidekick update` follows this repository's releases.
 
 ## Build
 
