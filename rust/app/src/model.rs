@@ -234,8 +234,6 @@ pub struct JobRecord {
     /// time in the queue; expired = the workers it waited for
     pub wait_ms: Option<i64>,
     pub workers: Option<Vec<String>>,
-    /// v1.4 BSD 12.4: sent by `run --auto` (D-42e)
-    pub auto: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
