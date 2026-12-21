@@ -19,6 +19,7 @@ mod mcp;
 mod node;
 mod quota;
 mod run;
+mod staticsrv;
 mod stats;
 mod status;
 mod telegram;

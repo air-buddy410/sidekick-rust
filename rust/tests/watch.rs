@@ -319,6 +319,92 @@ fn watch_keeps_serving_on_the_startup_port_when_config_port_is_removed() {
 }
 
 #[test]
+fn watch_static_server_runs_in_process_stops_and_restarts_on_a_new_port() {
+    let h = Home::new("static");
+    let data = h.0.join("data");
+    let free_port = || {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let config = |port: u16| {
+        format!(
+            r#"{{"version":1,"role":"host","dataRoot":"{}","pollSeconds":1,"queue":{{"waitMinutes":0}},"quota":{{"auto":false}},"update":{{"auto":false,"syncWorkers":false}},"workers":[{{"name":"w1","kind":"MacBook Air","lan":"w1","maxJobs":1}}],"web":{{"port":{port},"login":false}}}}"#,
+            data.display()
+        )
+    };
+    let watch_dir = h.0.join("home/state/watch");
+    fs::create_dir_all(&watch_dir).unwrap();
+    fs::write(watch_dir.join("parity-at"), format!("{}\n", now())).unwrap();
+    fs::write(h.0.join("remote/w1.down"), "").unwrap();
+    let conf = h.0.join("home/config.json");
+    let log_path = h.0.join("watch.out");
+    let launch = |port: u16| {
+        fs::write(&conf, config(port)).unwrap();
+        h.sk(&["watch"])
+            .stdout(Stdio::from(fs::File::create(&log_path).unwrap()))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let stop = |mut c: std::process::Child| {
+        // SAFETY: SIGTERM to our own watch child; no memory is touched.
+        unsafe { libc::kill(c.id() as libc::pid_t, libc::SIGTERM) };
+        c.wait().unwrap()
+    };
+
+    let port1 = free_port();
+    let child = launch(port1);
+    let watch_pid = child.id() as i32;
+    let up1 = wait_for(10.0, || http_status(port1, "/") == Some(200));
+    let log1 = fs::read_to_string(&log_path).unwrap_or_default();
+    let logged_pid1 = pid_after(&log1, &format!("web page on 127.0.0.1:{port1} (pid "));
+    let status1 = stop(child);
+    let down1 = wait_for(2.0, || http_status(port1, "/").is_none());
+    let released1 = TcpListener::bind(("127.0.0.1", port1)).is_ok();
+
+    let port2 = free_port();
+    let child2 = launch(port2);
+    let watch_pid2 = child2.id() as i32;
+    let up2 = wait_for(10.0, || http_status(port2, "/") == Some(200));
+    let log2 = fs::read_to_string(&log_path).unwrap_or_default();
+    let logged_pid2 = pid_after(&log2, &format!("web page on 127.0.0.1:{port2} (pid "));
+    let status2 = stop(child2);
+    let down2 = wait_for(2.0, || http_status(port2, "/").is_none());
+    let released2 = TcpListener::bind(("127.0.0.1", port2)).is_ok();
+
+    assert!(up1, "static page never answered on {port1}: {log1}");
+    assert_eq!(
+        logged_pid1,
+        Some(watch_pid),
+        "static server is not in the watch process: {log1}"
+    );
+    assert!(status1.success(), "watch did not exit cleanly: {status1:?}");
+    assert!(down1, "static server still answering after SIGTERM");
+    assert!(released1, "port {port1} not released after SIGTERM");
+    assert!(
+        up2,
+        "static page never answered after restart on {port2}: {log2}"
+    );
+    assert_eq!(
+        logged_pid2,
+        Some(watch_pid2),
+        "restarted static server is not in the watch process: {log2}"
+    );
+    assert!(
+        status2.success(),
+        "second watch did not exit cleanly: {status2:?}"
+    );
+    assert!(
+        down2,
+        "restarted static server still answering after SIGTERM"
+    );
+    assert!(released2, "port {port2} not released after SIGTERM");
+}
+
+#[test]
 fn watch_worker_serves_the_host_copy() {
     let h = Home::new("worker");
     h.worker_config();

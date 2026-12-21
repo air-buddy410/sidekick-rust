@@ -240,26 +240,36 @@ codes as bash 1.4.5:
   `watch removed`. `bootout`/`bootstrap` run through `launchctl` on PATH, as bash does.
 - **`web_serve`**: static mode copies `web/index.html` from next to the real binary to `state/web/index.html`
   and writes `state/web/board.json` through the bash jq filter (no `ask/actions/chat`, no `quota`, no
-  `sessions`); it starts `/usr/bin/ruby -run -e httpd -- --bind-address=127.0.0.1 --port=<port>
-  --do-not-reverse-lookup state/web` (or `python3 -m http.server` when Ruby is missing) and logs
-  `web page on 127.0.0.1:<port> (pid <pid>)`. With `web.login=true` it removes the public copies, starts
-  the binary itself (`web-serve <port> <state> <self> <src>`, wave C2c) with `SIDEKICK_WEB_IDLE` (default
-  30) and logs `web page with login on ...`. A mode change stops the old child (SIGTERM + wait) and starts
-  the other mode on the next cycle.
+  `sessions`); it serves `state/web/` from an in-process static server (`src/staticsrv.rs`: thread +
+  nonblocking `TcpListener` bound to 127.0.0.1:<port>) and logs `web page on 127.0.0.1:<port> (pid <pid>)`
+  with the watch process's own pid. No Ruby or Python child is spawned. The server answers GET/HEAD only
+  (405 otherwise) for `/` -> `index.html`, `board.json` and static assets (css/js/svg/png/ico/json/txt
+  content types), 404 for missing files/directories (no listing), rejects `..`/percent-encoded traversal
+  and NUL, canonicalizes and requires the path to stay under `state/web/` (symlinks out are 404), sends
+  `X-Content-Type-Options: nosniff` + `Connection: close`, caps the request line/head size and uses a
+  total 5 s read deadline. It is deliberately a minimal static responder (no ranges, conditional requests
+  or keep-alive). Lifecycle: the handle owns a stop flag and join handle; `stop()` flips the flag and joins
+  the accept thread (listener dropped, port released), and watch stops it on SIGTERM/exit and on a
+  `web.login` mode switch, then starts the other mode on the next cycle. With `web.login=true` it removes
+  the public copies, starts the binary itself (`web-serve <port> <state> <self> <src>`, wave C2c) with
+  `SIDEKICK_WEB_IDLE` (default 30) and logs `web page with login on ...`. A mode change stops the old
+  server (static stop/join or login child SIGTERM + wait) and starts the other mode on the next cycle.
   The loop reloads `config.json` every cycle (as bash `cfg` does), so `web.login`, `pollSeconds` and the
   watch/clean/quota/parity/board settings follow the file while running. `web.port` is read once at startup
   (`WEB_PORT=$(cfg web.port)` in bash `cli/sidekick:97,2860,2893-2905`) and validated like every config load
   (`1024-65535`): a config without `web.port` at startup serves no page, and removing or changing `web.port`
   later neither stops nor moves the running page (`web_serve` still applies the fresh `web.login` on the
-  startup port). The role and the worker list follow the file here (bash keeps those from its startup
-  `load_conf`).
+  startup port). The static page is no longer Ruby (`/usr/bin/ruby -run -e httpd`) or Python
+  (`python3 -m http.server`) — the runtime has no ruby/python fallback. The role and the worker list
+  follow the file here (bash keeps those from its startup `load_conf`).
 - **Web assets**: `rust/web/index.html` and `rust/web/server.rb` are exact copies of `cli/web/` at bash
   1.4.5; `build.rs` copies them to `target/<profile>/web/` next to the binary so `$(dirname SELF)/web`
   matches bash (symlinked CLI resolves to the real binary). `rust/tests/web/{index.html,server.rb}` are the
   copies the compat harness reads through `$HERE/../web` (never edited). Since wave C2c `watch` only reads
   `index.html`; `server.rb` stays as the behavior reference and for the harness, not loaded by `watch`.
-- Deliberate small differences: Rust stops the web child with SIGTERM and waits on exit (bash `kill` only on
-  EXIT and `wait` on mode change) so `watch --once` does not leave a server behind; the board document in
+- Deliberate small differences: Rust stops the web server in-process (static) or with SIGTERM + wait (login
+  child) on exit (bash `kill` only on EXIT and `wait` on mode change) so `watch --once` does not leave a
+  server behind; the board document in
   `watch` is built from the status reading the cycle already took (`board::board_doc`) instead of running
   `status` inside `board_json` a second time; `getconf ARG_MAX` is read as a number in Rust; `ps` in heavy
   sampling goes through `bash -c` so exported test functions work as in bash.

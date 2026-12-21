@@ -109,8 +109,8 @@ state and output, so the app and the existing harness keep working. The user run
   `ditto`, `codesign`, `xattr`, `plutil`, `sw_vers`, `ruby` (`renamex_np`), `launchctl`, `open`, `osascript`,
   `pgrep`, `pkill`, `curl` (GitHub API/downloads) and the single `self` binary for MCP tool calls; for
   `watch` also `jq` (the bash message/quota/heavy/board programs, so `watch` needs `jq` like bash 1.4.5),
-  `getconf`, `id`, `ps` (through `bash -c` for exported test functions), `date`, `/usr/bin/ruby` (static
-  `httpd`), `python3` fallback, `launchctl` and `plutil`.
+  `getconf`, `id`, `ps` (through `bash -c` for exported test functions), `date`, `launchctl` and
+  `plutil` (the static page is served in-process; no ruby/python fallback).
 
 ## Outputs
 
