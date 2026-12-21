@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -116,7 +116,13 @@ fn chmod_x(p: &Path) {
     fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// One Env at a time: `free_port` releases its port before the server binds it, so parallel tests
+/// could pick the same port (or take it during `lockout_survives_restart`'s restart) and talk to
+/// each other's server. Held for the Env's lifetime, after its servers are dropped.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 struct Env {
+    _serial: MutexGuard<'static, ()>,
     root: PathBuf,
     state: PathBuf,
     index: PathBuf,
@@ -127,6 +133,8 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Env {
+        // a failed test poisons the lock; the next Env starts clean all the same
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("sk-websrv-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("state/watch")).unwrap();
@@ -150,6 +158,7 @@ impl Env {
         chmod_x(&cli);
         fs::write(root.join("dscl.want"), "pw\n").unwrap();
         Env {
+            _serial: serial,
             state: root.join("state"),
             index,
             cli,
@@ -1605,6 +1614,7 @@ fn session_idle_zero_expires_and_os_user_is_the_default() {
     let r = get(p, "/board.json", &[("Cookie", &cookie)]);
     assert_eq!(r.status, 401);
     drop(srv);
+    drop(env);
 
     let env2 = Env::new("osuser");
     let srv2 = env2.start_with("30", None);
