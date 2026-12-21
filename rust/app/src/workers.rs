@@ -236,6 +236,14 @@ pub struct Awake {
     pub jobs: Option<i64>,
 }
 
+/// S16 updates panel data (`Store.Updates` in Workers.swift): worker, rows, error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Updates {
+    pub worker: String,
+    pub items: Vec<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
@@ -335,6 +343,49 @@ impl ToolsReport {
     }
 }
 
+/// S16 `health updates <w>`: one row per line with `Title:`, same fields/format as Workers.swift:
+/// title, "needs restart" when `Action: restart`, and the size (KiB -> bytes) when present.
+pub fn parse_updates(out: &str) -> Vec<String> {
+    out.lines()
+        .filter(|l| l.contains("Title:"))
+        .map(|l| {
+            let fields: Vec<&str> = l.split(',').map(str::trim).collect();
+            let v = |k: &str| {
+                fields
+                    .iter()
+                    .find(|f| f.starts_with(k))
+                    .map(|f| f[k.len()..].trim())
+            };
+            let size = v("Size:")
+                .map(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+                .and_then(|s| s.parse::<i64>().ok())
+                .and_then(|kb| fmt_bytes(Some(kb * 1024)));
+            [
+                v("* Title:").or_else(|| v("Title:")).map(str::to_string),
+                l.contains("Action: restart").then(|| t("needs restart")),
+                size,
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+        })
+        .collect()
+}
+
+/// Update.swift demo branch: the four stages shown while installing in `-demo`.
+pub fn demo_install_stages() -> Vec<String> {
+    [
+        "downloading Sidekick 1.3.3",
+        "sha256 matches",
+        "bundle checked",
+        "waiting for 1 running or queued job(s) to finish",
+    ]
+    .iter()
+    .map(|l| stage_text(l))
+    .collect()
+}
+
 /// Design review B-3: the CLI's install stages in the user's words; unknown lines pass through.
 pub fn stage_text(l: &str) -> String {
     if let Some(rest) = l.strip_prefix("downloading Sidekick ") {
@@ -414,6 +465,173 @@ pub fn app_version() -> String {
 /// Helper used by the Store's lookAt: "gb(d)".
 pub fn gb(b: Option<i64>) -> String {
     fmt_bytes(b).unwrap_or_else(|| "–".into())
+}
+
+/// Workers.swift `suhuPath`: `SIDEKICK_SUHU` or the installed reader path.
+pub fn suhu_path() -> std::path::PathBuf {
+    std::env::var_os("SIDEKICK_SUHU")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/local/sbin/sidekick-suhu".into())
+}
+
+/// Swift `FileManager.isExecutableFile(atPath:)`: a regular file with an execute bit.
+pub fn is_executable_file(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Workers.swift `rootOnly`: refuse paths that are not root's or are group/other-writable.
+pub const ROOT_ONLY: &str = r#"ro() { for p in "$@"; do [ -e "$p" ] || continue; s=$(stat -L -f '%u %Lp' "$p"); m=${s#* }; if [ "${s%% *}" != 0 ] || [ $((0$m & 022)) != 0 ]; then echo "$p is writable by an account other than root; nothing installed" >&2; exit 5; fi; done; }"#;
+
+/// Workers.swift `suhuRule`: the one sudoers line for the temperature reader (no arguments allowed).
+pub fn suhu_rule(user: &str) -> String {
+    format!("{user} ALL=(root) NOPASSWD: /usr/local/sbin/sidekick-suhu \"\"")
+}
+
+/// Workers.swift `suhuInstaller`: runs once as root through the admin dialog.
+pub fn suhu_installer(user: &str) -> String {
+    format!(
+        "set -eu\n\
+         t=$(mktemp -d)\n\
+         printf '%s\\n' '#!/bin/sh' 'exec /usr/bin/powermetrics -n 1 -i 1000 --samplers thermal,cpu_power' > \"$t/suhu\"\n\
+         printf '%s\\n' '{rule}' > \"$t/sudoers\"\n\
+         /usr/sbin/visudo -cf \"$t/sudoers\" >/dev/null\n\
+         {root}\n\
+         ro /usr/local /usr/local/sbin /usr/local/sbin/sidekick-suhu /etc/sudoers.d\n\
+         mkdir -p /usr/local/sbin\n\
+         install -o root -g wheel -m 755 \"$t/suhu\" /usr/local/sbin/sidekick-suhu\n\
+         install -o root -g wheel -m 440 \"$t/sudoers\" /etc/sudoers.d/sidekick-suhu\n\
+         rm -rf \"$t\"",
+        rule = suhu_rule(user),
+        root = ROOT_ONLY
+    )
+}
+
+/// Workers.swift `awakeTail`: the exact suffix of the one sudoers line Sidekick installs.
+pub const AWAKE_TAIL: &str =
+    " ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1";
+
+/// Workers.swift `awakeCheck`: root's own check of the line (#digits + exact tail), exit 3 = refused.
+pub fn awake_check() -> String {
+    format!(
+        "u=${{l%% *}}; u=${{u#\\#}}; case $u in ''|*[!0-9]*) exit 3 ;; esac; [ \"$l\" = \"#$u{AWAKE_TAIL}\" ] || exit 3"
+    )
+}
+
+/// Workers.swift `awakeInstaller`: installs /etc/sudoers.d/sidekick-awake and verifies `sudo -n`.
+pub fn awake_installer(line: &str) -> String {
+    format!(
+        "set -eu\n\
+         l='{line}'\n\
+         {check}\n\
+         {root}\n\
+         ro /var/root /etc/sudoers.d\n\
+         t=$(mktemp -d /var/root/sidekick-awake.XXXXXX)\n\
+         printf '%s\\n' \"$l\" > \"$t/rule\"\n\
+         /usr/sbin/visudo -cf \"$t/rule\" >/dev/null\n\
+         install -o root -g wheel -m 440 \"$t/rule\" /etc/sudoers.d/sidekick-awake\n\
+         rm -rf \"$t\"\n\
+         v=$(pmset -g | awk '$1 == \"SleepDisabled\" {{print $2; exit}}'); [ \"$v\" = 1 ] || v=0\n\
+         sudo -u \"#$u\" sudo -n /usr/bin/pmset -a disablesleep \"$v\" || {{ rm -f /etc/sudoers.d/sidekick-awake; exit 4; }}",
+        line = line,
+        check = awake_check(),
+        root = ROOT_ONLY
+    )
+}
+
+/// Swift's regex `^#[0-9]+` + escaped awakeTail + `$`: no free text reaches sudoers.
+pub fn valid_awake_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('#') else {
+        return false;
+    };
+    let n = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    n > 0 && &rest[n..] == AWAKE_TAIL
+}
+
+/// Swift's `^[A-Za-z_][A-Za-z0-9_.-]*$` check before a name goes into a sudo rule.
+pub fn valid_user(user: &str) -> bool {
+    let mut it = user.chars();
+    match it.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    it.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// `NSUserName()`: the current account name from the password database, `$USER` as fallback.
+pub fn user_name() -> String {
+    // SAFETY: getpwuid_r fills a caller-owned buffer; pw_name is copied before the buffer drops.
+    unsafe {
+        let mut buf = vec![0u8; 4096];
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::getuid(),
+            &mut pw,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut res,
+        );
+        if rc == 0 && !res.is_null() && !pw.pw_name.is_null() {
+            return std::ffi::CStr::from_ptr(pw.pw_name)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    std::env::var("USER").unwrap_or_default()
+}
+
+/// Runs the admin script; returns (exit code, stderr). Injectable so tests never open the dialog.
+pub type AdminRunner = fn(&str) -> Result<(i32, String), String>;
+
+/// `/usr/bin/osascript -e do shell script "…" with administrator privileges` (stdout null, stderr pipe).
+pub fn run_admin_osascript(script: &str) -> Result<(i32, String), String> {
+    use std::process::{Command, Stdio};
+    let child = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// Swift's result rule: rc 0 = done, stderr with "-128" = Cancel, anything else = the message.
+pub fn admin_result(r: Result<(i32, String), String>) -> Option<String> {
+    match r {
+        Err(e) => Some(e),
+        Ok((0, _)) => None,
+        Ok((_, err)) if err.contains("-128") => None,
+        Ok((_, err)) => Some(err.trim().to_string()),
+    }
+}
+
+/// Escapes the shell string for AppleScript `do shell script "…"` (Swift's two replacements).
+pub fn osascript_script(sh: &str) -> String {
+    let escaped = sh.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("do shell script \"{escaped}\" with administrator privileges")
+}
+
+/// Validation + osascript script for `installSuhu`; Err = the message shown to the user.
+pub fn suhu_request(user: &str) -> Result<String, String> {
+    if !valid_user(user) {
+        return Err(t("This account name cannot go in a sudo rule."));
+    }
+    Ok(osascript_script(&suhu_installer(user)))
+}
+
+/// Validation + osascript script for `installAwake` (line from `awake rule`).
+pub fn awake_request(line: &str) -> Result<String, String> {
+    if !valid_awake_line(line) {
+        return Err(t("Sidekick could not read the sudo rule for this account."));
+    }
+    Ok(osascript_script(&awake_installer(line)))
 }
 
 #[cfg(test)]
@@ -592,5 +810,135 @@ mod tests {
         assert_eq!(stage_text("bundle checked"), "App checked.");
         assert_eq!(stage_text("x y"), "x y");
         assert_eq!(app_version(), "1.4.5");
+    }
+
+    #[test]
+    fn parse_updates_matches_swift_format() {
+        let out = "Software Update Tool\n\
+                   Finding available software\n\
+                   * Label: macOS Tahoe 27.2.2-27.2.2\n\
+                   \tTitle: macOS Tahoe 27.2.2, Version: 27.2.2, Size: 1953125KiB, Recommended: YES, Action: restart,\n\
+                   * Label: Safari27.2-27.2\n\
+                   \tTitle: Safari, Version: 27.2, Size: 180000KiB, Recommended: YES,\n\
+                   * Label: Xcode\n\
+                   \tTitle: Xcode, Version: 27.2, Size: 2500000KiB,\n\
+                   * Title: Foo, Version: 1\n";
+        assert_eq!(
+            parse_updates(out),
+            [
+                "macOS Tahoe 27.2.2 · needs restart · 2 GB",
+                "Safari · 184 MB",
+                "Xcode · 2.6 GB",
+                "Foo",
+            ]
+        );
+        assert!(parse_updates("").is_empty());
+        assert!(parse_updates("No updates\n").is_empty());
+        assert_eq!(
+            parse_updates("\tTitle: Only, Action: restart"),
+            ["Only · needs restart"]
+        );
+        assert_eq!(parse_updates("\tTitle: NoSize, Size: KiB"), ["NoSize"]);
+    }
+
+    #[test]
+    fn installer_strings_and_validators_match_swift() {
+        assert_eq!(
+            ROOT_ONLY,
+            r#"ro() { for p in "$@"; do [ -e "$p" ] || continue; s=$(stat -L -f '%u %Lp' "$p"); m=${s#* }; if [ "${s%% *}" != 0 ] || [ $((0$m & 022)) != 0 ]; then echo "$p is writable by an account other than root; nothing installed" >&2; exit 5; fi; done; }"#
+        );
+        assert_eq!(
+            suhu_rule("budi"),
+            "budi ALL=(root) NOPASSWD: /usr/local/sbin/sidekick-suhu \"\""
+        );
+        let sh = suhu_installer("budi");
+        assert!(sh.starts_with("set -eu\nt=$(mktemp -d)\nprintf '%s\\n' '#!/bin/sh'"));
+        assert!(sh.contains("printf '%s\\n' 'budi ALL=(root) NOPASSWD: /usr/local/sbin/sidekick-suhu \"\"' > \"$t/sudoers\""));
+        assert!(sh.contains(&format!(
+            "/usr/sbin/visudo -cf \"$t/sudoers\" >/dev/null\n{ROOT_ONLY}\nro /usr/local"
+        )));
+        assert!(sh.ends_with("install -o root -g wheel -m 440 \"$t/sudoers\" /etc/sudoers.d/sidekick-suhu\nrm -rf \"$t\""));
+        assert!(!sh.ends_with('\n'));
+
+        assert_eq!(
+            AWAKE_TAIL,
+            " ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+        );
+        assert_eq!(
+            awake_check(),
+            "u=${l%% *}; u=${u#\\#}; case $u in ''|*[!0-9]*) exit 3 ;; esac; [ \"$l\" = \"#$u ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1\" ] || exit 3"
+        );
+        let line = format!("#501{AWAKE_TAIL}");
+        let aw = awake_installer(&line);
+        assert!(aw.starts_with(&format!("set -eu\nl='{line}'\n{}", awake_check())));
+        assert!(aw.contains("ro /var/root /etc/sudoers.d"));
+        assert!(aw.ends_with("sudo -u \"#$u\" sudo -n /usr/bin/pmset -a disablesleep \"$v\" || { rm -f /etc/sudoers.d/sidekick-awake; exit 4; }"));
+
+        assert!(valid_awake_line(&line));
+        assert!(valid_awake_line(&format!("#0{AWAKE_TAIL}")));
+        assert!(!valid_awake_line(&format!("{line} ")));
+        assert!(!valid_awake_line(&format!("#{AWAKE_TAIL}")));
+        assert!(!valid_awake_line(&format!("#1x{AWAKE_TAIL}")));
+        assert!(!valid_awake_line(""));
+        assert!(!valid_awake_line("budi ALL=(root) NOPASSWD: anything"));
+
+        for ok in ["air_buddy", "_a", "A.b-c_9"] {
+            assert!(valid_user(ok), "{ok}");
+        }
+        for bad in ["", "1budi", "-budi", "bu di", "bu$di", "büdi"] {
+            assert!(!valid_user(bad), "{bad}");
+        }
+
+        // Escaping for AppleScript: backslash first, then quotes.
+        assert_eq!(
+            osascript_script("a \"b\" \\ c"),
+            "do shell script \"a \\\"b\\\" \\\\ c\" with administrator privileges"
+        );
+        assert_eq!(
+            suhu_request("bad name"),
+            Err(t("This account name cannot go in a sudo rule."))
+        );
+        assert_eq!(
+            suhu_request("budi").unwrap(),
+            osascript_script(&suhu_installer("budi"))
+        );
+        assert_eq!(
+            awake_request("nope"),
+            Err(t("Sidekick could not read the sudo rule for this account."))
+        );
+        assert_eq!(
+            awake_request(&line).unwrap(),
+            osascript_script(&awake_installer(&line))
+        );
+    }
+
+    #[test]
+    fn executable_check_and_admin_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sk-suhu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("suhu");
+        assert!(!is_executable_file(&f));
+        std::fs::write(&f, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&f));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&f));
+        assert!(!is_executable_file(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(admin_result(Ok((0, "warn".into()))), None);
+        assert_eq!(
+            admin_result(Ok((1, "osascript: User canceled. (-128)\n".into()))),
+            None
+        );
+        assert_eq!(admin_result(Ok((1, "boom \n".into()))), Some("boom".into()));
+        assert_eq!(
+            admin_result(Err("spawn failed".into())),
+            Some("spawn failed".into())
+        );
+        assert_eq!(user_name(), user_name());
+        assert!(!user_name().is_empty());
     }
 }

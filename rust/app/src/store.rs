@@ -12,12 +12,16 @@ use crate::quota::{
 };
 use crate::strings::{t, tf};
 use crate::workers::{
-    Awake, Doctor, HCardState, Health, SSHResult, SyncFile, SyncW, ToolsReport, UpdateInfo,
-    WorkerStats, app_version, awake_holds, look_count, stage_text,
+    AdminRunner, Awake, Doctor, HCardState, Health, SSHResult, SyncFile, SyncW, ToolsReport,
+    UpdateInfo, Updates, WorkerStats, admin_result, app_version, awake_holds, awake_request,
+    demo_install_stages, is_executable_file, look_count, parse_updates, run_admin_osascript,
+    stage_text, suhu_path, suhu_request, user_name,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +29,39 @@ pub struct Notification {
     pub id: String,
     pub title: String,
     pub body: String,
+}
+
+/// App-only values Swift kept in UserDefaults (`seenFailuresAt`, `updateTriedAt`, `updateLater`),
+/// stored in `state/app-prefs.json` so they survive a restart without touching CLI files.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPrefs {
+    pub seen_failures_at: Option<i64>,
+    pub update_tried_at: Option<i64>,
+    pub update_later: Option<String>,
+}
+
+impl AppPrefs {
+    pub fn load(path: &std::path::Path) -> AppPrefs {
+        std::fs::read(path)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// One running `sidekick update` (S20): the runner thread owns the child, reads the last line of
+/// `state/update/app-run.log` every 500 ms and records the exit code.
+#[derive(Debug)]
+pub struct Installer {
+    pid: i32,
+    state: Mutex<InstallState>,
+}
+
+#[derive(Debug, Default)]
+struct InstallState {
+    stage: Option<String>,
+    rc: Option<i32>,
 }
 
 /// Persistent-in-memory part of `Store.notify()`: what was already announced.
@@ -176,6 +213,15 @@ pub struct Store {
     pub config: Option<Config>,
     pub has_config: bool,
     pub last_update_tried_at: i64,
+    pub update_later_value: Option<String>,
+    pub updates: Option<Updates>,
+    pub updates_pending: Option<String>,
+    pub push_note: Option<Note>,
+    pub suhu_on: bool,
+    pub demo_awake: Option<Awake>,
+    pub admin_runner: AdminRunner,
+    pub telegram_chat: Option<String>,
+    pub installer: Option<Arc<Installer>>,
     pub quota_at: i64,
     pub last_announcement: Option<String>,
     pub demo_keychain_allowed: bool,
@@ -183,6 +229,13 @@ pub struct Store {
     pub demo_update_kind: String,
     pub demo_quota_off: bool,
     pub demo_synced: BTreeSet<String>,
+}
+
+/// The last non-empty line of the update run log in the user's words (Swift `stageFromLog`).
+fn log_stage(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.split('\n').rfind(|l| !l.is_empty())?;
+    Some(stage_text(&line.replace("sidekick: ", "")))
 }
 
 fn now_epoch() -> i64 {
@@ -234,6 +287,7 @@ fn write_private_draft(data: &[u8]) -> Result<(std::path::PathBuf, std::path::Pa
 
 impl Store {
     pub fn new(paths: crate::model::Paths) -> Store {
+        let prefs = AppPrefs::load(&paths.prefs_file());
         Store {
             paths,
             demo: None,
@@ -276,13 +330,22 @@ impl Store {
             update_auto: true,
             show_update: false,
             sync: BTreeMap::new(),
-            seen_failures_at: 0,
+            seen_failures_at: prefs.seen_failures_at.unwrap_or(0),
             last_link: BTreeMap::new(),
             notify_state: NotifyState::default(),
             outgoing: Vec::new(),
             config: None,
             has_config: false,
-            last_update_tried_at: 0,
+            last_update_tried_at: prefs.update_tried_at.unwrap_or(0),
+            update_later_value: prefs.update_later,
+            updates: None,
+            updates_pending: None,
+            push_note: None,
+            suhu_on: false,
+            demo_awake: None,
+            admin_runner: run_admin_osascript,
+            telegram_chat: None,
+            installer: None,
             quota_at: 0,
             last_announcement: None,
             demo_keychain_allowed: false,
@@ -297,6 +360,8 @@ impl Store {
         let mut s = Store::new(paths);
         s.demo = Some(scene.to_string());
         s.seen_failures_at = Demo::seen_failures_at();
+        s.last_update_tried_at = 0;
+        s.update_later_value = None;
         if scene.starts_with("v13") {
             s.app_version = "1.3.0".into();
         }
@@ -637,13 +702,186 @@ impl Store {
 
     pub fn load_awake(&mut self) {
         if self.demo.is_some() {
-            self.awake = Some(Demo::awake());
+            self.awake = Some(self.demo_awake.clone().unwrap_or_else(Demo::awake));
             return;
         }
         if let Ok(d) = self.paths.run_cli(&["awake", "--json"], None, &[], &[0, 1]) {
             // Swift `awake = try? decode(...)`: exit 0 with bad JSON clears the old state.
             self.awake = serde_json::from_slice::<Awake>(&d).ok();
         }
+    }
+
+    /// R82: true when `/usr/local/sbin/sidekick-suhu` (or `SIDEKICK_SUHU`) is executable; demo toggles.
+    pub fn suhu_installed(&self) -> bool {
+        if self.demo.is_some() {
+            return self.suhu_on;
+        }
+        is_executable_file(&suhu_path())
+    }
+
+    /// AC53: only on click; macOS asks for the admin password (no dialog in tests: `admin_runner`).
+    pub fn install_suhu(&mut self) -> Option<String> {
+        if self.demo.is_some() {
+            self.suhu_on = true;
+            return None;
+        }
+        match suhu_request(&user_name()) {
+            Ok(script) => admin_result((self.admin_runner)(&script)),
+            Err(e) => Some(e),
+        }
+    }
+
+    /// R91 A43: only on click; reads the `awake rule` line, installs the sudo rule, reloads `awake`.
+    pub fn install_awake(&mut self) -> Option<String> {
+        if self.demo.is_some() {
+            let mut a = self.demo_awake.clone().unwrap_or_else(Demo::awake);
+            a.rule = Some(true);
+            a.reason = Some("on".into());
+            a.sleep_disabled = Some(true);
+            self.demo_awake = Some(a);
+            self.load_awake();
+            return None;
+        }
+        let line = match self.paths.run_cli(&["awake", "rule"], None, &[], &[0]) {
+            Ok(d) => String::from_utf8_lossy(&d)
+                .trim_matches(|c| c == '\n' || c == '\r')
+                .to_string(),
+            Err(_) => return Some(t("Sidekick could not read the sudo rule for this account.")),
+        };
+        let script = match awake_request(&line) {
+            Ok(s) => s,
+            Err(e) => return Some(e),
+        };
+        match (self.admin_runner)(&script) {
+            Err(e) => Some(e),
+            Ok(r) => {
+                self.load_awake();
+                admin_result(Ok(r))
+            }
+        }
+    }
+
+    /// S16: `health updates <w>` (lists macOS updates, installs nothing). Demo: the brief's two rows.
+    pub fn check_updates(&mut self, w: &Worker) {
+        self.updates_pending = Some(w.name.clone());
+        if self.demo.is_some() {
+            self.updates = Some(Updates {
+                worker: w.name.clone(),
+                items: vec![
+                    format!("macOS Tahoe 27.2.2 · {} · 1.9 GB", t("needs restart")),
+                    "Safari 27.2 · 180 MB".into(),
+                ],
+                error: None,
+            });
+            self.updates_pending = None;
+            return;
+        }
+        self.updates = Some(
+            match self
+                .paths
+                .run_cli(&["health", "updates", &w.name], None, &[], &[0])
+            {
+                Ok(d) => Updates {
+                    worker: w.name.clone(),
+                    items: parse_updates(&String::from_utf8_lossy(&d)),
+                    error: None,
+                },
+                Err(e) => Updates {
+                    worker: w.name.clone(),
+                    items: Vec::new(),
+                    error: Some(e),
+                },
+            },
+        );
+        self.updates_pending = None;
+    }
+
+    /// R75/Q33: `health settings <w>` opens Software Update on the worker's screen.
+    pub fn open_update_settings(&mut self, worker: &str) {
+        if self.demo.is_some() {
+            return;
+        }
+        if let Err(e) = self
+            .paths
+            .run_cli(&["health", "settings", worker], None, &[], &[0])
+            && let Some(u) = &mut self.updates
+        {
+            u.error = Some(e);
+        }
+    }
+
+    /// R81 A36: `app push <w>` copies this Mac's app (only after the user's confirmation in the UI).
+    pub fn push_app(&mut self, w: &Worker) {
+        self.updates_pending = Some(w.name.clone());
+        let ok = tf(
+            "Sidekick app on %@ updated to %@.",
+            &[&w.title(), &self.app_version],
+        );
+        if self.demo.is_some() {
+            self.push_note = Some(Note {
+                text: ok,
+                tone: Tone::Ok,
+            });
+        } else {
+            self.push_note = Some(
+                match self
+                    .paths
+                    .run_cli(&["app", "push", &w.name], None, &[], &[0])
+                {
+                    Ok(_) => Note {
+                        text: ok,
+                        tone: Tone::Ok,
+                    },
+                    Err(e) => Note {
+                        text: e,
+                        tone: Tone::Fail,
+                    },
+                },
+            );
+        }
+        self.load_health(false);
+        self.updates_pending = None;
+    }
+
+    /// S6 Telegram: `telegram set|link|test`; `set` sends the token + newline on stdin. Returns the
+    /// success text shown under the buttons.
+    pub fn telegram_action(&mut self, verb: &str, input: Option<&str>) -> Result<String, String> {
+        let text = match verb {
+            "set" => t("Token saved. Send the bot a message, then press Link chat."),
+            "link" => t("Chat linked."),
+            _ => t("Test message sent."),
+        };
+        if self.demo.is_some() {
+            if verb == "link" {
+                self.telegram_chat = Some("42".into());
+            }
+            return Ok(text);
+        }
+        let stdin = input.map(|s| format!("{}\n", s.trim()));
+        self.paths.run_cli(
+            &["telegram", verb],
+            stdin.as_deref().map(str::as_bytes),
+            &[],
+            &[0],
+        )?;
+        self.read_chat();
+        Ok(text)
+    }
+
+    /// Reads `telegram.chatId` from the raw config.json (the token never comes back from the CLI).
+    pub fn read_chat(&mut self) {
+        if self.demo.is_some() {
+            return;
+        }
+        self.telegram_chat = std::fs::read(self.paths.config())
+            .ok()
+            .and_then(|d| serde_json::from_slice::<Value>(&d).ok())
+            .and_then(|v| {
+                v.get("telegram")
+                    .and_then(|t| t.get("chatId"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            });
     }
 
     pub fn load_quota(&mut self, keychain: bool) {
@@ -742,6 +980,7 @@ impl Store {
             && now - self.last_update_tried_at >= 3600
         {
             self.last_update_tried_at = now;
+            self.save_prefs();
             if let Ok(d) = self.paths.run_cli(
                 &["update", "--check", "--auto", "--json"],
                 None,
@@ -928,6 +1167,43 @@ impl Store {
 
     pub fn mark_failures_seen(&mut self) {
         self.seen_failures_at = self.now();
+        self.save_prefs();
+    }
+
+    /// S20 Later: true when the user already chose Later for this latest version.
+    pub fn update_later(&self) -> bool {
+        match (&self.update, &self.update_later_value) {
+            (Some(u), Some(l)) => u.latest.as_deref() == Some(l.as_str()),
+            _ => false,
+        }
+    }
+
+    /// Stores "Later" for the current newer version (`updateLater` = latest), persisted.
+    pub fn set_update_later(&mut self) {
+        if let Some(u) = &self.update
+            && u.newer()
+        {
+            self.update_later_value = u.latest.clone();
+            self.save_prefs();
+        }
+    }
+
+    fn save_prefs(&self) {
+        if self.demo.is_some() {
+            return;
+        }
+        let prefs = AppPrefs {
+            seen_failures_at: Some(self.seen_failures_at),
+            update_tried_at: Some(self.last_update_tried_at),
+            update_later: self.update_later_value.clone(),
+        };
+        let path = self.paths.prefs_file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(d) = serde_json::to_vec(&prefs) {
+            let _ = std::fs::write(path, d);
+        }
     }
 
     /// U62/U77/U95: hold `/usr/bin/caffeinate <flag> -w <pid>` while the flag is wanted, release
@@ -1180,6 +1456,156 @@ impl Store {
         r
     }
 
+    /// True while a `sidekick update` run is in progress (S20 Cancel button).
+    pub fn installing(&self) -> bool {
+        self.installer.is_some()
+    }
+
+    /// A46: `sidekick update` with its output in `state/update/app-run.log`, truncated first, so
+    /// the stage survives the CLI quitting the app. The runner polls the last line every 500 ms.
+    pub fn install_update(&mut self) {
+        if self.installer.is_some() {
+            return;
+        }
+        self.update_stage = Some(t("Starting…"));
+        self.update_note = None;
+        if self.demo.is_some() {
+            self.update_stage = demo_install_stages().pop();
+            return;
+        }
+        let Some(exe) = self.paths.cli.clone() else {
+            self.update_stage = None;
+            self.update_note = Some(Note {
+                text: t("The sidekick CLI was not found."),
+                tone: Tone::Fail,
+            });
+            return;
+        };
+        let log = self.paths.update_run_log();
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = match std::fs::File::create(&log) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let err_file = match file.try_clone() {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let child = match Command::new(exe)
+            .arg("update")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(err_file))
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.update_stage = None;
+                self.update_note = Some(Note {
+                    text: e.to_string(),
+                    tone: Tone::Fail,
+                });
+                return;
+            }
+        };
+        let inst = Arc::new(Installer {
+            pid: child.id() as i32,
+            state: Mutex::new(InstallState::default()),
+        });
+        self.installer = Some(inst.clone());
+        let log_path = log;
+        std::thread::spawn(move || {
+            let mut child = child;
+            loop {
+                if let Some(stage) = log_stage(&log_path) {
+                    inst.state.lock().unwrap_or_else(|e| e.into_inner()).stage = Some(stage);
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        let rc = st.code().unwrap_or_else(|| st.signal().unwrap_or(0));
+                        inst.state.lock().unwrap_or_else(|e| e.into_inner()).rc = Some(rc);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        inst.state.lock().unwrap_or_else(|e| e.into_inner()).rc = Some(-1);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    }
+
+    /// Reads the last line of the run log into `update_stage` (Swift `stageFromLog`).
+    pub fn stage_from_log(&mut self) {
+        if let Some(stage) = log_stage(&self.paths.update_run_log()) {
+            self.update_stage = Some(stage);
+        }
+    }
+
+    /// Copies the runner's latest stage and, once the child exited, finishes like Swift
+    /// `installDone` (note, delete the run log, reload update). Returns true while still running.
+    pub fn poll_install(&mut self) -> bool {
+        let Some(inst) = self.installer.clone() else {
+            return false;
+        };
+        let (stage, rc) = {
+            let st = inst.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.stage.clone(), st.rc)
+        };
+        if let Some(s) = stage {
+            self.update_stage = Some(s);
+        }
+        match rc {
+            None => true,
+            Some(rc) => {
+                self.stage_from_log();
+                self.install_done(rc);
+                false
+            }
+        }
+    }
+
+    fn install_done(&mut self, rc: i32) {
+        let last = self.update_stage.take().unwrap_or_default();
+        self.update_note = Some(if rc == 0 {
+            Note {
+                text: last,
+                tone: Tone::Ok,
+            }
+        } else if rc == 130 {
+            Note {
+                text: t("Update cancelled. Nothing was changed."),
+                tone: Tone::Warn,
+            }
+        } else {
+            Note {
+                text: last,
+                tone: Tone::Fail,
+            }
+        });
+        self.installer = None;
+        let _ = std::fs::remove_file(self.paths.update_run_log());
+        self.load_update(false);
+    }
+
+    /// S20 Cancel: SIGTERM to the running `sidekick update` (the CLI removes its download; demo clears).
+    pub fn cancel_install(&mut self) {
+        if self.demo.is_some() {
+            self.update_stage = None;
+            return;
+        }
+        if let Some(inst) = &self.installer {
+            // SAFETY: kill(pid, SIGTERM) signals the child we spawned; ESRCH on a finished pid is harmless.
+            unsafe {
+                libc::kill(inst.pid, libc::SIGTERM);
+            }
+        }
+    }
+
     pub fn read_install_result(&mut self) {
         if self.demo.is_some() {
             return;
@@ -1286,8 +1712,17 @@ board)
   if [ "$2" = "--json" ]; then cat "$D/board.json"; else cat > "$D/board.in"; cat "$D/board_action.json"; if [ -f "$D/board_exit4" ]; then exit 4; fi; fi ;;
 usage) cat "$D/usage.json" ;;
 quota) cat "$D/quota.json" ;;
-awake) if [ "$2" = "--json" ]; then cat "$D/awake.json"; else :; fi ;;
-update) cat "$D/update.json" ;;
+awake) if [ "$2" = "--json" ]; then cat "$D/awake.json"; elif [ "$2" = "rule" ]; then cat "$D/awake_rule.txt"; else :; fi ;;
+update)
+  if [ $# -eq 1 ]; then
+    echo "sidekick: downloading Sidekick 1.4.6"; echo "sha256 matches"
+    if [ -f "$D/install_wait" ]; then trap 'exit 130' TERM; while :; do sleep 0.05; done; fi
+    exit "$(cat "$D/install_rc" 2>/dev/null || echo 0)"
+  fi
+  cat "$D/update.json" ;;
+health) if [ "$2" = "updates" ]; then cat "$D/updates.txt"; else :; fi ;;
+app) : ;;
+telegram) cat > "$D/telegram.in"; echo ok ;;
 switch|check|remount) : ;;
 *) echo "sidekick: unexpected $*" >&2; exit 2 ;;
 esac
@@ -2153,6 +2588,327 @@ esac
         );
         w.load_quota(true);
         assert_eq!(w.quota.as_ref().unwrap().machines[0].sources[1].state, "ok");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    thread_local! {
+        static ADMIN_SCRIPTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn admin_ok(s: &str) -> Result<(i32, String), String> {
+        ADMIN_SCRIPTS.with_borrow_mut(|v| v.push(s.to_string()));
+        Ok((0, String::new()))
+    }
+    fn admin_cancel(s: &str) -> Result<(i32, String), String> {
+        ADMIN_SCRIPTS.with_borrow_mut(|v| v.push(s.to_string()));
+        Ok((1, "execution error: User canceled. (-128)\n".into()))
+    }
+    fn admin_fail(s: &str) -> Result<(i32, String), String> {
+        ADMIN_SCRIPTS.with_borrow_mut(|v| v.push(s.to_string()));
+        Ok((
+            1,
+            "macbook is writable by an account other than root; nothing installed\n".into(),
+        ))
+    }
+    fn admin_scripts() -> Vec<String> {
+        ADMIN_SCRIPTS.with_borrow_mut(std::mem::take)
+    }
+
+    fn macbook() -> Worker {
+        Status::parse(host_status().as_bytes()).unwrap().workers[0].clone()
+    }
+
+    #[test]
+    fn health_updates_settings_and_app_push_use_the_cli() {
+        let (base, p) = setup("d4health");
+        let mut s = Store::new(p.clone());
+        let w = macbook();
+        write(
+            &base.join("updates.txt"),
+            "Software Update Tool\n* Label: macOS\n\tTitle: macOS Tahoe 27.2.2, Version: 27.2.2, Size: 1953125KiB, Recommended: YES, Action: restart,\n",
+        );
+        s.check_updates(&w);
+        assert!(calls(&base).contains("health updates macbook"));
+        assert_eq!(
+            s.updates,
+            Some(Updates {
+                worker: "macbook".into(),
+                items: vec!["macOS Tahoe 27.2.2 · needs restart · 2 GB".into()],
+                error: None,
+            })
+        );
+        assert_eq!(s.updates_pending, None);
+        s.open_update_settings("macbook");
+        assert!(calls(&base).contains("health settings macbook"));
+        assert_eq!(s.updates.as_ref().unwrap().error, None);
+        write(&base.join("fail_health"), "");
+        s.open_update_settings("macbook");
+        assert_eq!(s.updates.as_ref().unwrap().error.as_deref(), Some("boom"));
+        s.check_updates(&w);
+        let u = s.updates.clone().unwrap();
+        assert!(u.items.is_empty() && u.error.as_deref() == Some("boom"));
+
+        s.app_version = "1.4.5".into();
+        s.push_app(&w);
+        assert!(calls(&base).contains("app push macbook"));
+        assert_eq!(
+            s.push_note,
+            Some(Note {
+                text: "Sidekick app on MacBook Air updated to 1.4.5.".into(),
+                tone: Tone::Ok,
+            })
+        );
+        write(&base.join("fail_app"), "");
+        s.push_app(&w);
+        assert_eq!(
+            s.push_note,
+            Some(Note {
+                text: "boom".into(),
+                tone: Tone::Fail
+            })
+        );
+        assert_eq!(s.updates_pending, None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_suhu_and_awake_validate_and_use_the_injected_runner() {
+        let (base, p) = setup("d4admin");
+        let mut s = Store::new(p.clone());
+        let _ = admin_scripts();
+        s.admin_runner = admin_ok;
+        let user = user_name();
+        let r = s.install_suhu();
+        if crate::workers::valid_user(&user) {
+            assert_eq!(r, None);
+            assert_eq!(admin_scripts(), [suhu_request(&user).unwrap()]);
+        } else {
+            assert_eq!(r, Some(t("This account name cannot go in a sudo rule.")));
+            assert!(admin_scripts().is_empty());
+        }
+        s.admin_runner = admin_cancel;
+        assert_eq!(s.install_suhu(), None, "Cancel (-128) shows nothing");
+        s.admin_runner = admin_fail;
+        if crate::workers::valid_user(&user) {
+            assert_eq!(
+                s.install_suhu().as_deref(),
+                Some("macbook is writable by an account other than root; nothing installed")
+            );
+        }
+        let _ = admin_scripts();
+
+        // awake: the rule line comes from `awake rule`, is checked, then `awake --json` is reloaded
+        let line = format!("#501{}", crate::workers::AWAKE_TAIL);
+        write(&base.join("awake_rule.txt"), &format!("{line}\n"));
+        write(
+            &base.join("awake.json"),
+            r#"{"want":1,"sleepDisabled":true,"rule":true,"reason":"on"}"#,
+        );
+        s.admin_runner = admin_ok;
+        assert_eq!(s.install_awake(), None);
+        assert_eq!(admin_scripts(), [awake_request(&line).unwrap()]);
+        assert!(calls(&base).contains("awake rule"));
+        assert!(calls(&base).contains("awake --json"));
+        assert_eq!(s.awake.as_ref().and_then(|a| a.rule), Some(true));
+        s.admin_runner = admin_cancel;
+        assert_eq!(s.install_awake(), None);
+        s.admin_runner = admin_fail;
+        assert!(s.install_awake().unwrap().contains("nothing installed"));
+        let _ = admin_scripts();
+        // free text in the rule never reaches the runner
+        write(
+            &base.join("awake_rule.txt"),
+            "budi ALL=(ALL) NOPASSWD: ALL\n",
+        );
+        s.admin_runner = admin_ok;
+        assert_eq!(
+            s.install_awake(),
+            Some(t("Sidekick could not read the sudo rule for this account."))
+        );
+        write(&base.join("fail_awake"), "");
+        assert_eq!(
+            s.install_awake(),
+            Some(t("Sidekick could not read the sudo rule for this account."))
+        );
+        assert!(admin_scripts().is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn telegram_action_sends_token_on_stdin_and_reads_chat() {
+        let (base, p) = setup("d4tg");
+        let mut s = Store::new(p.clone());
+        assert_eq!(
+            s.telegram_action("set", Some("  123:ABC \n")),
+            Ok(t(
+                "Token saved. Send the bot a message, then press Link chat."
+            ))
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("telegram.in")).unwrap(),
+            "123:ABC\n"
+        );
+        assert!(calls(&base).contains("telegram set"));
+        assert_eq!(s.telegram_chat, None);
+        write(
+            &p.config(),
+            r#"{"role":"host","telegram":{"chatId":"98765","summaryTime":"21:00"}}"#,
+        );
+        assert_eq!(s.telegram_action("link", None), Ok(t("Chat linked.")));
+        assert_eq!(fs::read_to_string(base.join("telegram.in")).unwrap(), "");
+        assert_eq!(s.telegram_chat.as_deref(), Some("98765"));
+        assert_eq!(s.telegram_action("test", None), Ok(t("Test message sent.")));
+        write(&p.config(), r#"{"role":"host"}"#);
+        s.read_chat();
+        assert_eq!(s.telegram_chat, None);
+        write(&base.join("fail_telegram"), "");
+        assert_eq!(s.telegram_action("test", None), Err("boom".into()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seen_failures_update_later_and_tried_at_survive_a_restart() {
+        let (base, p) = setup("d4prefs");
+        let mut s = Store::new(p.clone());
+        assert_eq!((s.seen_failures_at, s.last_update_tried_at), (0, 0));
+        s.fixed_now = Some(1_700_000_500);
+        s.mark_failures_seen();
+        s.update =
+            UpdateInfo::decode(br#"{"current":"1.4.5","latest":"1.4.6","available":true}"#).ok();
+        assert!(!s.update_later());
+        s.set_update_later();
+        assert!(s.update_later());
+        // the hourly auto check records its time
+        put_update_fixture(&base);
+        s.role = Some("worker".into());
+        s.update_auto = true;
+        s.load_update(false);
+        assert!(calls(&base).contains("update --check --auto --json"));
+        assert_eq!(s.last_update_tried_at, 1_700_000_500);
+
+        let mut again = Store::new(p.clone());
+        assert_eq!(again.seen_failures_at, 1_700_000_500);
+        assert_eq!(again.last_update_tried_at, 1_700_000_500);
+        again.update = UpdateInfo::decode(br#"{"latest":"1.4.6","available":true}"#).ok();
+        assert!(again.update_later());
+        again.update = UpdateInfo::decode(br#"{"latest":"1.4.7","available":true}"#).ok();
+        assert!(!again.update_later(), "a newer release asks again");
+        // the gate still holds after the restart: no second auto check within the hour
+        again.role = Some("worker".into());
+        again.fixed_now = Some(1_700_000_600);
+        let n = calls(&base).matches("--auto").count();
+        again.load_update(false);
+        assert_eq!(calls(&base).matches("--auto").count(), n);
+        // demo never writes the file
+        let d = Store::with_demo(p.clone(), "v13");
+        assert_eq!(d.seen_failures_at, Demo::seen_failures_at());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn wait_install(s: &mut Store) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.poll_install() {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn install_update_streams_stage_and_reports_rc() {
+        let (base, p) = setup("d4install");
+        let mut s = Store::new(p.clone());
+        write(&p.update_run_log(), "junk from an old run\n");
+        s.install_update();
+        assert!(s.installing());
+        assert!(
+            !fs::read_to_string(p.update_run_log())
+                .unwrap_or_default()
+                .contains("junk"),
+            "the run log is truncated first"
+        );
+        wait_install(&mut s);
+        assert!(!s.installing());
+        assert_eq!(s.update_stage, None);
+        assert_eq!(
+            s.update_note,
+            Some(Note {
+                text: t("Download is intact."),
+                tone: Tone::Ok
+            })
+        );
+        assert!(!p.update_run_log().exists(), "the run log is removed");
+
+        write(&base.join("install_rc"), "3");
+        s.install_update();
+        wait_install(&mut s);
+        assert_eq!(s.update_note.as_ref().map(|n| n.tone), Some(Tone::Fail));
+        assert_eq!(
+            s.update_note.as_ref().unwrap().text,
+            t("Download is intact.")
+        );
+
+        // Cancel = SIGTERM; the CLI exits 130
+        write(&base.join("install_wait"), "");
+        s.install_update();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.update_stage.as_deref() != Some(t("Download is intact.").as_str()) {
+            assert!(std::time::Instant::now() < until, "no stage from the log");
+            s.poll_install();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        s.install_update();
+        assert_eq!(
+            calls(&base).lines().filter(|l| *l == "update").count(),
+            3,
+            "one run at a time"
+        );
+        s.cancel_install();
+        wait_install(&mut s);
+        assert_eq!(
+            s.update_note,
+            Some(Note {
+                text: t("Update cancelled. Nothing was changed."),
+                tone: Tone::Warn
+            })
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_update_without_cli_and_demo_paths() {
+        let (base, mut p) = setup("d4nocli");
+        p.cli = None;
+        let mut s = Store::new(p.clone());
+        s.install_update();
+        assert!(!s.installing() && s.update_stage.is_none());
+        assert_eq!(
+            s.update_note,
+            Some(Note {
+                text: t("The sidekick CLI was not found."),
+                tone: Tone::Fail
+            })
+        );
+
+        let mut d = Store::with_demo(p.clone(), "v13");
+        d.refresh();
+        let w = d.workers()[0].clone();
+        d.check_updates(&w);
+        assert_eq!(d.updates.as_ref().unwrap().items.len(), 2);
+        d.push_app(&w);
+        assert_eq!(d.push_note.as_ref().map(|n| n.tone), Some(Tone::Ok));
+        assert!(!d.suhu_installed());
+        assert_eq!(d.install_suhu(), None);
+        assert!(d.suhu_installed());
+        assert_eq!(d.awake.as_ref().and_then(|a| a.rule), None);
+        assert_eq!(d.install_awake(), None);
+        assert_eq!(d.awake.as_ref().and_then(|a| a.rule), Some(true));
+        assert_eq!(d.telegram_action("link", None), Ok(t("Chat linked.")));
+        assert_eq!(d.telegram_chat.as_deref(), Some("42"));
+        d.install_update();
+        assert!(d.update_stage.is_some() && !d.installing());
+        d.cancel_install();
+        assert!(d.update_stage.is_none());
+        assert!(calls(&base).is_empty(), "demo never calls the CLI");
+        assert!(!p.prefs_file().exists(), "demo never writes prefs");
         let _ = fs::remove_dir_all(&base);
     }
 }

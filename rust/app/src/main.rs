@@ -14,6 +14,7 @@ use objc2_foundation::{NSBundle, NSLocale, NSUserDefaults, ns_string};
 use sidekick_app::demo::Demo;
 use sidekick_app::glyph::{self, GLink};
 use sidekick_app::model::{Config, Paths, Status, resources_dir};
+use sidekick_app::platform;
 use sidekick_app::store::Store;
 use sidekick_app::strings::{self, Catalog};
 
@@ -53,7 +54,7 @@ fn main() {
         app.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
     }
     // review: `-demo <scene>` draws one of the Demo scenes and never runs the CLI
-    let store = match flag(ns_string!("demo")) {
+    let mut store = match flag(ns_string!("demo")) {
         Some(d) if Demo::scenes().contains(&d.as_str()) => Store::with_demo(Paths::from_env(), &d),
         Some(d) => {
             eprintln!(
@@ -64,6 +65,10 @@ fn main() {
         }
         None => Store::new(Paths::from_env()),
     };
+    if store.demo.is_none() {
+        platform::request_notification_auth();
+        store.read_install_result();
+    }
     ui::start(mtm, store, flag(ns_string!("open")));
     app.run();
 }

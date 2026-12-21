@@ -26,6 +26,7 @@ use objc2_foundation::{
 };
 use sidekick_app::glyph;
 use sidekick_app::model::{Problem, hm};
+use sidekick_app::platform::post_notification;
 use sidekick_app::store::Store;
 use sidekick_app::strings::{t, tf};
 use sidekick_app::theme::{Tokens, tokens};
@@ -253,16 +254,32 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     // Store.refresh, then sleep pollSeconds; a poke (panel opened) cuts the sleep short.
     std::thread::spawn(move || {
         loop {
-            let secs = {
+            let (wait, notes) = {
                 let mut s = lock(&poll);
-                s.refresh();
+                let installing = s.poll_install();
+                if !installing {
+                    s.refresh();
+                }
                 prep(&mut s);
                 let copy = s.clone();
-                let secs = s.poll_seconds;
+                let wait = if installing {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(s.poll_seconds)
+                };
+                // Notifications: the pure list from `notifications()`; demo stays quiet.
+                let notes = if s.demo.is_some() {
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut s.outgoing)
+                };
                 DispatchQueue::main().exec_async(move || show(copy));
-                secs
+                (wait, notes)
             };
-            match rx.recv_timeout(Duration::from_secs(secs)) {
+            for n in notes {
+                post_notification(&n.id, &n.title, &n.body);
+            }
+            match rx.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
                 _ => while rx.try_recv().is_ok() {},
             }
