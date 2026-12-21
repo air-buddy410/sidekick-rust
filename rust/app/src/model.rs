@@ -234,6 +234,8 @@ pub struct JobRecord {
     /// time in the queue; expired = the workers it waited for
     pub wait_ms: Option<i64>,
     pub workers: Option<Vec<String>>,
+    /// v1.4 BSD 12.4: sent by `run --auto` (D-42e)
+    pub auto: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,6 +352,9 @@ impl JobRecord {
                         .filter_map(|x| x.as_str().map(String::from))
                         .collect(),
                 );
+            }
+            if v["auto"].as_bool() == Some(true) {
+                r.auto = true;
             }
             if ev == "start" {
                 r.start = ts;
@@ -499,6 +504,10 @@ impl Paths {
     }
     pub fn board(&self) -> PathBuf {
         self.home.join("state/board.json")
+    }
+    /// BSD 12.3: the filtered board copy the host writes on this worker (`~/.sidekick/board.json`).
+    pub fn worker_board(&self) -> PathBuf {
+        self.user_home.join(".sidekick/board.json")
     }
     pub fn watch_pid(&self) -> PathBuf {
         self.home.join("state/watch/pid")
@@ -968,48 +977,58 @@ pub fn fmt_waited(ms: Option<i64>) -> String {
     tf("%lld min", &[&(ms.unwrap_or(0) / 60_000)])
 }
 
-/// EN "1.24M" "610K", ID "1,24 jt" "610 rb" (3 significant digits).
+/// EN "1.24M" "610K", ID "1,24 jt" "610 rb": Foundation compactName with 3 significant
+/// digits, ties to even on the exact decimal value.
 pub fn fmt_tokens(n: Option<i64>) -> String {
     let n = n.unwrap_or(0);
-    let a = (n as f64).abs();
-    let (div, idx) = if a >= 1e12 {
-        (1e12, 4)
-    } else if a >= 1e9 {
-        (1e9, 3)
-    } else if a >= 1e6 {
-        (1e6, 2)
-    } else if a >= 1e3 {
-        (1e3, 1)
-    } else {
-        (1.0, 0)
-    };
-    let scaled = a / div;
-    let digits = if scaled < 10.0 {
-        2
-    } else if scaled < 100.0 {
-        1
-    } else {
-        0
-    };
-    let mut s = format!("{scaled:.digits$}");
-    if s.contains('.') {
-        while s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-    }
+    let neg = n < 0;
+    let a = (n as i128).abs();
     let id = crate::strings::lang() == "id";
-    if id {
-        s = s.replace('.', ",");
-    }
     let units = if id {
         ["", " rb", " jt", " M", " T"]
     } else {
         ["", "K", "M", "B", "T"]
     };
-    format!("{}{}{}", if n < 0 { "-" } else { "" }, s, units[idx])
+    if a < 1000 {
+        return format!("{}{a}", if neg { "-" } else { "" });
+    }
+    let mut pow10: i128 = 1;
+    while a >= pow10 * 10 {
+        pow10 *= 10;
+    }
+    let step = pow10 / 100;
+    let q = a / step;
+    let r = a % step;
+    let half = step / 2;
+    let q = if r > half || (r == half && q % 2 == 1) {
+        q + 1
+    } else {
+        q
+    };
+    let rounded = q * step;
+    let (idx, div) = if rounded >= 1_000_000_000_000 {
+        (4, 1_000_000_000_000i128)
+    } else if rounded >= 1_000_000_000 {
+        (3, 1_000_000_000)
+    } else if rounded >= 1_000_000 {
+        (2, 1_000_000)
+    } else if rounded >= 1_000 {
+        (1, 1_000)
+    } else {
+        (0, 1)
+    };
+    let hundredths = rounded * 100 / div;
+    let (whole, frac) = (hundredths / 100, hundredths % 100);
+    let mut s = format!("{whole}");
+    let dec = if id { ',' } else { '.' };
+    if frac != 0 {
+        if frac % 10 == 0 {
+            s.push_str(&format!("{dec}{}", frac / 10));
+        } else {
+            s.push_str(&format!("{dec}{frac:02}"));
+        }
+    }
+    format!("{}{}{}", if neg { "-" } else { "" }, s, units[idx])
 }
 
 /// "9 days": waiting time on stale cards, at least 1.
@@ -1423,6 +1442,7 @@ mod tests {
         assert_eq!(p.jobs(), tmp.join("state/jobs.jsonl"));
         assert_eq!(p.board(), tmp.join("state/board.json"));
         assert_eq!(p.watch_pid(), tmp.join("state/watch/pid"));
+        assert_eq!(p.worker_board(), none.join(".sidekick/board.json"));
         let user = Path::new("/Users/x");
         let d = Paths::new(Some("".into()), None, user, none);
         assert_eq!(d.home, user.join("Library/Application Support/Sidekick"));
@@ -1571,6 +1591,26 @@ mod tests {
         );
         assert!(!lj[0].failed());
 
+        // v1.4 BSD 12.4: auto stays true across start and end lines
+        let au = JobRecord::parse(
+            concat!(
+                r#"{"id":"a","event":"start","ts":"2026-12-07T10:00:00+08:00","cmd":"make","auto":true}"#,
+                "\n",
+                r#"{"id":"a","event":"end","ts":"2026-12-07T10:01:00+08:00","exit":0,"durationMs":60000,"status":"ok"}"#,
+                "\n",
+                r#"{"id":"b","event":"end","ts":"2026-12-07T10:02:00+08:00","cmd":"x","exit":0,"durationMs":1,"status":"ok","auto":true}"#,
+                "\n"
+            ),
+            200,
+        );
+        let auto_of = |id: &str| au.iter().find(|j| j.id == id).unwrap().auto;
+        assert!(auto_of("a") && auto_of("b"));
+        let plain = JobRecord::parse(
+            r#"{"id":"c","event":"start","ts":"2026-12-07T10:03:00+08:00","cmd":"y"}"#,
+            1,
+        );
+        assert!(!plain[0].auto);
+
         // T57: expired with waitMs and workers; exit 3 without status maps to rejected
         let ex = JobRecord::parse(
             r#"{"id":"x","event":"end","ts":"2026-12-02T12:47:00+08:00","cmd":"ffmpeg","machine":null,"exit":null,"durationMs":0,"status":"expired","waitMs":3600000,"workers":["a"]}"#,
@@ -1650,9 +1690,21 @@ mod tests {
             assert_eq!(fmt_bytes(Some(v)).unwrap(), s, "{v}");
         }
         assert_eq!(fmt_bytes(None), None);
-        assert_eq!(fmt_tokens(Some(0)), "0");
-        assert!(fmt_tokens(Some(1_240_000)).starts_with('1'));
-        assert!(fmt_tokens(Some(610_000)).starts_with("610"));
+        let token_cases: [(i64, &str); 10] = [
+            (0, "0"),
+            (999, "999"),
+            (1_005, "1K"),
+            (1_015, "1.02K"),
+            (9_995, "10K"),
+            (999_500, "1M"),
+            (1_000_000, "1M"),
+            (1_240_000, "1.24M"),
+            (610_000, "610K"),
+            (-9_995, "-10K"),
+        ];
+        for (v, s) in token_cases {
+            assert_eq!(fmt_tokens(Some(v)), s, "{v}");
+        }
         assert_eq!(fmt_days(9 * 86400 + 5), "9 days");
         assert_eq!(fmt_days(10), "1 day");
         assert_eq!(fmt_wait(24 * 60), "24 min");

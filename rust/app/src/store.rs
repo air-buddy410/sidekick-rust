@@ -18,7 +18,6 @@ use crate::workers::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +189,47 @@ fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// S7 draft for `doctor`: a fresh 0700 folder of this process and a 0600 file opened with
+/// O_EXCL (never follows a symlink). Returns (folder, file path) so the caller can remove both.
+fn write_private_draft(data: &[u8]) -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    use std::hash::{BuildHasher, Hasher};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let tmp = std::env::temp_dir();
+    for _ in 0..16 {
+        let n = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let dir = tmp.join(format!("sidekick-draft-{}-{n:016x}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let path = dir.join("draft.json");
+                let opened = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path);
+                let mut file = match opened {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(e.to_string());
+                    }
+                };
+                if let Err(e) = std::io::Write::write_all(&mut file, data) {
+                    drop(file);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e.to_string());
+                }
+                drop(file);
+                return Ok((dir, path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create a private draft folder".into())
 }
 
 impl Store {
@@ -503,6 +543,18 @@ impl Store {
     }
 
     pub fn load_board(&mut self, direct: bool, fresh: bool) {
+        // S22 (U113-U115): a worker only ever shows the host's filtered copy at
+        // ~/.sidekick/board.json; no copy / no readOnly = empty. Never asks the CLI.
+        if self.role.as_deref() == Some("worker") {
+            if self.demo.is_some() {
+                self.board = None;
+            } else {
+                let copy = std::fs::read(self.paths.worker_board()).ok();
+                self.board = Board::worker_copy(copy.as_deref());
+            }
+            self.board_error = None;
+            return;
+        }
         if let Some(scene) = self.demo.clone() {
             let mut b = Demo::board_for(&scene);
             if let Some(b) = &mut b {
@@ -588,10 +640,9 @@ impl Store {
             self.awake = Some(Demo::awake());
             return;
         }
-        if let Ok(d) = self.paths.run_cli(&["awake", "--json"], None, &[], &[0, 1])
-            && let Ok(a) = serde_json::from_slice::<Awake>(&d)
-        {
-            self.awake = Some(a);
+        if let Ok(d) = self.paths.run_cli(&["awake", "--json"], None, &[], &[0, 1]) {
+            // Swift `awake = try? decode(...)`: exit 0 with bad JSON clears the old state.
+            self.awake = serde_json::from_slice::<Awake>(&d).ok();
         }
     }
 
@@ -1030,13 +1081,7 @@ impl Store {
             return Ok(Demo::doctor(cfg.as_ref()));
         }
         if let Some(c) = draft {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let f = std::env::temp_dir().join(format!(
-                "sidekick-draft-{}-{}.json",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&f, c.encoded()).map_err(|e| e.to_string())?;
+            let (dir, f) = write_private_draft(&c.encoded())?;
             let f_str = f.to_string_lossy().to_string();
             let r = self
                 .paths
@@ -1047,7 +1092,7 @@ impl Store {
                     &[0, 1],
                 )
                 .and_then(|d| Doctor::decode(&d));
-            let _ = std::fs::remove_file(&f);
+            let _ = std::fs::remove_dir_all(&dir);
             return r;
         }
         self.paths
@@ -1235,7 +1280,7 @@ if [ -f "$D/fail_$1" ]; then echo "sidekick: boom" >&2; exit 2; fi
 case "$1" in
 status) cat "$D/status.json" ;;
 config) cat > "$D/config.in"; echo saved ;;
-doctor) if [ -n "$SIDEKICK_CONFIG" ]; then cp "$SIDEKICK_CONFIG" "$D/draft.seen"; echo "$SIDEKICK_CONFIG" >> "$D/env.log"; fi; cat "$D/doctor.json" ;;
+doctor) if [ -n "$SIDEKICK_CONFIG" ]; then stat -f %Lp "$SIDEKICK_CONFIG" > "$D/draft.mode" 2>/dev/null; stat -f %Lp "$(dirname "$SIDEKICK_CONFIG")" > "$D/draft.dirmode" 2>/dev/null; cp "$SIDEKICK_CONFIG" "$D/draft.seen"; echo "$SIDEKICK_CONFIG" >> "$D/env.log"; fi; cat "$D/doctor.json" ;;
 ssh-test) cat "$D/ssh.json" ;;
 tools) cat "$D/tools.json" ;;
 board)
@@ -1799,6 +1844,154 @@ esac
         s.mark_failures_seen();
         assert_eq!(s.unseen_failures(), 0);
         assert_eq!(s.link(&ws[0]), Link::Cable);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_board_uses_only_readonly_host_copy_and_never_calls_board_cli() {
+        let (base, p) = setup("worker-board");
+        write(
+            &p.config(),
+            r#"{"role":"worker","dataRoot":"/d","worker":{"keepAwake":false},"quota":{"auto":false},"update":{"auto":false}}"#,
+        );
+        write(
+            &base.join("status.json"),
+            r#"{"ts":"2026-12-21T10:39:36+08:00","role":"worker","cpuPct":10,"jobs":[]}"#,
+        );
+        let pid = std::process::id().to_string();
+        write(&p.watch_pid(), "");
+        fs::remove_file(p.watch_pid()).unwrap();
+        std::os::unix::fs::symlink(&pid, p.watch_pid()).unwrap();
+        // local state board must never be used on a worker
+        write(
+            &p.board(),
+            r#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[{"id":"local-card","source":"local","harness":"x","state":"working"}],"readOnly":true}"#,
+        );
+        write(&p.nine_router_db(), "");
+        let copy = r#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[{"id":"hermes-kanban:t_host","source":"hermes-kanban","harness":"Hermes","state":"decide","open":["hermes"],"actions":["answer"],"ask":"?","chat":"https://t.me/x","subs":2}],"usage":{"since":null,"rows":[]},"quota":{"ts":"2026-12-07T14:30:00+08:00","minutes":5,"lowPct":10,"machines":[]},"sessions":[{"profile":"enterprise","alias":"Nova","kind":"group","title":"Kanban","messages":336,"link":null}],"readOnly":true,"truncated":true,"machinesAt":"2026-12-07T14:32:00+08:00","machines":[{"name":"host","role":"host"}]}"#;
+        write(&p.worker_board(), copy);
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.refresh();
+        assert_eq!(s.role.as_deref(), Some("worker"));
+        let b = s.board.as_ref().expect("worker board copy");
+        assert_eq!(b.cards.len(), 1);
+        assert_eq!(b.cards[0].id, "hermes-kanban:t_host");
+        assert_eq!(b.cards[0].subs, Some(2));
+        assert!(
+            b.cards[0].open.is_none()
+                && b.cards[0].actions.is_none()
+                && b.cards[0].chat.is_none()
+                && b.cards[0].ask.is_none()
+        );
+        assert!(b.usage.is_none() && b.quota.is_none() && b.sessions.is_none());
+        assert_eq!((b.read_only, b.truncated), (Some(true), Some(true)));
+        assert!(b.machines_at.is_some() && b.machines.is_some());
+        // direct load reads the same copy and still never asks the CLI
+        s.load_board(true, false);
+        assert!(s.board.is_some());
+        let calls_now = calls(&base);
+        assert!(!calls_now.contains("board --json") && !calls_now.contains("usage --json"));
+        // a copy without readOnly: true (or readOnly: false) is not a copy
+        write(
+            &p.worker_board(),
+            r#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[],"readOnly":false}"#,
+        );
+        s.refresh();
+        assert!(s.board.is_none());
+        write(
+            &p.worker_board(),
+            r#"{"ts":"2026-12-07T14:32:00+08:00","sources":[],"cards":[]}"#,
+        );
+        s.refresh();
+        assert!(s.board.is_none());
+        fs::remove_file(p.worker_board()).unwrap();
+        s.refresh();
+        assert!(s.board.is_none());
+        let calls_now = calls(&base);
+        assert!(!calls_now.contains("board --json") && !calls_now.contains("usage --json"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_draft_is_private_exclusive_and_does_not_follow_symlinks() {
+        let (base, p) = setup("draft-priv");
+        put_doctor_fixture(&base);
+        let c = Config::parse(br#"{"version":1,"role":"host","dataRoot":"/Volumes/W"}"#).unwrap();
+        let target = base.join("target.json");
+        write(&target, "keep");
+        let guessed =
+            std::env::temp_dir().join(format!("sidekick-draft-{}-0.json", std::process::id()));
+        let _ = fs::remove_file(&guessed);
+        std::os::unix::fs::symlink(&target, &guessed).unwrap();
+        let mut s = Store::new(p.clone());
+        assert!(s.doctor(Some(&c)).unwrap().ok);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(guessed.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(base.join("draft.seen")).unwrap(), c.encoded());
+        assert_eq!(
+            fs::read_to_string(base.join("draft.mode")).unwrap().trim(),
+            "600"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("draft.dirmode"))
+                .unwrap()
+                .trim(),
+            "700"
+        );
+        let env_path = PathBuf::from(fs::read_to_string(base.join("env.log")).unwrap().trim());
+        assert_ne!(env_path, guessed);
+        assert!(!env_path.exists());
+        assert!(!env_path.parent().unwrap().exists(), "draft folder removed");
+        let _ = fs::remove_file(&guessed);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn awake_invalid_json_clears_state_and_releases_hold_flags() {
+        let (base, p) = setup("awake-invalid");
+        let cfg_on = r#"{"role":"worker","dataRoot":"/d","worker":{"keepAwake":true},"quota":{"auto":false},"update":{"auto":false}}"#;
+        write(&p.config(), cfg_on);
+        write(
+            &base.join("status.json"),
+            r#"{"ts":"2026-12-21T10:39:36+08:00","role":"worker","cpuPct":10,"jobs":[]}"#,
+        );
+        write(
+            &base.join("awake.json"),
+            r#"{"want":1,"sleepDisabled":true,"rule":true,"reason":"job","ac":false,"jobs":2}"#,
+        );
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.manage_awake = false;
+        s.refresh();
+        assert_eq!(s.awake_flags(), ["-i", "-s"]);
+        // exit 0 with invalid JSON: awake becomes nil, -i is released
+        write(&base.join("awake.json"), "not json");
+        s.refresh();
+        assert!(s.awake.is_none());
+        assert_eq!(s.awake_flags(), ["-s"]);
+        // keeping awake off releases -s as well
+        write(
+            &p.config(),
+            r#"{"role":"worker","dataRoot":"/d","worker":{"keepAwake":false},"quota":{"auto":false},"update":{"auto":false}}"#,
+        );
+        s.refresh();
+        assert!(s.awake.is_none());
+        assert!(s.awake_flags().is_empty());
+        // a CLI failure keeps the last valid state, like Swift's `if let d = try? cli`
+        write(
+            &base.join("awake.json"),
+            r#"{"want":1,"sleepDisabled":true,"rule":true,"reason":"job","ac":false,"jobs":2}"#,
+        );
+        write(
+            &p.config(),
+            r#"{"role":"worker","dataRoot":"/d","worker":{"keepAwake":true},"quota":{"auto":false},"update":{"auto":false}}"#,
+        );
+        s.refresh();
+        assert!(s.awake.is_some() && s.awake_flags() == ["-i", "-s"]);
+        write(&base.join("fail_awake"), "");
+        s.load_awake();
+        assert!(s.awake.is_some());
         let _ = fs::remove_dir_all(&base);
     }
 

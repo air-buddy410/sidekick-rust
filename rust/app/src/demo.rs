@@ -571,6 +571,7 @@ impl Demo {
                     actions: None,
                     stale: None,
                     chat: None,
+                    subs: None,
                 },
             );
         }
