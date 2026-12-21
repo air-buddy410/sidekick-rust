@@ -823,7 +823,7 @@ impl Demo {
 
     pub fn update(kind: &str, _worker: bool) -> Option<UpdateInfo> {
         let latest = if kind == "latest" { "1.3.0" } else { "1.3.3" };
-        let notes = "Check for Updates: Sidekick checks GitHub once a day and installs a new version on your click.\nWorkers get the host's version by themselves once they have no job.\nQuota numbers are green, yellow or red by what is left.\n\nFull notes: https://github.com/air-buddy410/sidekick/releases";
+        let notes = "Check for Updates: Sidekick checks GitHub once a day and installs a new version on your click.\nWorkers get the host's version by themselves once they have no job.\nQuota numbers are green, yellow or red by what is left.\n\nFull notes: https://github.com/air-buddy410/sidekick-rust/releases";
         Some(UpdateInfo {
             checked_at: Some(parse_ts("2026-12-02T14:10:00+08:00").unwrap()),
             ok_at: Some(parse_ts("2026-12-02T14:10:00+08:00").unwrap()),
@@ -836,7 +836,7 @@ impl Demo {
             latest: Some(latest.into()),
             available: Some(kind != "latest"),
             published_at: Some(parse_ts("2026-12-02T02:00:00Z").unwrap()),
-            url: Some("https://github.com/air-buddy410/sidekick/releases/tag/v1.3.3".into()),
+            url: Some("https://github.com/air-buddy410/sidekick-rust/releases/tag/v1.3.3".into()),
             notes: Some(notes.into()),
             blocked: if kind == "blocked" {
                 Some("not-writable".into())
