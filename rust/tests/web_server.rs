@@ -92,6 +92,19 @@ fn probe_index(port: u16, want: &[u8]) -> bool {
     buf[pos + 4..] == *want
 }
 
+#[cfg(target_os = "macos")]
+fn thread_count(pid: u32) -> usize {
+    let out = Command::new("ps")
+        .args(["-M", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1761,6 +1774,83 @@ fn head_size_limit_is_enforced_before_terminator_and_parsing() {
     let r = send_raw(p, huge.as_bytes(), false);
     assert_eq!(r.status, 431);
     assert_eq!(r.text(), r#"{"error":"head"}"#);
+    drop(srv);
+}
+
+#[test]
+fn slow_drip_after_complete_body_is_cut_by_total_drain_deadline() {
+    let env = Env::new("slowdrip");
+    let srv = env.start();
+    let p = srv.port;
+    env.dscl_want("pw");
+    let body = login_json("tester", "pw");
+    let raw = format!(
+        "POST /login HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nTailscale-User-Login: owner@example.com\r\nOrigin: http://127.0.0.1:{p}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let addr = SocketAddr::from(([127, 0, 0, 1], p));
+
+    #[cfg(target_os = "macos")]
+    let threads_before = {
+        // Let the startup probe's own short drain expire before taking the idle baseline.
+        thread::sleep(Duration::from_millis(400));
+        thread_count(srv.child.id())
+    };
+
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(raw.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    assert_eq!(parse_response(&buf).status, 204);
+
+    // One byte every 0.6 s without FIN: a per-read timeout resets on every byte and holds the
+    // server thread open; a total drain deadline must close the connection within 1.5 s.
+    let start = Instant::now();
+    let mut closed = false;
+    while start.elapsed() < Duration::from_millis(1500) {
+        thread::sleep(Duration::from_millis(600));
+        if start.elapsed() > Duration::from_millis(1500) {
+            break;
+        }
+        if s.write_all(b"x").is_err() || s.take_error().unwrap().is_some() {
+            closed = true;
+            break;
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        closed,
+        "slow drip kept the server connection open for {elapsed:?}"
+    );
+    assert!(
+        elapsed <= Duration::from_millis(1500),
+        "closed after {elapsed:?}"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let until = Instant::now() + Duration::from_millis(200);
+        while thread_count(srv.child.id()) > threads_before && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let after = thread_count(srv.child.id());
+        assert!(
+            after <= threads_before,
+            "server thread still alive after drain closed ({after} > {threads_before})"
+        );
+    }
+
+    // Normal drain: complete body plus trailing bytes then FIN still gets the reply intact.
+    let mut s2 = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s2.write_all(raw.as_bytes()).unwrap();
+    s2.write_all(b"trailing").unwrap();
+    s2.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut buf2 = Vec::new();
+    s2.read_to_end(&mut buf2).unwrap();
+    assert_eq!(parse_response(&buf2).status, 204);
     drop(srv);
 }
 

@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const WINDOW: i64 = 15 * 60;
@@ -890,11 +890,16 @@ pub fn serve(args: &[String]) -> i32 {
             };
             let _ = write_reply(&mut stream, &reply);
             // Send FIN, then drain briefly so unread request bytes do not turn close() into a RST.
+            // One total deadline, not per read: a slow sender must not keep this thread alive.
             let _ = stream.shutdown(std::net::Shutdown::Write);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let deadline = Instant::now() + Duration::from_millis(300);
             let mut sink = [0u8; 4096];
             let mut drained = 0usize;
             while drained < 64 * 1024 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+                    break;
+                }
                 match stream.read(&mut sink) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => drained += n,

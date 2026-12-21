@@ -313,7 +313,8 @@ state files and log lines as `rust/web/server.rb` (the behavior reference):
   `{"error":"body"}` instead of guessing), declared length above 8192 is rejected without waiting for the
   body, and the body must arrive in full (EOF/error/read timeout before `Content-Length` bytes is 400
   `{"error":"body"}`). Normal routes and replies are unchanged. After each reply the server sends FIN and
-  drains briefly so closing with unread request bytes cannot turn into a RST over the reply.
+  drains briefly (one total 300 ms deadline, not per read) so closing with unread request bytes cannot
+  turn into a RST over the reply while a slow sender cannot hold the connection thread open.
 
 - Harness flake (bash 1.4.5 test, not edited): `tests/compat/cli.sh:1460` forces the digest prefix with
   `sed -i '' 's/^./0/' SHA256SUMS`; when the zip's sha256 already starts with `0` (1/16, e.g. `01cc0b91`)
