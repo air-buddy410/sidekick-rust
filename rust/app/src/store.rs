@@ -1836,11 +1836,11 @@ impl SharedStore {
         self.publish_locked(&mut s);
     }
 
-    /// D4b-style job on the Store (still runs under the lock; long CLI paths move out later).
-    pub fn run<R>(&self, job: impl FnOnce(&mut Store) -> R) -> R {
-        let mut s = self.lock();
-        let r = job(&mut s);
-        s.prep_snapshot();
+    /// Runs an action through the lock-short SharedStore methods, then publishes the resulting
+    /// snapshot while the lock is held so the main queue keeps mutation order (no manual snapshot).
+    pub fn then_publish<R>(&self, job: impl FnOnce(SharedStore) -> R) -> R {
+        let r = job(self.clone());
+        self.publish();
         r
     }
 
@@ -2332,6 +2332,18 @@ impl SharedStore {
         self.act(&args);
     }
 
+    /// Save then read back the saved config and clock for the Settings footer.
+    pub fn save_draft(&self, c: &Config) -> Result<(Config, i64), String> {
+        self.save(c)?;
+        let s = self.lock();
+        let cur = if s.demo.is_some() {
+            c.clone()
+        } else {
+            s.load_config().unwrap_or_else(|| c.clone())
+        };
+        Ok((cur, s.now()))
+    }
+
     pub fn save(&self, c: &Config) -> Result<(), String> {
         let (paths, data, awake_off) = {
             let s = self.lock();
@@ -2422,6 +2434,14 @@ impl SharedStore {
         paths
             .run_cli(&["tools", "--json"], None, &[], &[0])
             .and_then(|d| ToolsReport::decode(&d))
+    }
+
+    /// Demo `tools sync` finished: the next comparison shows the worker as synced.
+    pub fn mark_tools_synced(&self, name: &str) {
+        let mut s = self.lock();
+        if s.demo.is_some() {
+            s.demo_synced.insert(name.to_string());
+        }
     }
 
     pub fn board_action(&self, action: &str, id: &str, text: Option<&str>) -> String {
@@ -4260,6 +4280,283 @@ esac
             shared.snapshot().host_title(),
             "New Mini",
             "the slower older status must not overwrite the newer one"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    const D4B_SCRIPT: &str = r#"#!/bin/sh
+D="__BASE__"
+echo "$*" >> "$D/calls.log"
+case "$1" in
+status) cat "$D/status.json" ;;
+config)
+  cat > "$D/config.in"
+  if [ -f "$D/slow_config" ]; then touch "$D/config.started"; sleep 2; fi
+  echo saved ;;
+doctor)
+  if [ -f "$D/slow_doctor" ]; then touch "$D/doctor.started"; sleep 2; fi
+  cat "$D/doctor.json" ;;
+tools)
+  if [ -f "$D/slow_tools" ]; then touch "$D/tools.started"; sleep 2; fi
+  cat "$D/tools.json" ;;
+ssh-test) cat "$D/ssh.json" ;;
+telegram)
+  cat > "$D/telegram.in"
+  if [ -f "$D/slow_telegram" ]; then touch "$D/telegram.started"; sleep 2; fi
+  echo ok ;;
+awake)
+  if [ "$2" = "rule" ]; then
+    if [ -f "$D/slow_awake" ]; then touch "$D/awake.started"; sleep 2; fi
+    cat "$D/awake_rule.txt"
+  elif [ "$2" = "--json" ]; then cat "$D/awake.json"; fi ;;
+*) : ;;
+esac
+"#;
+
+    #[test]
+    fn d4b_slow_actions_do_not_block_shared_store_and_callbacks_fill_forms() {
+        use crate::forms::{Forms, Setup as SetupPage};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        static SLOW_SUHU_STARTED: AtomicBool = AtomicBool::new(false);
+        fn slow_admin(script: &str) -> Result<(i32, String), String> {
+            if script.contains("sidekick-suhu") {
+                SLOW_SUHU_STARTED.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_secs(2));
+                Ok((1, "suhu install failed\n".into()))
+            } else {
+                Ok((0, String::new()))
+            }
+        }
+        let (base, p) = setup("sharedd4b");
+        put_shared_script(
+            &base,
+            &D4B_SCRIPT.replace("__BASE__", &base.to_string_lossy()),
+        );
+        write(
+            &p.config(),
+            r#"{"version":1,"role":"host","dataRoot":"/Volumes/W","quota":{"auto":false},"update":{"auto":false},"workers":[{"name":"macbook","lan":"mb-lan","maxJobs":2}]}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        put_doctor_fixture(&base);
+        put_tools_fixture(&base);
+        put_ssh_fixture(&base);
+        write(
+            &base.join("awake_rule.txt"),
+            &format!("#501{}\n", crate::workers::AWAKE_TAIL),
+        );
+        write(
+            &base.join("awake.json"),
+            r#"{"want":1,"sleepDisabled":true,"rule":true,"reason":"on"}"#,
+        );
+        for m in [
+            "slow_tools",
+            "slow_config",
+            "slow_doctor",
+            "slow_telegram",
+            "slow_awake",
+        ] {
+            write(&base.join(m), "");
+        }
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_030);
+        s.manage_awake = false;
+        s.admin_runner = slow_admin;
+        let shared = SharedStore::new(s);
+        shared.refresh();
+        assert!(shared.snapshot().status.is_some());
+        let draft = Config::parse(
+            br#"{"version":1,"role":"host","dataRoot":"/Volumes/W","workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        )
+        .unwrap();
+        SLOW_SUHU_STARTED.store(false, Ordering::SeqCst);
+        let sh = shared.clone();
+        let t_tools = std::thread::spawn(move || sh.tools());
+        let sh = shared.clone();
+        let save_draft = draft.clone();
+        let t_save = std::thread::spawn(move || sh.save_draft(&save_draft));
+        let sh = shared.clone();
+        let doctor_draft = draft.clone();
+        let t_doctor = std::thread::spawn(move || sh.doctor(Some(&doctor_draft)));
+        let sh = shared.clone();
+        let t_tg = std::thread::spawn(move || sh.telegram_action("set", Some("123:ABC")));
+        let sh = shared.clone();
+        let t_suhu = std::thread::spawn(move || sh.install_suhu());
+        let sh = shared.clone();
+        let t_awake = std::thread::spawn(move || sh.install_awake());
+        let until = Instant::now() + Duration::from_secs(5);
+        for m in [
+            "tools.started",
+            "config.started",
+            "doctor.started",
+            "telegram.started",
+            "awake.started",
+        ] {
+            while !base.join(m).exists() {
+                assert!(Instant::now() < until, "slow job did not start: {m}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        while !SLOW_SUHU_STARTED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < until, "slow admin did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let t0 = Instant::now();
+        let snap = shared.snapshot();
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "snapshot waited for a slow D4b action"
+        );
+        assert!(snap.status.is_some());
+        let t0 = Instant::now();
+        shared.refresh();
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "refresh waited for a slow D4b action"
+        );
+        let t0 = Instant::now();
+        assert!(!shared.poll_install());
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "poll waited for a slow D4b action"
+        );
+        let t0 = Instant::now();
+        shared.cancel_install();
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "cancel waited for a slow D4b action"
+        );
+        let t0 = Instant::now();
+        let ssh = shared.ssh_test("macbook-lan").expect("ssh-test result");
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "ssh_test waited for a slow D4b action"
+        );
+        assert!(ssh.ok);
+
+        let mut forms = Forms::default();
+        let tools = t_tools.join().unwrap();
+        forms.tools.done(tools);
+        assert_eq!(
+            forms.tools.report.as_ref().unwrap().workers[0].name,
+            "macbook"
+        );
+        assert!(forms.tools.error.is_none());
+
+        let saved = t_save.join().unwrap();
+        assert!(saved.is_ok(), "save failed: {saved:?}");
+        forms.settings.saved_done(saved);
+        assert_eq!(forms.settings.saved_at, Some(1_000_030));
+        assert_eq!(forms.settings.draft.data_root, "/Volumes/W");
+        assert!(forms.settings.saved.is_some());
+        assert!(forms.settings.error.is_none());
+
+        let doctor = t_doctor.join().unwrap();
+        assert!(doctor.as_ref().is_ok_and(|d| d.ok));
+        let mut setup = SetupPage::new(Some("done"));
+        setup.doctor_done(doctor);
+        assert!(setup.doctor.as_ref().is_some_and(|d| d.ok));
+        assert!(setup.error.is_none());
+
+        let tg = t_tg.join().unwrap();
+        assert!(tg.is_ok());
+        assert_eq!(
+            fs::read_to_string(base.join("telegram.in")).unwrap(),
+            "123:ABC\n"
+        );
+        forms.settings.token = "123:ABC".into();
+        forms.settings.telegram_done("set", tg);
+        assert!(forms.settings.token.is_empty());
+        assert!(forms.settings.tg_result.as_ref().is_some_and(|r| r.0));
+
+        let suhu = t_suhu.join().unwrap();
+        forms.settings.suhu_note = suhu;
+        assert_eq!(
+            forms.settings.suhu_note.as_deref(),
+            Some("suhu install failed")
+        );
+        let awake = t_awake.join().unwrap();
+        forms.settings.rule_note = awake;
+        assert_eq!(forms.settings.rule_note, None);
+        assert!(calls(&base).contains("awake --json"));
+
+        fs::remove_file(base.join("slow_config")).unwrap();
+        let res = shared.then_publish(|s| match s.save(&draft) {
+            Err(e) => Err(e),
+            Ok(()) => Ok(s.doctor(None)),
+        });
+        let mut setup = SetupPage::new(Some("done"));
+        setup.save_check_done(res);
+        assert!(setup.saved);
+        assert!(setup.doctor.as_ref().is_some_and(|d| d.ok));
+        assert!(setup.error.is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn demo_tools_sync_marks_only_the_demo_store() {
+        let (base, p) = setup("sharetools");
+        let demo = SharedStore::new(Store::with_demo(p.clone(), "1w-normal"));
+        demo.mark_tools_synced("macbook");
+        assert!(demo.snapshot().demo_synced.contains("macbook"));
+        let real = SharedStore::new(Store::new(p));
+        real.mark_tools_synced("macbook");
+        assert!(real.snapshot().demo_synced.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn action_publish_before_ui_show_keeps_the_later_refresh() {
+        let (base, p) = setup("sharedorder");
+        write(
+            &p.config(),
+            r#"{"version":1,"role":"host","dataRoot":"/Volumes/W","quota":{"auto":false},"update":{"auto":false},"workers":[{"name":"macbook","lan":"mb-lan"}]}"#,
+        );
+        write(
+            &base.join("status.json"),
+            &host_status().replace("Mac mini", "Old Mini"),
+        );
+        put_tools_fixture(&base);
+        let mut s = Store::new(p.clone());
+        s.fixed_now = Some(1_000_000);
+        s.manage_awake = false;
+        let queue: Arc<Mutex<Vec<Store>>> = Arc::new(Mutex::new(Vec::new()));
+        let q = queue.clone();
+        let shared = SharedStore::with_publisher(
+            s,
+            Arc::new(move |copy: Store| q.lock().unwrap().push(copy)),
+        );
+        shared.refresh();
+        assert_eq!(shared.snapshot().host_title(), "Old Mini");
+        queue.lock().unwrap().clear();
+
+        let tools = shared.then_publish(|s| s.tools());
+        assert!(tools.is_ok());
+        {
+            let q = queue.lock().unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].host_title(), "Old Mini");
+        }
+        // Refresh B starts after action A finished, but the UI has not shown A yet.
+        write(
+            &base.join("status.json"),
+            &host_status().replace("Mac mini", "New Mini"),
+        );
+        shared.refresh();
+        let copies = std::mem::take(&mut *queue.lock().unwrap());
+        assert!(
+            copies.len() >= 2,
+            "expected the action and refresh snapshots"
+        );
+        let mut ui = copies[0].clone();
+        for copy in copies.into_iter().skip(1) {
+            ui = copy;
+        }
+        assert_eq!(
+            ui.host_title(),
+            "New Mini",
+            "the UI must end on refresh B, not the earlier action snapshot"
         );
         let _ = fs::remove_dir_all(&base);
     }

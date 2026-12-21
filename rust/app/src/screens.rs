@@ -687,17 +687,11 @@ pub fn tools_open() {
 }
 
 fn tools_done(r: Result<sidekick_app::workers::ToolsReport, String>) {
-    with_ui(|u| match r {
-        Ok(rep) => {
-            u.forms.tools.report = Some(rep);
-            u.forms.tools.error = None;
-        }
-        Err(e) => u.forms.tools.error = Some(e),
-    });
+    with_ui(|u| u.forms.tools.done(r));
 }
 
 fn tools_load() {
-    bg_then(TOOLS.into(), Store::tools, tools_done);
+    bg_then(TOOLS.into(), |s| s.tools(), tools_done);
 }
 
 /// `tools sync <w>` streamed chunk by chunk into the log panel (Swift `LiveRun.run`); the demo
@@ -748,8 +742,8 @@ fn tools_sync(name: String) {
             bg_then(
                 TOOLS.into(),
                 move |s| {
-                    if s.demo.is_some() && code == 0 {
-                        s.demo_synced.insert(name);
+                    if code == 0 {
+                        s.mark_tools_synced(&name);
                     }
                     s.tools()
                 },
@@ -1649,27 +1643,9 @@ fn settings_save() {
     };
     bg_then(
         SAVE.into(),
-        move |s| {
-            s.save(&draft)?;
-            let c = if s.demo.is_some() {
-                draft
-            } else {
-                s.load_config().unwrap_or(draft)
-            };
-            Ok((c, s.now()))
-        },
-        |r: Result<(Config, i64), String>| {
-            with_ui(|u| {
-                let s = &mut u.forms.settings;
-                match r {
-                    Ok((c, at)) => {
-                        s.saved = Some(c.clone());
-                        s.draft = c;
-                        s.saved_at = Some(at);
-                    }
-                    Err(e) => s.error = Some(e),
-                }
-            });
+        move |s| s.save_draft(&draft),
+        |r| {
+            with_ui(|u| u.forms.settings.saved_done(r));
         },
     );
 }
@@ -1686,16 +1662,7 @@ fn telegram(verb: &'static str) {
         TELEGRAM.into(),
         move |s| s.telegram_action(verb, token.as_deref()),
         move |r| {
-            with_ui(|u| {
-                let s = &mut u.forms.settings;
-                if r.is_ok() && verb == "set" {
-                    s.token.clear();
-                }
-                s.tg_result = Some(match r {
-                    Ok(t) => (true, t),
-                    Err(e) => (false, e),
-                });
-            });
+            with_ui(|u| u.forms.settings.telegram_done(verb, r));
         },
     );
 }
@@ -2039,10 +2006,7 @@ fn setup_check() {
         |r| {
             with_ui(|u| {
                 if let Some(s) = u.forms.setup.as_mut() {
-                    match r {
-                        Ok(d) => s.doctor = Some(d),
-                        Err(e) => s.error = Some(e),
-                    }
+                    s.doctor_done(r);
                 }
             });
         },
@@ -2067,19 +2031,8 @@ fn setup_save_check() {
         },
         |r| {
             with_ui(|u| {
-                let Some(s) = u.forms.setup.as_mut() else {
-                    return;
-                };
-                match r {
-                    Err(e) => s.error = Some(e),
-                    Ok(d) => {
-                        s.saved = true;
-                        s.doctor = None;
-                        match d {
-                            Ok(d) => s.doctor = Some(d),
-                            Err(e) => s.error = Some(e),
-                        }
-                    }
+                if let Some(s) = u.forms.setup.as_mut() {
+                    s.save_check_done(r);
                 }
             });
         },
@@ -2266,7 +2219,8 @@ pub fn perform(op: Op) {
             bg_then(
                 key,
                 move |s| {
-                    s.act(&args.iter().map(String::as_str).collect::<Vec<_>>());
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    s.act(&args);
                     s.tools()
                 },
                 tools_done,
@@ -2304,12 +2258,20 @@ pub fn perform(op: Op) {
         }
         Op::Telegram(verb) => telegram(verb),
         // AC53/R91: only on click; macOS asks for the admin password itself
-        Op::Suhu => bg_then(SUHU.into(), Store::install_suhu, |n| {
-            with_ui(|u| u.forms.settings.suhu_note = n);
-        }),
-        Op::Awake => bg_then(AWAKE.into(), Store::install_awake, |n| {
-            with_ui(|u| u.forms.settings.rule_note = n);
-        }),
+        Op::Suhu => bg_then(
+            SUHU.into(),
+            |s| s.install_suhu(),
+            |n| {
+                with_ui(|u| u.forms.settings.suhu_note = n);
+            },
+        ),
+        Op::Awake => bg_then(
+            AWAKE.into(),
+            |s| s.install_awake(),
+            |n| {
+                with_ui(|u| u.forms.settings.rule_note = n);
+            },
+        ),
         Op::Login(on) => set_login(on),
         Op::LoginItems => platform::open_login_items(),
         Op::Back | Op::Continue => {

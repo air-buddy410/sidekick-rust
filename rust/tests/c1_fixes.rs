@@ -397,7 +397,7 @@ fn board_cmd(h: &Home, bin: &Path, tmp: &Path, pidfile: &Path) -> Command {
             "PATH",
             format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()),
         )
-        .env("SIDEKICK_BOARD_TIMEOUT", "1")
+        .env("SIDEKICK_BOARD_TIMEOUT", "3")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     c
@@ -470,13 +470,44 @@ fn board_timeout_sigkills_term_ignoring_adaptor_group() {
     let bin = site_orca(&h, script);
     let tmp = h.0.join("tmp");
     fs::create_dir_all(&tmp).unwrap();
+    let started = Instant::now();
     let mut child = board_cmd(&h, &bin, &tmp, &pidfile).spawn().unwrap();
+    // Wait for the fake orca to write its pid before the adaptor timeout can kill it; a
+    // redirection creates the file before the line is written, so parse until it is complete.
+    let until = started + Duration::from_millis(2500);
+    let pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pidfile)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "board exited before the adaptor timeout"
+        );
+        assert!(
+            Instant::now() < until,
+            "fake orca never wrote {} before the timeout",
+            pidfile.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "board finished before its timeout killed the adaptor"
+    );
+    // SAFETY: kill(pid, 0) only checks whether the process exists.
+    let alive = unsafe { libc::kill(pid, 0) };
+    assert_eq!(
+        alive, 0,
+        "adaptor child {pid} not running before the timeout"
+    );
     let _ = wait_timeout(&mut child, "board", Duration::from_secs(5));
-    let pid: i32 = fs::read_to_string(&pidfile)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(2500),
+        "board returned after {:?}, expected the 3 s timeout",
+        started.elapsed()
+    );
     let end = Instant::now() + Duration::from_secs(2);
     loop {
         // SAFETY: kill(pid, 0) only checks whether the process exists.

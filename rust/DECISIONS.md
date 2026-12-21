@@ -24,7 +24,8 @@ macOS app and the bash harness (`tests/compat/cli.sh`, `v14.sh`, `c1.sh`, copied
    cap over vpn (`SIDEKICK_TIMEOUT`, else perl alarm). The harness has 15 checks on it and `run` is in scope.
 4. **All `load_conf` checks are ported** (web, clean, quota, board, update, telegram keys too), not only the
    minimum: the harness checks them through `check`, and a config the bash CLI refuses must not run here.
-5. **`version`** prints the crate version (`sidekick 1.0.0`), not 1.4.5: this is a different program.
+5. **`version`** prints the crate version (`sidekick 1.4.5`), synced with the app/update contract; `mcp`
+   `serverInfo.version` and `update.json.cli` read the same crate version.
 6. **1.4 in `run`**: `run --auto` as the shims call it (U119, K36 Q72): `SIDEKICK_AUTO_REAL` (the real program,
    never passed on), `.sidekick-local` and outside dataRoot = the real program here with `SIDEKICK_AUTO=0`, no
    job line; `"auto":true` on the start line; never the host while a worker is up (queue 0 = exit 4
@@ -180,7 +181,7 @@ The four remaining non-watch commands of bash 1.4.5 are ported with the same out
   its own process group; a 5 ms poll enforces `timeoutSeconds` (default 600 for `run`, 120 for other tools),
   sends SIGTERM to the group on timeout and appends `sidekick: timed out after <n>s` and `(exit <rc>)` after
   the last 20000 bytes of combined output. No `jq` binary is needed; `serverInfo.version` is the crate version
-  (1.0.0), as `version` already is.
+  (1.4.5), as `version` already is.
 - `web url [--json]`: reads `tailscale status --json` / `serve status --json` through `bash -c` (so an exported
   test function works), picks the first Web key whose `/` proxy is `http://127.0.0.1:<web.port>`, strips
   `:443`, probes `/usr/bin/curl` for 200 and prints the same JSON/text (`state` `notailscale|off|down|ready`,
@@ -201,8 +202,9 @@ The four remaining non-watch commands of bash 1.4.5 are ported with the same out
   text and one outbox Telegram message per version (`en`/`id`), same sync.json/told files.
   Commands the harness exports as shell functions (`codesign`, `pgrep`, `osascript`, `open`, `sleep`, `mv`,
   `launchctl`) run through `bash -c` so those fakes keep working, as elsewhere in Rust.
-- Deliberate differences: `update.json.cli` and `mcp serverInfo.version` are `1.0.0`, while `update.json.current`
-  falls back to `COMPAT_VERSION` `1.4.5` (bash's `VERSION`) when no Sidekick.app is installed, as in bash; update reads JSON fields
+- Deliberate differences: `update.json.cli` and `mcp serverInfo.version` are the crate version `1.4.5`, while
+  `update.json.current` falls back to `COMPAT_VERSION` `1.4.5` (bash's `VERSION`) when no Sidekick.app is
+  installed, as in bash; update reads JSON fields
   with serde/`plutil` raw semantics instead of per-field `plutil` forks (Info.plist/LaunchAgent still use
   `plutil`); `update sync` does worker pushes sequentially (bash also loops sequentially) and `update` uses
   `ctx.wstate`/`used`/`qwaiting`; no `jq` binary is required by `auto`, `mcp` or `update`.
@@ -540,4 +542,28 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   `SIDEKICK_RUBY=/usr/bin/false` still forces the existing two-move fallback; `uswap_with` is unit-tested
   for swap success, missing target/source failure, and override use (`uswap_native_*`,
   `uswap_ruby_override_*`). `tests/compat` is unchanged.
+
+## App wave D4b-fix: lock-short callsites, ordered snapshots, c1 board timeout test
+
+- **D4b actions through SharedStore**: `ui.rs` `bg_then` now hands `SharedStore` to its closure (instead of
+  taking `&mut Store` under the mutex), and every D4b callsite in `screens.rs` uses the lock-short
+  `SharedStore` methods (`tools`, `mark_tools_synced`, `save_draft`, `save`, `doctor`, `telegram_action`,
+  `install_suhu`, `install_awake`, `act`, `ssh_test`); `SharedStore::run` (held the lock across the whole
+  job) is removed. Callback results apply through `forms.rs` methods (`Tools::done`, `Settings::saved_done`,
+  `telegram_done`, `Setup::doctor_done`, `save_check_done`); Suhu/Awake notes are set from the returned note.
+  Tests (fake CLI sleeping 2 s for tools/config/doctor/telegram/install and a slow admin runner):
+  `d4b_slow_actions_do_not_block_shared_store_and_callbacks_fill_forms` measures snapshot, refresh,
+  `poll_install`, `cancel_install` and `ssh_test` under 300 ms and fills each form/note;
+  `demo_tools_sync_marks_only_the_demo_store`.
+- **One ordered publisher path**: `bg_then` no longer takes a manual `snapshot()` and later enqueues
+  `show(copy)`; it runs `SharedStore::then_publish`, which calls the lock-short job and then publishes while
+  the store lock is held, like every other mutation, so snapshots reach the main queue in mutation order.
+  Test `action_publish_before_ui_show_keeps_the_later_refresh`: action A publishes (UI not shown yet), then
+  refresh B starts and publishes; draining the queue in order ends with B, not A.
+- **c1 board timeout flake**: `tests/c1_fixes.rs` `board_timeout_sigkills_term_ignoring_adaptor_group` had
+  a 1 s adaptor timeout racing the fake `orca` shell's startup/pid-file write; when the group was killed
+  first, `orca.pid` was never created (ENOENT). The helper timeout is now 3 s and the test waits for the
+  complete pid line while `board` is still running, asserts the child is alive and `board` returned only
+  after >=2.5 s (so the timeout path actually ran), then asserts the child is gone after SIGKILL. Both board
+  tests still use the same fake adaptor; no CLI code changed.
 
