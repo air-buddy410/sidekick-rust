@@ -3526,6 +3526,16 @@
         }
       }
     },
+    "No machine data": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tidak ada data mesin"
+          }
+        }
+      }
+    },
     "No news since %@": {
       "localizations": {
         "id": {
