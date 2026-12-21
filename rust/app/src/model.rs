@@ -531,6 +531,10 @@ impl Paths {
     pub fn update_run_log(&self) -> PathBuf {
         self.home.join("state/update/app-run.log")
     }
+    /// App-only values Swift kept in UserDefaults (`seenFailuresAt`, `updateTriedAt`, `updateLater`).
+    pub fn prefs_file(&self) -> PathBuf {
+        self.home.join("state/app-prefs.json")
+    }
     pub fn nine_router_db(&self) -> PathBuf {
         self.user_home.join(".9router/db/data.sqlite")
     }
