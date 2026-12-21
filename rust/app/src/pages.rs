@@ -19,8 +19,8 @@ use sidekick_app::board::{
 };
 use sidekick_app::model::{fmt_wait, hm};
 use sidekick_app::quota::{
-    Machine, QState, Source, Window, band, is_stale, quota_head, reset_lines, source_note,
-    source_title, state_line, window_title,
+    Machine, QState, Source, Window, band, folds_into_host, is_stale, quota_head, reset_lines,
+    source_note, source_title, state_line, window_title,
 };
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
@@ -844,14 +844,18 @@ fn run(a: &'static str, c: Card, text: Option<String>) {
     bg(
         format!("board {a} {}", c.id),
         move |s| {
+            s.set_board_note(Some(Note {
+                text: t("Sending…"),
+                tone: Tone::Ok,
+            }));
             let r = s.board_action(a, &c.id, text.as_deref());
             let n = action_note(&r, a, c.agent.as_deref().unwrap_or(""));
             if a == "answer" && r != "ready" && r != "todo" {
-                s.board_note = None;
+                s.set_board_note(None);
                 let text = text.unwrap_or_default();
                 dispatch2::DispatchQueue::main().exec_async(move || answer(c, text, Some(n)));
             } else {
-                s.board_note = Some(n);
+                s.set_board_note(Some(n));
             }
         },
         None,
@@ -1099,11 +1103,12 @@ fn quota_panel(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64) -> f64 {
     };
     match q.filter(|q| !q.machines.is_empty()) {
         Some(q) => {
-            let host = q
+            let host_at = q
                 .machines
                 .iter()
-                .find(|m| m.name == "host" || m.name == "local");
-            for m in &q.machines {
+                .position(|m| m.name == "host" || m.name == "local");
+            let host = host_at.map(|i| &q.machines[i]);
+            for (i, m) in q.machines.iter().enumerate() {
                 cx.hair(doc, x, cy, w);
                 cy += 1.0;
                 cy += machine_band(cx, doc, x, cy, w, m);
@@ -1123,7 +1128,7 @@ fn quota_panel(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64) -> f64 {
                         )
                     };
                     empty(cx, &mut cy, &s);
-                } else if m.same_as(host) {
+                } else if folds_into_host(m, host, host_at.is_some_and(|h| h < i)) {
                     // D-25 / C-4: a worker with the host's login and the very same numbers is one line
                     let names: Vec<String> =
                         m.sources.iter().map(|s| source_title(&s.name)).collect();

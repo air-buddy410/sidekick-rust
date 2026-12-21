@@ -1587,7 +1587,7 @@ pub fn settings_open() {
         s.login = demo || platform::login_on(&home);
         note_login(s, demo, &home);
     });
-    bg("chat".into(), Store::read_chat, None);
+    bg("chat".into(), |s| s.read_chat(), None);
 }
 
 /// A clean draft follows the file (the demo's config comes from the first status); an unsaved

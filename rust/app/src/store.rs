@@ -21,6 +21,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -222,6 +223,7 @@ pub struct Store {
     pub admin_runner: AdminRunner,
     pub telegram_chat: Option<String>,
     pub installer: Option<Arc<Installer>>,
+    install_starting: bool,
     pub quota_at: i64,
     pub last_announcement: Option<String>,
     pub demo_keychain_allowed: bool,
@@ -285,6 +287,46 @@ fn write_private_draft(data: &[u8]) -> Result<(std::path::PathBuf, std::path::Pa
     Err("could not create a private draft folder".into())
 }
 
+fn doctor_cli(paths: &crate::model::Paths, draft: Option<&Config>) -> Result<Doctor, String> {
+    if let Some(c) = draft {
+        let (dir, f) = write_private_draft(&c.encoded())?;
+        let f_str = f.to_string_lossy().to_string();
+        let r = paths
+            .run_cli(
+                &["doctor", "--json"],
+                None,
+                &[("SIDEKICK_CONFIG", &f_str)],
+                &[0, 1],
+            )
+            .and_then(|d| Doctor::decode(&d));
+        let _ = std::fs::remove_dir_all(&dir);
+        return r;
+    }
+    paths
+        .run_cli(&["doctor", "--json"], None, &[], &[0, 1])
+        .and_then(|d| Doctor::decode(&d))
+}
+
+fn demo_ssh_result(a: &str) -> SSHResult {
+    if a.starts_with("air") && a.ends_with("-vpn") {
+        SSHResult {
+            alias: a.to_string(),
+            ok: false,
+            error: Some("ssh: connect to host air-vpn port 22: Operation timed out".into()),
+            fix: Some(
+                "(user) on air: System Settings > General > Sharing > Remote Login on".into(),
+            ),
+        }
+    } else {
+        SSHResult {
+            alias: a.to_string(),
+            ok: true,
+            error: None,
+            fix: None,
+        }
+    }
+}
+
 impl Store {
     pub fn new(paths: crate::model::Paths) -> Store {
         let prefs = AppPrefs::load(&paths.prefs_file());
@@ -346,6 +388,7 @@ impl Store {
             admin_runner: run_admin_osascript,
             telegram_chat: None,
             installer: None,
+            install_starting: false,
             quota_at: 0,
             last_announcement: None,
             demo_keychain_allowed: false,
@@ -463,34 +506,7 @@ impl Store {
             .and_then(|d| Config::parse(&d))
     }
 
-    pub fn refresh(&mut self) {
-        let now = self.now();
-        if let Some(scene) = self.demo.clone() {
-            if self.status.is_none() {
-                self.status = Demo::status(&scene);
-            }
-            self.role = Some(
-                self.status
-                    .as_ref()
-                    .and_then(|s| s.role.clone())
-                    .unwrap_or_else(|| "host".into()),
-            );
-            self.history = Demo::history(&scene);
-            self.checked_at = Some(now);
-            self.has_config = true;
-            self.config = self.load_config();
-            self.load_board(false, false);
-            if self.quota.is_none() {
-                self.load_quota(false);
-            }
-            if self.health.is_empty() {
-                self.load_health(false);
-            }
-            if self.update.is_none() {
-                self.load_update(false);
-            }
-            return;
-        }
+    fn read_config_state(&mut self) {
         let data = std::fs::read(self.paths.config()).ok();
         self.has_config = data.is_some();
         self.config = data.as_deref().and_then(Config::parse);
@@ -539,11 +555,10 @@ impl Store {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
         }
-        match self
-            .paths
-            .run_cli(&["status", "--json"], None, &[], &[0])
-            .and_then(|d| Status::parse(&d))
-        {
+    }
+
+    fn finish_status(&mut self, now: i64, result: Result<Status, String>) {
+        match result {
             Ok(s) => {
                 self.status = Some(s);
                 self.cli_error = None;
@@ -561,6 +576,55 @@ impl Store {
             }
         }
         self.run_notify();
+    }
+
+    /// First time a worker's shared SSD is seen lost (the UI copy needs the timestamp).
+    pub fn prep_snapshot(&mut self) {
+        let lost: Vec<_> = self
+            .workers()
+            .iter()
+            .filter(|w| w.up() == Up::Up && w.ssd == Some(false))
+            .cloned()
+            .collect();
+        for w in &lost {
+            self.ssd_since(w);
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        let now = self.now();
+        if let Some(scene) = self.demo.clone() {
+            if self.status.is_none() {
+                self.status = Demo::status(&scene);
+            }
+            self.role = Some(
+                self.status
+                    .as_ref()
+                    .and_then(|s| s.role.clone())
+                    .unwrap_or_else(|| "host".into()),
+            );
+            self.history = Demo::history(&scene);
+            self.checked_at = Some(now);
+            self.has_config = true;
+            self.config = self.load_config();
+            self.load_board(false, false);
+            if self.quota.is_none() {
+                self.load_quota(false);
+            }
+            if self.health.is_empty() {
+                self.load_health(false);
+            }
+            if self.update.is_none() {
+                self.load_update(false);
+            }
+            return;
+        }
+        self.read_config_state();
+        let result = self
+            .paths
+            .run_cli(&["status", "--json"], None, &[], &[0])
+            .and_then(|d| Status::parse(&d));
+        self.finish_status(now, result);
         self.load_board(false, false);
         if self.role.as_deref() != Some("worker") {
             self.load_health(false);
@@ -607,7 +671,7 @@ impl Store {
         self.notify_state = state;
     }
 
-    pub fn load_board(&mut self, direct: bool, fresh: bool) {
+    fn load_board_start(&mut self, direct: bool, fresh: bool) -> Option<bool> {
         // S22 (U113-U115): a worker only ever shows the host's filtered copy at
         // ~/.sidekick/board.json; no copy / no readOnly = empty. Never asks the CLI.
         if self.role.as_deref() == Some("worker") {
@@ -618,7 +682,7 @@ impl Store {
                 self.board = Board::worker_copy(copy.as_deref());
             }
             self.board_error = None;
-            return;
+            return None;
         }
         if let Some(scene) = self.demo.clone() {
             let mut b = Demo::board_for(&scene);
@@ -628,7 +692,7 @@ impl Store {
             self.board = b;
             self.board_error = None;
             self.report_running = true;
-            return;
+            return None;
         }
         let pid = std::fs::read_link(self.paths.watch_pid())
             .ok()
@@ -645,22 +709,25 @@ impl Store {
         {
             self.board = Some(b);
             self.board_error = None;
-            return;
+            return None;
         }
         if !direct && self.board.is_none() {
-            return;
+            return None;
         }
-        match self
-            .paths
-            .run_cli(&["board", "--json"], None, &[], &[0])
-            .and_then(|d| Board::decode(&d))
-        {
+        Some(self.paths.nine_router_db().exists())
+    }
+
+    fn load_board_finish(
+        &mut self,
+        need_usage: bool,
+        result: Result<Board, String>,
+        usage: Option<Result<Vec<u8>, String>>,
+    ) {
+        match result {
             Ok(mut b) => {
-                if self.paths.nine_router_db().exists() {
-                    b.usage = self
-                        .paths
-                        .run_cli(&["usage", "--json"], None, &[], &[0])
-                        .ok()
+                if need_usage {
+                    b.usage = usage
+                        .and_then(|r| r.ok())
                         .and_then(|d| serde_json::from_slice::<Usage>(&d).ok())
                         .or_else(|| Some(Usage::default()));
                 }
@@ -671,14 +738,23 @@ impl Store {
         }
     }
 
-    pub fn load_health(&mut self, with_stats: bool) {
-        if self.demo.is_some() {
-            self.health = Demo::health();
-            if with_stats {
-                self.stats = Demo::stats();
-            }
+    pub fn load_board(&mut self, direct: bool, fresh: bool) {
+        let Some(need_usage) = self.load_board_start(direct, fresh) else {
             return;
-        }
+        };
+        let result = self
+            .paths
+            .run_cli(&["board", "--json"], None, &[], &[0])
+            .and_then(|d| Board::decode(&d));
+        let usage = if result.is_ok() && need_usage {
+            Some(self.paths.run_cli(&["usage", "--json"], None, &[], &[0]))
+        } else {
+            None
+        };
+        self.load_board_finish(need_usage, result, usage);
+    }
+
+    fn load_health_files(&mut self) {
         let mut next = BTreeMap::new();
         if let Some(s) = &self.status {
             for w in &s.workers {
@@ -692,6 +768,17 @@ impl Store {
         if next != self.health {
             self.health = next;
         }
+    }
+
+    pub fn load_health(&mut self, with_stats: bool) {
+        if self.demo.is_some() {
+            self.health = Demo::health();
+            if with_stats {
+                self.stats = Demo::stats();
+            }
+            return;
+        }
+        self.load_health_files();
         if with_stats
             && let Ok(d) = self.paths.run_cli(&["stats", "--json"], None, &[], &[0])
             && let Ok(st) = WorkerStats::decode(&d)
@@ -700,15 +787,20 @@ impl Store {
         }
     }
 
+    fn apply_awake_result(&mut self, result: Result<Vec<u8>, String>) {
+        if let Ok(d) = result {
+            // Swift `awake = try? decode(...)`: exit 0 with bad JSON clears the old state.
+            self.awake = serde_json::from_slice::<Awake>(&d).ok();
+        }
+    }
+
     pub fn load_awake(&mut self) {
         if self.demo.is_some() {
             self.awake = Some(self.demo_awake.clone().unwrap_or_else(Demo::awake));
             return;
         }
-        if let Ok(d) = self.paths.run_cli(&["awake", "--json"], None, &[], &[0, 1]) {
-            // Swift `awake = try? decode(...)`: exit 0 with bad JSON clears the old state.
-            self.awake = serde_json::from_slice::<Awake>(&d).ok();
-        }
+        let result = self.paths.run_cli(&["awake", "--json"], None, &[], &[0, 1]);
+        self.apply_awake_result(result);
     }
 
     /// R82: true when `/usr/local/sbin/sidekick-suhu` (or `SIDEKICK_SUHU`) is executable; demo toggles.
@@ -884,7 +976,7 @@ impl Store {
             });
     }
 
-    pub fn load_quota(&mut self, keychain: bool) {
+    fn load_quota_start(&mut self, keychain: bool) -> bool {
         let worker = self.role.as_deref() == Some("worker");
         if self.demo.is_some() {
             if keychain {
@@ -894,7 +986,7 @@ impl Store {
             }
             self.quota = Demo::quota_with(worker, self.demo_keychain_allowed);
             self.quota_auto = !self.demo_quota_off;
-            return;
+            return false;
         }
         if !keychain
             && !worker
@@ -903,22 +995,17 @@ impl Store {
         {
             self.quota = Some(q);
             self.quota_error = None;
-            return;
+            return false;
         }
         if !self.quota_auto && !keychain {
-            return;
+            return false;
         }
         self.quota_reading = true;
-        let args: &[&str] = if keychain {
-            &["quota", "--json", "--keychain"]
-        } else {
-            &["quota", "--json"]
-        };
-        match self
-            .paths
-            .run_cli(args, None, &[], &[0])
-            .and_then(|d| Quota::decode(&d))
-        {
+        true
+    }
+
+    fn finish_quota(&mut self, result: Result<Quota, String>) {
+        match result {
             Ok(q) => {
                 self.quota = Some(q);
                 self.quota_error = None;
@@ -930,30 +1017,71 @@ impl Store {
         self.quota_reading = false;
     }
 
+    pub fn load_quota(&mut self, keychain: bool) {
+        if !self.load_quota_start(keychain) {
+            return;
+        }
+        let args: &[&str] = if keychain {
+            &["quota", "--json", "--keychain"]
+        } else {
+            &["quota", "--json"]
+        };
+        let result = self
+            .paths
+            .run_cli(args, None, &[], &[0])
+            .and_then(|d| Quota::decode(&d));
+        self.finish_quota(result);
+    }
+
+    fn demo_update(&mut self, check: bool) {
+        if check {
+            self.update_checking = true;
+            self.update_checking = false;
+        }
+        let kind = if self.demo_update_kind.is_empty() {
+            "available"
+        } else {
+            self.demo_update_kind.as_str()
+        };
+        let worker = self.role.as_deref() == Some("worker");
+        self.update = Demo::update(kind, worker);
+        let scene = self.demo.clone().unwrap_or_default();
+        self.sync = if scene.starts_with("v13") {
+            Demo::sync("pending")
+        } else {
+            BTreeMap::new()
+        };
+        if kind == "installing" {
+            self.update_stage = Some(stage_text(
+                "waiting for 1 running or queued job(s) to finish (sidekick update --force skips this)",
+            ));
+        }
+    }
+
+    fn read_update_file(&mut self) {
+        if let Ok(d) = std::fs::read(self.paths.update_file())
+            && let Ok(u) = UpdateInfo::decode(&d)
+            && self.update.as_ref() != Some(&u)
+        {
+            self.update = Some(u);
+        }
+    }
+
+    fn read_sync_file(&mut self) {
+        if let Ok(d) = std::fs::read(self.paths.sync_file())
+            && let Ok(sf) = serde_json::from_slice::<SyncFile>(&d)
+        {
+            self.sync = sf
+                .workers
+                .into_iter()
+                .map(|w| (w.name.clone(), w))
+                .collect();
+        }
+    }
+
     pub fn load_update(&mut self, check: bool) {
         if self.demo.is_some() {
-            if check {
-                self.update_checking = true;
-                self.update_checking = false;
-            }
-            let kind = if self.demo_update_kind.is_empty() {
-                "available"
-            } else {
-                self.demo_update_kind.as_str()
-            };
-            let worker = self.role.as_deref() == Some("worker");
-            self.update = Demo::update(kind, worker);
-            let scene = self.demo.clone().unwrap_or_default();
-            self.sync = if scene.starts_with("v13") {
-                Demo::sync("pending")
-            } else {
-                BTreeMap::new()
-            };
-            if kind == "installing" {
-                self.update_stage = Some(stage_text(
-                    "waiting for 1 running or queued job(s) to finish (sidekick update --force skips this)",
-                ));
-            }
+            self.demo_update(check);
             return;
         }
         if check {
@@ -967,12 +1095,7 @@ impl Store {
             self.update_checking = false;
             return;
         }
-        if let Ok(d) = std::fs::read(self.paths.update_file())
-            && let Ok(u) = UpdateInfo::decode(&d)
-            && self.update.as_ref() != Some(&u)
-        {
-            self.update = Some(u);
-        }
+        self.read_update_file();
         let now = self.now();
         let worker = self.role.as_deref() == Some("worker");
         if self.update_auto
@@ -990,15 +1113,7 @@ impl Store {
                 self.update = UpdateInfo::decode(&d).ok();
             }
         }
-        if let Ok(d) = std::fs::read(self.paths.sync_file())
-            && let Ok(sf) = serde_json::from_slice::<SyncFile>(&d)
-        {
-            self.sync = sf
-                .workers
-                .into_iter()
-                .map(|w| (w.name.clone(), w))
-                .collect();
-        }
+        self.read_sync_file();
     }
 
     pub fn quota_problems(&self) -> usize {
@@ -1354,24 +1469,7 @@ impl Store {
             let cfg = draft.cloned().or_else(|| self.load_config());
             return Ok(Demo::doctor(cfg.as_ref()));
         }
-        if let Some(c) = draft {
-            let (dir, f) = write_private_draft(&c.encoded())?;
-            let f_str = f.to_string_lossy().to_string();
-            let r = self
-                .paths
-                .run_cli(
-                    &["doctor", "--json"],
-                    None,
-                    &[("SIDEKICK_CONFIG", &f_str)],
-                    &[0, 1],
-                )
-                .and_then(|d| Doctor::decode(&d));
-            let _ = std::fs::remove_dir_all(&dir);
-            return r;
-        }
-        self.paths
-            .run_cli(&["doctor", "--json"], None, &[], &[0, 1])
-            .and_then(|d| Doctor::decode(&d))
+        doctor_cli(&self.paths, draft)
     }
 
     pub fn ssh_test(&mut self, alias: &str) -> Option<SSHResult> {
@@ -1381,24 +1479,7 @@ impl Store {
         }
         self.ssh_testing.insert(a.clone());
         let res = if self.demo.is_some() {
-            if a.starts_with("air") && a.ends_with("-vpn") {
-                SSHResult {
-                    alias: a.clone(),
-                    ok: false,
-                    error: Some("ssh: connect to host air-vpn port 22: Operation timed out".into()),
-                    fix: Some(
-                        "(user) on air: System Settings > General > Sharing > Remote Login on"
-                            .into(),
-                    ),
-                }
-            } else {
-                SSHResult {
-                    alias: a.clone(),
-                    ok: true,
-                    error: None,
-                    fix: None,
-                }
-            }
+            demo_ssh_result(&a)
         } else {
             let arg = a.clone();
             match self
@@ -1457,7 +1538,7 @@ impl Store {
 
     /// True while a `sidekick update` run is in progress (S20 Cancel button).
     pub fn installing(&self) -> bool {
-        self.installer.is_some()
+        self.installer.is_some() || self.install_starting
     }
 
     /// A46: `sidekick update` with its output in `state/update/app-run.log`, truncated first, so
@@ -1568,7 +1649,7 @@ impl Store {
         }
     }
 
-    fn install_done(&mut self, rc: i32) {
+    fn finish_install_state(&mut self, rc: i32) {
         let last = self.update_stage.take().unwrap_or_default();
         self.update_note = Some(if rc == 0 {
             Note {
@@ -1588,6 +1669,10 @@ impl Store {
         });
         self.installer = None;
         let _ = std::fs::remove_file(self.paths.update_run_log());
+    }
+
+    fn install_done(&mut self, rc: i32) {
+        self.finish_install_state(rc);
         self.load_update(false);
     }
 
@@ -1672,6 +1757,957 @@ impl Drop for Store {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+type Publisher = Arc<dyn Fn(Store) + Send + Sync>;
+
+struct SharedInner {
+    store: Mutex<Store>,
+    publisher: Option<Publisher>,
+    refresh_seq: AtomicU64,
+    board_seq: AtomicU64,
+    stats_seq: AtomicU64,
+    awake_seq: AtomicU64,
+    quota_seq: AtomicU64,
+    update_seq: AtomicU64,
+    updates_seq: AtomicU64,
+    settings_seq: AtomicU64,
+    push_seq: AtomicU64,
+}
+
+/// The store shared by the poll thread and actions: lock for state only, release around CLI I/O.
+/// Each result merges only if no newer operation of that kind started meanwhile; publishers get a
+/// snapshot while the lock is still held so the main queue sees snapshots in mutation order.
+#[derive(Clone)]
+pub struct SharedStore {
+    inner: Arc<SharedInner>,
+}
+
+impl SharedStore {
+    pub fn new(store: Store) -> SharedStore {
+        SharedStore::with_optional_publisher(store, None)
+    }
+
+    pub fn with_publisher(store: Store, publisher: Publisher) -> SharedStore {
+        SharedStore::with_optional_publisher(store, Some(publisher))
+    }
+
+    fn with_optional_publisher(store: Store, publisher: Option<Publisher>) -> SharedStore {
+        SharedStore {
+            inner: Arc::new(SharedInner {
+                store: Mutex::new(store),
+                publisher,
+                refresh_seq: AtomicU64::new(0),
+                board_seq: AtomicU64::new(0),
+                stats_seq: AtomicU64::new(0),
+                awake_seq: AtomicU64::new(0),
+                quota_seq: AtomicU64::new(0),
+                update_seq: AtomicU64::new(0),
+                updates_seq: AtomicU64::new(0),
+                settings_seq: AtomicU64::new(0),
+                push_seq: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.inner.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(counter: &AtomicU64) -> u64 {
+        counter.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_latest(counter: &AtomicU64, token: u64) -> bool {
+        counter.load(Ordering::SeqCst) == token
+    }
+
+    fn publish_locked(&self, s: &mut Store) {
+        if let Some(p) = &self.inner.publisher {
+            s.prep_snapshot();
+            let copy = s.clone();
+            p(copy);
+        }
+    }
+
+    pub fn publish(&self) {
+        let mut s = self.lock();
+        self.publish_locked(&mut s);
+    }
+
+    /// D4b-style job on the Store (still runs under the lock; long CLI paths move out later).
+    pub fn run<R>(&self, job: impl FnOnce(&mut Store) -> R) -> R {
+        let mut s = self.lock();
+        let r = job(&mut s);
+        s.prep_snapshot();
+        r
+    }
+
+    pub fn read_chat(&self) {
+        let mut s = self.lock();
+        s.read_chat();
+    }
+
+    pub fn snapshot(&self) -> Store {
+        self.lock().clone()
+    }
+
+    pub fn worker(&self, name: &str) -> Option<Worker> {
+        self.lock().status.as_ref()?.worker(name).cloned()
+    }
+
+    pub fn poll_seconds(&self) -> u64 {
+        self.lock().poll_seconds
+    }
+
+    pub fn installing(&self) -> bool {
+        self.lock().installing()
+    }
+
+    pub fn take_outgoing(&self) -> Vec<Notification> {
+        let mut s = self.lock();
+        if s.demo.is_some() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut s.outgoing)
+        }
+    }
+
+    fn refresh_current(&self, token: u64) -> bool {
+        Self::is_latest(&self.inner.refresh_seq, token)
+    }
+
+    fn refresh_start(&self) -> Option<(u64, crate::model::Paths)> {
+        let mut s = self.lock();
+        if s.demo.is_some() {
+            s.refresh();
+            self.publish_locked(&mut s);
+            return None;
+        }
+        s.read_config_state();
+        let token = Self::next(&self.inner.refresh_seq);
+        let paths = s.paths.clone();
+        Some((token, paths))
+    }
+
+    pub fn refresh(&self) {
+        let now = self.lock().now();
+        let Some((token, paths)) = self.refresh_start() else {
+            return;
+        };
+        let result = paths
+            .run_cli(&["status", "--json"], None, &[], &[0])
+            .and_then(|d| Status::parse(&d));
+        {
+            let mut s = self.lock();
+            if !self.refresh_current(token) {
+                return;
+            }
+            s.finish_status(now, result);
+            self.publish_locked(&mut s);
+        }
+        self.load_board_guarded(false, false, Some(token));
+        if !self.refresh_current(token) {
+            return;
+        }
+        {
+            let mut s = self.lock();
+            if !self.refresh_current(token) {
+                return;
+            }
+            if s.role.as_deref() != Some("worker") {
+                s.load_health_files();
+                self.publish_locked(&mut s);
+            }
+        }
+        if !self.refresh_current(token) {
+            return;
+        }
+        let worker = self.lock().role.as_deref() == Some("worker");
+        if worker {
+            self.load_awake_guarded(Some(token));
+            if !self.refresh_current(token) {
+                return;
+            }
+        }
+        let qdue = {
+            let mut s = self.lock();
+            if !self.refresh_current(token) {
+                return;
+            }
+            let flags = if s.role.as_deref() == Some("worker") {
+                awake_holds(
+                    s.keep_awake,
+                    s.awake.as_ref().and_then(|a| a.ac),
+                    s.awake.as_ref().and_then(|a| a.jobs),
+                )
+            } else {
+                Vec::new()
+            };
+            s.hold_awake(&flags);
+            let qdue = if s.role.as_deref() == Some("worker") {
+                now - s.quota_at >= s.quota_minutes * 60
+            } else {
+                s.board.as_ref().and_then(|b| b.quota.as_ref()).is_some()
+            };
+            if qdue {
+                s.quota_at = now;
+            }
+            self.publish_locked(&mut s);
+            qdue
+        };
+        if qdue {
+            if !self.refresh_current(token) {
+                return;
+            }
+            self.load_quota_guarded(false, Some(token));
+        }
+        if !self.refresh_current(token) {
+            return;
+        }
+        self.load_update_guarded(false, Some(token));
+    }
+
+    pub fn load_board(&self, direct: bool, fresh: bool) {
+        let _ = self.load_board_guarded(direct, fresh, None);
+    }
+
+    fn load_board_guarded(&self, direct: bool, fresh: bool, guard: Option<u64>) -> bool {
+        let job = {
+            let mut s = self.lock();
+            if guard.is_some_and(|g| !self.refresh_current(g)) {
+                return false;
+            }
+            let job = s.load_board_start(direct, fresh).map(|need_usage| {
+                let token = Self::next(&self.inner.board_seq);
+                (need_usage, s.paths.clone(), token)
+            });
+            self.publish_locked(&mut s);
+            job
+        };
+        let Some((need_usage, paths, token)) = job else {
+            return guard.is_none_or(|g| self.refresh_current(g));
+        };
+        let result = paths
+            .run_cli(&["board", "--json"], None, &[], &[0])
+            .and_then(|d| Board::decode(&d));
+        let usage = if result.is_ok() && need_usage {
+            Some(paths.run_cli(&["usage", "--json"], None, &[], &[0]))
+        } else {
+            None
+        };
+        let mut s = self.lock();
+        if Self::is_latest(&self.inner.board_seq, token)
+            && guard.is_none_or(|g| self.refresh_current(g))
+        {
+            s.load_board_finish(need_usage, result, usage);
+            self.publish_locked(&mut s);
+        }
+        guard.is_none_or(|g| self.refresh_current(g))
+    }
+
+    pub fn load_health(&self, with_stats: bool) {
+        let _ = self.load_health_guarded(with_stats, None);
+    }
+
+    fn load_health_guarded(&self, with_stats: bool, guard: Option<u64>) -> bool {
+        let job = {
+            let mut s = self.lock();
+            if guard.is_some_and(|g| !self.refresh_current(g)) {
+                return false;
+            }
+            if s.demo.is_some() {
+                s.load_health(with_stats);
+                self.publish_locked(&mut s);
+                return true;
+            }
+            s.load_health_files();
+            let job = if with_stats {
+                Some((Self::next(&self.inner.stats_seq), s.paths.clone()))
+            } else {
+                None
+            };
+            self.publish_locked(&mut s);
+            job
+        };
+        let Some((token, paths)) = job else {
+            return guard.is_none_or(|g| self.refresh_current(g));
+        };
+        let result = paths
+            .run_cli(&["stats", "--json"], None, &[], &[0])
+            .and_then(|d| WorkerStats::decode(&d));
+        let mut s = self.lock();
+        if Self::is_latest(&self.inner.stats_seq, token)
+            && guard.is_none_or(|g| self.refresh_current(g))
+        {
+            if let Ok(st) = result {
+                s.stats = Some(st);
+            }
+            self.publish_locked(&mut s);
+        }
+        guard.is_none_or(|g| self.refresh_current(g))
+    }
+
+    pub fn load_awake(&self) {
+        let _ = self.load_awake_guarded(None);
+    }
+
+    fn load_awake_guarded(&self, guard: Option<u64>) -> bool {
+        let job = {
+            let mut s = self.lock();
+            if guard.is_some_and(|g| !self.refresh_current(g)) {
+                return false;
+            }
+            if s.demo.is_some() {
+                s.awake = Some(s.demo_awake.clone().unwrap_or_else(Demo::awake));
+                self.publish_locked(&mut s);
+                return true;
+            }
+            (Self::next(&self.inner.awake_seq), s.paths.clone())
+        };
+        let result = job.1.run_cli(&["awake", "--json"], None, &[], &[0, 1]);
+        let mut s = self.lock();
+        if Self::is_latest(&self.inner.awake_seq, job.0)
+            && guard.is_none_or(|g| self.refresh_current(g))
+        {
+            s.apply_awake_result(result);
+            self.publish_locked(&mut s);
+        }
+        guard.is_none_or(|g| self.refresh_current(g))
+    }
+
+    pub fn load_quota(&self, keychain: bool) {
+        let _ = self.load_quota_guarded(keychain, None);
+    }
+
+    fn load_quota_guarded(&self, keychain: bool, guard: Option<u64>) -> bool {
+        let job = {
+            let mut s = self.lock();
+            if guard.is_some_and(|g| !self.refresh_current(g)) {
+                return false;
+            }
+            if !s.load_quota_start(keychain) {
+                self.publish_locked(&mut s);
+                return guard.is_none_or(|g| self.refresh_current(g));
+            }
+            let token = Self::next(&self.inner.quota_seq);
+            let paths = s.paths.clone();
+            self.publish_locked(&mut s);
+            (token, paths)
+        };
+        let args: &[&str] = if keychain {
+            &["quota", "--json", "--keychain"]
+        } else {
+            &["quota", "--json"]
+        };
+        let result = job
+            .1
+            .run_cli(args, None, &[], &[0])
+            .and_then(|d| Quota::decode(&d));
+        let mut s = self.lock();
+        if Self::is_latest(&self.inner.quota_seq, job.0)
+            && guard.is_none_or(|g| self.refresh_current(g))
+        {
+            s.finish_quota(result);
+            self.publish_locked(&mut s);
+        }
+        guard.is_none_or(|g| self.refresh_current(g))
+    }
+
+    pub fn load_update(&self, check: bool) {
+        let _ = self.load_update_guarded(check, None);
+    }
+
+    fn load_update_guarded(&self, check: bool, guard: Option<u64>) -> bool {
+        let job = {
+            let mut s = self.lock();
+            if guard.is_some_and(|g| !self.refresh_current(g)) {
+                return false;
+            }
+            if s.demo.is_some() {
+                s.demo_update(check);
+                self.publish_locked(&mut s);
+                return true;
+            }
+            if check {
+                s.update_checking = true;
+                let token = Self::next(&self.inner.update_seq);
+                let paths = s.paths.clone();
+                self.publish_locked(&mut s);
+                (true, token, paths)
+            } else {
+                s.read_update_file();
+                let now = s.now();
+                let worker = s.role.as_deref() == Some("worker");
+                if s.update_auto
+                    && !s.update_checking
+                    && (worker || !s.report_running)
+                    && now - s.last_update_tried_at >= 3600
+                {
+                    s.last_update_tried_at = now;
+                    s.save_prefs();
+                    let token = Self::next(&self.inner.update_seq);
+                    let paths = s.paths.clone();
+                    self.publish_locked(&mut s);
+                    (false, token, paths)
+                } else {
+                    s.read_sync_file();
+                    self.publish_locked(&mut s);
+                    return true;
+                }
+            }
+        };
+        let (is_check, token, paths) = job;
+        let args: &[&str] = if is_check {
+            &["update", "--check", "--json"]
+        } else {
+            &["update", "--check", "--auto", "--json"]
+        };
+        let result = paths.run_cli(args, None, &[], &[0, 1, 10]);
+        let mut s = self.lock();
+        let latest = Self::is_latest(&self.inner.update_seq, token)
+            && guard.is_none_or(|g| self.refresh_current(g));
+        if is_check {
+            if latest {
+                if let Ok(d) = result {
+                    s.update = UpdateInfo::decode(&d).ok();
+                }
+                s.update_checking = false;
+                self.publish_locked(&mut s);
+            }
+        } else {
+            if latest && let Ok(d) = result {
+                s.update = UpdateInfo::decode(&d).ok();
+            }
+            s.read_sync_file();
+            if latest {
+                self.publish_locked(&mut s);
+            }
+        }
+        guard.is_none_or(|g| self.refresh_current(g))
+    }
+
+    pub fn check_updates(&self, w: &Worker) {
+        let name = w.name.clone();
+        let job = {
+            let mut s = self.lock();
+            s.updates_pending = Some(name.clone());
+            if s.demo.is_some() {
+                s.check_updates(w);
+                self.publish_locked(&mut s);
+                return;
+            }
+            let token = Self::next(&self.inner.updates_seq);
+            let paths = s.paths.clone();
+            self.publish_locked(&mut s);
+            (token, paths)
+        };
+        let result = job
+            .1
+            .run_cli(&["health", "updates", &name], None, &[], &[0]);
+        let mut s = self.lock();
+        if Self::is_latest(&self.inner.updates_seq, job.0) {
+            let updates = match result {
+                Ok(d) => Updates {
+                    worker: name,
+                    items: parse_updates(&String::from_utf8_lossy(&d)),
+                    error: None,
+                },
+                Err(e) => Updates {
+                    worker: name,
+                    items: Vec::new(),
+                    error: Some(e),
+                },
+            };
+            s.updates = Some(updates);
+            s.updates_pending = None;
+            self.publish_locked(&mut s);
+        }
+    }
+
+    pub fn open_update_settings(&self, worker: &str) {
+        let job = {
+            let s = self.lock();
+            if s.demo.is_some() {
+                return;
+            }
+            (
+                Self::next(&self.inner.settings_seq),
+                s.paths.clone(),
+                worker.to_string(),
+            )
+        };
+        if let Err(e) = job
+            .1
+            .run_cli(&["health", "settings", &job.2], None, &[], &[0])
+        {
+            let mut s = self.lock();
+            if Self::is_latest(&self.inner.settings_seq, job.0) {
+                if let Some(u) = &mut s.updates {
+                    u.error = Some(e);
+                }
+                self.publish_locked(&mut s);
+            }
+        }
+    }
+
+    pub fn push_app(&self, w: &Worker) {
+        let name = w.name.clone();
+        let job = {
+            let mut s = self.lock();
+            s.updates_pending = Some(name.clone());
+            if s.demo.is_some() {
+                s.push_app(w);
+                self.publish_locked(&mut s);
+                return;
+            }
+            let ok = tf(
+                "Sidekick app on %@ updated to %@.",
+                &[&w.title(), &s.app_version],
+            );
+            let token = Self::next(&self.inner.push_seq);
+            let paths = s.paths.clone();
+            self.publish_locked(&mut s);
+            (token, paths, ok)
+        };
+        let result = job.1.run_cli(&["app", "push", &name], None, &[], &[0]);
+        let mut s = self.lock();
+        if Self::is_latest(&self.inner.push_seq, job.0) {
+            s.push_note = Some(match result {
+                Ok(_) => Note {
+                    text: job.2,
+                    tone: Tone::Ok,
+                },
+                Err(e) => Note {
+                    text: e,
+                    tone: Tone::Fail,
+                },
+            });
+            s.load_health_files();
+            s.updates_pending = None;
+            self.publish_locked(&mut s);
+        }
+    }
+
+    pub fn act(&self, args: &[&str]) {
+        let key = Store::pending_key(args);
+        let paths = {
+            let mut s = self.lock();
+            if !crate::view::claim_pending(&mut s.pending, &key) {
+                return;
+            }
+            s.action_error = None;
+            if s.demo.is_some() {
+                let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                s.status = Demo::apply(&owned, s.status.take());
+                s.pending.remove(&key);
+                s.last_announcement = s.announce_text(args);
+                self.publish_locked(&mut s);
+                return;
+            }
+            let paths = s.paths.clone();
+            self.publish_locked(&mut s);
+            paths
+        };
+        let result = paths.run_cli(args, None, &[], &[0]);
+        {
+            let mut s = self.lock();
+            if let Err(e) = result {
+                s.action_error = Some(e);
+            }
+            self.publish_locked(&mut s);
+        }
+        self.refresh();
+        {
+            let mut s = self.lock();
+            s.pending.remove(&key);
+            s.last_announcement = s.announce_text(args);
+            self.publish_locked(&mut s);
+        }
+    }
+
+    pub fn set_worker(&self, w: &Worker, on: bool) {
+        let args = ["switch", w.name.as_str(), if on { "on" } else { "off" }];
+        self.act(&args);
+    }
+
+    pub fn save(&self, c: &Config) -> Result<(), String> {
+        let (paths, data, awake_off) = {
+            let s = self.lock();
+            if s.demo.is_some() {
+                return Ok(());
+            }
+            let awake_off = c.role == "worker"
+                && !c.sleep_off()
+                && s.load_config().is_some_and(|old| old.sleep_off());
+            let old = std::fs::read(s.paths.config()).ok();
+            let data = c.encoded_keeping(old.as_deref());
+            (s.paths.clone(), data, awake_off)
+        };
+        if awake_off {
+            let _ = paths.run_cli(&["awake", "off"], None, &[], &[0, 1]);
+        }
+        paths.run_cli(&["config", "set"], Some(data.as_slice()), &[], &[0])?;
+        self.refresh();
+        Ok(())
+    }
+
+    pub fn doctor(&self, draft: Option<&Config>) -> Result<Doctor, String> {
+        let (demo, cfg, paths) = {
+            let s = self.lock();
+            if s.demo.is_some() {
+                (
+                    true,
+                    draft.cloned().or_else(|| s.load_config()),
+                    s.paths.clone(),
+                )
+            } else {
+                (false, None, s.paths.clone())
+            }
+        };
+        if demo {
+            return Ok(Demo::doctor(cfg.as_ref()));
+        }
+        doctor_cli(&paths, draft)
+    }
+
+    pub fn ssh_test(&self, alias: &str) -> Option<SSHResult> {
+        let a = alias.trim().to_string();
+        let paths = {
+            let mut s = self.lock();
+            if a.is_empty() || s.ssh_testing.contains(&a) {
+                return None;
+            }
+            s.ssh_testing.insert(a.clone());
+            if s.demo.is_some() {
+                let res = demo_ssh_result(&a);
+                s.ssh_testing.remove(&a);
+                s.ssh_results.insert(a, res.clone());
+                self.publish_locked(&mut s);
+                return Some(res);
+            }
+            let paths = s.paths.clone();
+            self.publish_locked(&mut s);
+            paths
+        };
+        let res = match paths
+            .run_cli(&["ssh-test", &a], None, &[], &[0, 1])
+            .and_then(|d| serde_json::from_slice::<SSHResult>(&d).map_err(|e| e.to_string()))
+        {
+            Ok(r) => r,
+            Err(e) => SSHResult {
+                alias: a.clone(),
+                ok: false,
+                error: Some(e),
+                fix: None,
+            },
+        };
+        let mut s = self.lock();
+        s.ssh_testing.remove(&a);
+        s.ssh_results.insert(a, res.clone());
+        self.publish_locked(&mut s);
+        Some(res)
+    }
+
+    pub fn tools(&self) -> Result<ToolsReport, String> {
+        let paths = {
+            let s = self.lock();
+            if s.demo.is_some() {
+                let synced = s.demo_synced.clone();
+                return Ok(Demo::tools(s.status.as_ref(), &synced));
+            }
+            s.paths.clone()
+        };
+        paths
+            .run_cli(&["tools", "--json"], None, &[], &[0])
+            .and_then(|d| ToolsReport::decode(&d))
+    }
+
+    pub fn board_action(&self, action: &str, id: &str, text: Option<&str>) -> String {
+        {
+            let mut s = self.lock();
+            if s.demo.is_some() {
+                s.demo_acted.insert(id.to_string());
+                s.load_board(true, false);
+                let r = if action == "close" {
+                    "closed".into()
+                } else {
+                    "ready".into()
+                };
+                self.publish_locked(&mut s);
+                return r;
+            }
+        }
+        let paths = self.lock().paths.clone();
+        let input = text.map(str::as_bytes);
+        let r = match paths.run_cli(&["board", action, id, "--json"], input, &[], &[0, 1, 4]) {
+            Ok(d) => serde_json::from_slice::<Value>(&d)
+                .ok()
+                .and_then(|v| v.get("result").and_then(Value::as_str).map(String::from))
+                .unwrap_or_else(|| "failed".into()),
+            Err(e) => format!("error:{e}"),
+        };
+        self.load_board(true, true);
+        r
+    }
+
+    pub fn telegram_action(&self, verb: &str, input: Option<&str>) -> Result<String, String> {
+        let text = match verb {
+            "set" => t("Token saved. Send the bot a message, then press Link chat."),
+            "link" => t("Chat linked."),
+            _ => t("Test message sent."),
+        };
+        let paths = {
+            let mut s = self.lock();
+            if s.demo.is_some() {
+                if verb == "link" {
+                    s.telegram_chat = Some("42".into());
+                }
+                self.publish_locked(&mut s);
+                return Ok(text);
+            }
+            s.paths.clone()
+        };
+        let stdin = input.map(|s| format!("{}\n", s.trim()));
+        paths.run_cli(
+            &["telegram", verb],
+            stdin.as_deref().map(str::as_bytes),
+            &[],
+            &[0],
+        )?;
+        let mut s = self.lock();
+        s.read_chat();
+        self.publish_locked(&mut s);
+        Ok(text)
+    }
+
+    pub fn install_update(&self) {
+        let paths = {
+            let mut s = self.lock();
+            if s.installing() {
+                return;
+            }
+            s.update_stage = Some(t("Starting…"));
+            s.update_note = None;
+            if s.demo.is_some() {
+                s.update_stage = demo_install_stages().pop();
+                self.publish_locked(&mut s);
+                return;
+            }
+            s.install_starting = true;
+            let paths = s.paths.clone();
+            self.publish_locked(&mut s);
+            paths
+        };
+        let fail = |e: Option<String>| {
+            let mut s = self.lock();
+            s.install_starting = false;
+            s.update_stage = None;
+            if let Some(text) = e {
+                s.update_note = Some(Note {
+                    text,
+                    tone: Tone::Fail,
+                });
+            }
+            self.publish_locked(&mut s);
+        };
+        let Some(exe) = paths.cli.clone() else {
+            fail(Some(t("The sidekick CLI was not found.")));
+            return;
+        };
+        let log = paths.update_run_log();
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = match std::fs::File::create(&log) {
+            Ok(f) => f,
+            Err(_) => {
+                fail(None);
+                return;
+            }
+        };
+        let err_file = match file.try_clone() {
+            Ok(f) => f,
+            Err(_) => {
+                fail(None);
+                return;
+            }
+        };
+        let child = match Command::new(exe)
+            .arg("update")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(err_file))
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                fail(Some(e.to_string()));
+                return;
+            }
+        };
+        let inst = Arc::new(Installer {
+            pid: child.id() as i32,
+            state: Mutex::new(InstallState::default()),
+        });
+        {
+            let mut s = self.lock();
+            s.installer = Some(inst.clone());
+            s.install_starting = false;
+            self.publish_locked(&mut s);
+        }
+        let log_path = log;
+        std::thread::spawn(move || {
+            let mut child = child;
+            loop {
+                if let Some(stage) = log_stage(&log_path) {
+                    inst.state.lock().unwrap_or_else(|e| e.into_inner()).stage = Some(stage);
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        let rc = st.code().unwrap_or_else(|| st.signal().unwrap_or(0));
+                        inst.state.lock().unwrap_or_else(|e| e.into_inner()).rc = Some(rc);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        inst.state.lock().unwrap_or_else(|e| e.into_inner()).rc = Some(-1);
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    }
+
+    pub fn poll_install(&self) -> bool {
+        let mut finished = false;
+        {
+            let mut s = self.lock();
+            let Some(inst) = s.installer.clone() else {
+                return false;
+            };
+            let (stage, rc) = {
+                let st = inst.state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.stage.clone(), st.rc)
+            };
+            let mut changed = false;
+            if let Some(stage) = stage
+                && s.update_stage.as_deref() != Some(stage.as_str())
+            {
+                s.update_stage = Some(stage);
+                changed = true;
+            }
+            if let Some(rc) = rc {
+                s.stage_from_log();
+                s.finish_install_state(rc);
+                self.publish_locked(&mut s);
+                finished = true;
+            } else if changed {
+                self.publish_locked(&mut s);
+            }
+        }
+        if finished {
+            self.load_update(false);
+            return false;
+        }
+        true
+    }
+
+    pub fn cancel_install(&self) {
+        let mut s = self.lock();
+        if s.demo.is_some() {
+            s.update_stage = None;
+            self.publish_locked(&mut s);
+            return;
+        }
+        if let Some(inst) = &s.installer {
+            // SAFETY: kill(pid, SIGTERM) signals the child we spawned; ESRCH on a finished pid is harmless.
+            unsafe {
+                libc::kill(inst.pid, libc::SIGTERM);
+            }
+        }
+    }
+
+    pub fn watch_install(&self) {
+        let paths = self.lock().paths.clone();
+        let _ = paths.run_cli(&["watch", "install"], None, &[], &[0]);
+        self.load_board(false, false);
+    }
+
+    pub fn install_suhu(&self) -> Option<String> {
+        let runner = {
+            let mut s = self.lock();
+            if s.demo.is_some() {
+                s.suhu_on = true;
+                self.publish_locked(&mut s);
+                return None;
+            }
+            s.admin_runner
+        };
+        match suhu_request(&user_name()) {
+            Ok(script) => admin_result((runner)(&script)),
+            Err(e) => Some(e),
+        }
+    }
+
+    pub fn install_awake(&self) -> Option<String> {
+        let (paths, runner) = {
+            let mut s = self.lock();
+            if s.demo.is_some() {
+                let mut a = s.demo_awake.clone().unwrap_or_else(Demo::awake);
+                a.rule = Some(true);
+                a.reason = Some("on".into());
+                a.sleep_disabled = Some(true);
+                s.demo_awake = Some(a.clone());
+                s.awake = Some(a);
+                self.publish_locked(&mut s);
+                return None;
+            }
+            (s.paths.clone(), s.admin_runner)
+        };
+        let line = match paths.run_cli(&["awake", "rule"], None, &[], &[0]) {
+            Ok(d) => String::from_utf8_lossy(&d)
+                .trim_matches(|c| c == '\n' || c == '\r')
+                .to_string(),
+            Err(_) => return Some(t("Sidekick could not read the sudo rule for this account.")),
+        };
+        let script = match awake_request(&line) {
+            Ok(s) => s,
+            Err(e) => return Some(e),
+        };
+        match (runner)(&script) {
+            Err(e) => Some(e),
+            Ok(r) => {
+                self.load_awake();
+                admin_result(Ok(r))
+            }
+        }
+    }
+
+    pub fn mark_failures_seen(&self) {
+        let mut s = self.lock();
+        s.mark_failures_seen();
+        self.publish_locked(&mut s);
+    }
+
+    pub fn set_update_later(&self) {
+        let mut s = self.lock();
+        s.set_update_later();
+        self.publish_locked(&mut s);
+    }
+
+    pub fn close_updates(&self) {
+        let mut s = self.lock();
+        s.updates = None;
+        self.publish_locked(&mut s);
+    }
+
+    pub fn set_board_note(&self, note: Option<Note>) {
+        let mut s = self.lock();
+        s.board_note = note;
+        self.publish_locked(&mut s);
     }
 }
 
@@ -2946,6 +3982,285 @@ esac
         assert!(d.update_stage.is_none());
         assert!(calls(&base).is_empty(), "demo never calls the CLI");
         assert!(!p.prefs_file().exists(), "demo never writes prefs");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn wait_for(path: &Path, what: &str) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn put_shared_script(base: &Path, script: &str) {
+        write(&base.join("sidekick"), script);
+        fs::set_permissions(base.join("sidekick"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    type InstallSeen = std::sync::Arc<std::sync::Mutex<Vec<(bool, Option<String>)>>>;
+
+    #[test]
+    fn slow_refresh_does_not_block_snapshot_poll_cancel_or_actions() {
+        let (base, p) = setup("sharedslow");
+        let script = SCRIPT.replace("__BASE__", &base.to_string_lossy()).replace(
+            "status) cat \"$D/status.json\" ;;",
+            "status) touch \"$D/status.started\"; sleep 2; cat \"$D/status.json\" ;;",
+        );
+        put_shared_script(&base, &script);
+        write(
+            &p.config(),
+            r#"{"role":"host","dataRoot":"/d","quota":{"auto":false},"update":{"auto":false}}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        write(
+            &base.join("updates.txt"),
+            "Software Update Tool\n* Label: macOS\n\tTitle: macOS Tahoe 27.2.2, Version: 27.2.2, Size: 1953125KiB, Recommended: YES, Action: restart,\n",
+        );
+        write(&base.join("install_wait"), "");
+        let mut s = Store::new(p.clone());
+        s.manage_awake = false;
+        let shared = SharedStore::new(s);
+        shared.install_update();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while shared.snapshot().update_stage.as_deref() != Some(t("Download is intact.").as_str()) {
+            assert!(std::time::Instant::now() < until, "no stage from the log");
+            shared.poll_install();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let r = shared.clone();
+        let handle = std::thread::spawn(move || r.refresh());
+        wait_for(&base.join("status.started"), "status CLI");
+
+        let t0 = std::time::Instant::now();
+        let snap = shared.snapshot();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(300),
+            "snapshot waited for slow status"
+        );
+        assert!(
+            snap.status.is_none(),
+            "status arrived before the CLI returned"
+        );
+
+        let w = macbook();
+        let t0 = std::time::Instant::now();
+        shared.check_updates(&w);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(300),
+            "action waited for slow status"
+        );
+        assert!(shared.snapshot().updates.is_some());
+
+        let t0 = std::time::Instant::now();
+        assert!(shared.poll_install());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(300),
+            "poll_install waited for slow status"
+        );
+        let t0 = std::time::Instant::now();
+        shared.cancel_install();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(300),
+            "cancel waited for slow status"
+        );
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while shared.poll_install() {
+            assert!(
+                std::time::Instant::now() < until,
+                "cancelled install did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let snap = shared.snapshot();
+        assert_eq!(
+            snap.update_note,
+            Some(Note {
+                text: t("Update cancelled. Nothing was changed."),
+                tone: Tone::Warn,
+            })
+        );
+        assert!(
+            !handle.is_finished(),
+            "refresh was still in its 2 s status call"
+        );
+        handle.join().unwrap();
+        assert!(shared.snapshot().status.is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slow_quota_publishes_reading_before_io_and_clears_it_after() {
+        let (base, p) = setup("sharedquota");
+        put_shared_script(
+            &base,
+            "#!/bin/sh\nD=\"__BASE__\"\necho \"$*\" >> \"$D/calls.log\"\ncase \"$1\" in\nquota) touch \"$D/quota.started\"; sleep 1; cat \"$D/quota.json\" ;;\nesac\n"
+                .replace("__BASE__", &base.to_string_lossy())
+                .as_str(),
+        );
+        put_quota_fixture(&base);
+        let mut s = Store::new(p.clone());
+        s.role = Some("host".into());
+        s.quota_auto = true;
+        s.report_running = false;
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_pub = seen.clone();
+        let shared = SharedStore::with_publisher(
+            s,
+            std::sync::Arc::new(move |copy: Store| {
+                seen_pub
+                    .lock()
+                    .unwrap()
+                    .push((copy.quota_reading, copy.quota.is_some()));
+            }),
+        );
+        let r = shared.clone();
+        let handle = std::thread::spawn(move || r.load_quota(false));
+        wait_for(&base.join("quota.started"), "quota CLI");
+        let t0 = std::time::Instant::now();
+        let snap = shared.snapshot();
+        assert!(t0.elapsed() < std::time::Duration::from_millis(300));
+        assert!(
+            snap.quota_reading,
+            "reading state must be visible during I/O"
+        );
+        assert!(snap.quota.is_none());
+        handle.join().unwrap();
+        let snap = shared.snapshot();
+        assert!(!snap.quota_reading);
+        let q = snap.quota.as_ref().expect("quota result");
+        assert_eq!(q.machines[0].sources[0].wins()[0].used_pct, 91.0);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.first(), Some(&(true, false)));
+        assert_eq!(seen.last(), Some(&(false, true)));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slow_push_does_not_block_refresh() {
+        let (base, p) = setup("sharedpush");
+        put_shared_script(
+            &base,
+            "#!/bin/sh\nD=\"__BASE__\"\necho \"$*\" >> \"$D/calls.log\"\ncase \"$1\" in\nstatus) cat \"$D/status.json\" ;;\napp) touch \"$D/push.started\"; sleep 2; echo ok ;;\nesac\n"
+                .replace("__BASE__", &base.to_string_lossy())
+                .as_str(),
+        );
+        write(
+            &p.config(),
+            r#"{"role":"host","dataRoot":"/d","quota":{"auto":false},"update":{"auto":false}}"#,
+        );
+        write(&base.join("status.json"), &host_status());
+        let mut s = Store::new(p.clone());
+        s.app_version = "1.4.5".into();
+        s.manage_awake = false;
+        let shared = SharedStore::new(s);
+        let sh = shared.clone();
+        let w = macbook();
+        let handle = std::thread::spawn(move || sh.push_app(&w));
+        wait_for(&base.join("push.started"), "app push CLI");
+        let t0 = std::time::Instant::now();
+        shared.refresh();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(300),
+            "refresh waited for slow app push"
+        );
+        let snap = shared.snapshot();
+        assert!(snap.status.is_some());
+        assert_eq!(snap.updates_pending.as_deref(), Some("macbook"));
+        assert!(snap.push_note.is_none());
+        handle.join().unwrap();
+        let snap = shared.snapshot();
+        assert_eq!(
+            snap.push_note,
+            Some(Note {
+                text: "Sidekick app on MacBook Air updated to 1.4.5.".into(),
+                tone: Tone::Ok,
+            })
+        );
+        assert_eq!(snap.updates_pending, None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_publishes_starting_before_spawning_the_cli() {
+        let (base, p) = setup("sharedinstallpub");
+        put_shared_script(
+            &base,
+            "#!/bin/sh\nD=\"__BASE__\"\nif [ -f \"$D/published\" ]; then echo started-after-publish > \"$D/child.saw\"; else echo started-before-publish > \"$D/child.saw\"; fi\necho done\nsleep 0.1\n"
+                .replace("__BASE__", &base.to_string_lossy())
+                .as_str(),
+        );
+        let seen: InstallSeen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_pub = seen.clone();
+        let base_pub = base.clone();
+        let shared = SharedStore::with_publisher(
+            Store::new(p.clone()),
+            std::sync::Arc::new(move |copy: Store| {
+                if copy.update_stage.as_deref() == Some(t("Starting…").as_str()) {
+                    let _ = fs::write(base_pub.join("published"), "1");
+                }
+                seen_pub
+                    .lock()
+                    .unwrap()
+                    .push((copy.installing(), copy.update_stage.clone()));
+            }),
+        );
+        shared.install_update();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while shared.poll_install() {
+            assert!(std::time::Instant::now() < until, "install did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            fs::read_to_string(base.join("child.saw")).unwrap().trim(),
+            "started-after-publish"
+        );
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|(installing, stage)| *installing
+                && stage.as_deref() == Some(t("Starting…").as_str()))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slow_refresh_result_does_not_overwrite_a_newer_refresh() {
+        let (base, p) = setup("sharedstale");
+        put_shared_script(
+            &base,
+            "#!/bin/sh\nD=\"__BASE__\"\necho \"$*\" >> \"$D/calls.log\"\ncase \"$1\" in\nstatus)\n  if [ ! -f \"$D/status.seen\" ]; then\n    : > \"$D/status.seen\"\n    touch \"$D/status.started\"\n    sleep 1\n    cat \"$D/status.old.json\"\n  else\n    cat \"$D/status.json\"\n  fi ;;\nesac\n"
+                .replace("__BASE__", &base.to_string_lossy())
+                .as_str(),
+        );
+        write(
+            &p.config(),
+            r#"{"role":"host","dataRoot":"/d","quota":{"auto":false},"update":{"auto":false}}"#,
+        );
+        let old = host_status().replace("Mac mini", "Old Mini");
+        let new = host_status().replace("Mac mini", "New Mini");
+        write(&base.join("status.old.json"), &old);
+        write(&base.join("status.json"), &new);
+        let mutable = {
+            let mut s = Store::new(p.clone());
+            s.fixed_now = Some(1_000_000);
+            s
+        };
+        let shared = SharedStore::new(mutable);
+        let r = shared.clone();
+        let handle = std::thread::spawn(move || r.refresh());
+        wait_for(&base.join("status.started"), "old status CLI");
+        shared.refresh();
+        assert_eq!(shared.snapshot().host_title(), "New Mini");
+        handle.join().unwrap();
+        assert_eq!(
+            shared.snapshot().host_title(),
+            "New Mini",
+            "the slower older status must not overwrite the newer one"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
