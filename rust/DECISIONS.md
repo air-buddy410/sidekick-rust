@@ -320,3 +320,60 @@ state files and log lines as `rust/web/server.rb` (the behavior reference):
   `usage`/`quota`/`clean`/`update` (board snapshots, automatic quota/clean cycles, Telegram notices, the
   detached daily update check and the sync round after a health reading) are now Rust; wave C2c also ported
   the login web server into the binary.
+
+## App wave D1: Sidekick.app in Rust (foundation)
+
+Parity target: the Swift app of Sidekick 1.4.5 (build 26, tag `v1.4.5`, `app/Sources`). The Rust app replaces it
+in full over waves D1 (this foundation) and D2 (the windows). No Swift, swiftc, SwiftUI or Xcode project in the
+build or at run time; `xcrun actool` is only used for `Assets.car`.
+
+- **Layout**: `rust/Cargo.toml` is a workspace (`members` = `.` and `app`, `default-members` = `.`). A plain
+  `cargo build` / `cargo test` in `rust/` is the CLI only: `rust-anything spec check` runs the last binary of a
+  plain `cargo build`, and with the app as a default member it ran `sidekick-app board answer bogus` and every
+  one of the 75 cases timed out. The app: `cargo build --release --workspace` (what `app/build.sh` runs) and
+  `cargo test -p sidekick-app`. `rust/app` is the package
+  `sidekick-app`: a library (`model`, `strings`, `glyph`, `theme`: everything without windows, unit-tested) and
+  the binary (`main.rs`, `ui.rs`: AppKit through objc2). `app/Resources` is a verbatim copy of `app/Resources`
+  at tag v1.4.5 (Info.plist 1.4.5/26, AppIcon.icns, AppIcon.icon, Assets.xcassets, Localizable.xcstrings).
+  `app/build.sh` builds `app/build/Sidekick.app`, signs it ad hoc (`--options runtime`) and runs `--selftest`.
+- **Binary name `sidekick-app`, not `Sidekick`**: on a case-insensitive APFS volume (this worktree)
+  `target/release/Sidekick` and `target/release/sidekick` are one file, so cargo wrote the app over the CLI and
+  the app then ran itself as its own CLI. The bundle executable is still `Contents/MacOS/Sidekick`
+  (`CFBundleExecutable`); `--selftest` runs the bundled `sidekick version` to catch a swapped binary.
+- **Data, as `Model.swift`**: the app only reads `config.json` and calls the CLI (`Resources/sidekick`, then
+  `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`; a bare `target/release/sidekick-app` uses the CLI next
+  to it). Paths follow the CLI's `conf_paths` (`$SIDEKICK_HOME`, empty = unset; else `$HOME/Library/Application
+  Support/Sidekick`). Each refresh reads the config keys one by one (`pollSeconds` clamped 10–300, default 30;
+  `role`; worker names), then `status --json`; a failed call keeps the last status and shows the error with
+  "sidekick: " removed. Polling: refresh, then sleep `pollSeconds`, plus a refresh when the panel opens. The CLI
+  call has a 30 s timeout (Swift: none), above the 20 s cap of the metrics ssh inside `status`.
+- **Strings**: `t()`/`tf()` read the bundled `Localizable.xcstrings` (JSON) at run time; no `xcstringstool`
+  compile. Language = the first of the user's preferred languages that is `en` or `id` (as
+  `Bundle.preferredLocalizations`), else English; a key with no entry is its own English text. `%@`, `%lld`,
+  positional `%1$@` and the en plural variants are handled. Every string D1 shows is an existing 1.4.5 key, so
+  `tools/strings-id.py` is not needed yet.
+- **Menu bar (S1)**: glyph v4 from `MenuBarGlyph.swift` drawn with Core Graphics in the same top-left geometry,
+  1x and 2x bitmaps in a 22×16 pt template image; same state mapping (`menuBarState`), dimmed at 45 % while
+  checking. A problem (setup, CLI, unreachable, SSD, model port, same order as `Store.problems`) shows a red
+  bold "!" as the button title next to the template glyph (Swift drew it into a non-template image), then the
+  running job count in monospaced digits. VoiceOver label "Sidekick, <state>, <n> jobs" as in 1.4.5.
+- **Panel (S2, D1 part)**: a borderless non-activating `NSPanel` at pop-up-menu level right under the status item,
+  340 pt (360 pt in Indonesian, as Swift), Theme tokens for light and dark. It closes on Escape
+  (`cancelOperation:`), when it loses key (a click outside, another app) and on a second click of the item.
+  Content: header with "Checked hh:mm", the top problem (title + text), worker rows (name; path · latency or
+  off/lost/locked with its time, or the job count once a worker holds jobs), the running jobs (label or command,
+  running time, machine and folder, at most two while a queue waits), "Open Sidekick" (disabled: no main
+  window in D1) and "Quit" (⌘Q). Without a config the panel shows "Sidekick is not set up yet" and does not
+  write anything.
+- **Not in D1 (D2)**: the topology drawing, worker switches and the release confirm, the fix button of the top
+  problem, the Shared SSD / Model proxy rows, Refresh / Check for Updates / About rows, hover highlight and
+  arrow-key order, the main window (S3–S7), setup (S7), notifications, board, quota, health, update, the worker
+  app's caffeinate/awake handling, the Dock tile (1.4.5 asks for `.regular`, D1 stays `.accessory` until there
+  is a window) and the `-demo` / `-open` / `-snapshot` review flags (`-appearance light|dark` is kept).
+- **One instance per bundle copy**: a second launch of the same executable quits at once. The Swift app in
+  `/Applications` has the same bundle id but another path, so both run side by side while the port goes on.
+- **Crates**: `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics` with
+  `default-features = false` and only the classes used (the defaults pull in every framework crate);
+  `dispatch2` (objc2's GCD crate) for the main-queue hop from the poll thread; `serde` (derive) for the status
+  shapes. `objc2-quartz-core` and `block2` are not needed by D1. Every `unsafe` has a `// SAFETY:` line (the
+  spec check audits the app crate too).

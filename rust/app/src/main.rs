@@ -1,0 +1,111 @@
+//! Sidekick.app in Rust: the menu bar item and the S2 panel (wave D1). Same CLI, same files.
+mod ui;
+
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationActivationPolicy, NSRunningApplication,
+};
+use objc2_foundation::{NSBundle, NSLocale, NSUserDefaults, ns_string};
+use sidekick_app::glyph::{self, GLink};
+use sidekick_app::model::{Config, Paths, Status, resources_dir};
+use sidekick_app::strings::{self, Catalog};
+
+fn main() {
+    let lang = strings::pick_lang(
+        &NSLocale::preferredLanguages()
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>(),
+    );
+    let catalog = resources_dir().join("Localizable.xcstrings");
+    if std::env::args().any(|a| a == "--selftest") {
+        selftest(&catalog);
+        println!("ok");
+        return;
+    }
+    strings::init(Catalog::load(&catalog, lang));
+    let mtm = MainThreadMarker::new().expect("main thread");
+    if another_copy_runs() {
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    // LSUIElement: menu bar only; the Dock tile comes back with the main window (D2)
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    // review/screenshots: `-appearance light|dark` forces the app's look without changing the system
+    if let Some(a) = NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("appearance")) {
+        // SAFETY: AppKit's appearance name constants are immutable statics.
+        let name = unsafe {
+            if a.to_string() == "dark" {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        app.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+    }
+    ui::start(mtm, Paths::from_env());
+    app.run();
+}
+
+/// One instance per bundle copy: a second launch of the same executable quits at once. Another copy
+/// (the Swift app in /Applications) has another path and is left alone.
+fn another_copy_runs() -> bool {
+    let Some(id) = NSBundle::mainBundle().bundleIdentifier() else {
+        return false;
+    };
+    let me = NSRunningApplication::currentApplication();
+    let exe = me.executableURL();
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)
+        .iter()
+        .any(|a| a.processIdentifier() != me.processIdentifier() && a.executableURL() == exe)
+}
+
+/// Bundle smoke check (build.sh): data shapes, the bundled strings, the glyph. Panics = exit 101.
+fn selftest(catalog: &std::path::Path) {
+    let s =
+        Status::parse(include_bytes!("../tests/fixtures/status-host.json")).expect("host status");
+    assert!(!s.is_worker() && s.workers.len() == 1);
+    let w = Status::parse(include_bytes!("../tests/fixtures/status-worker.json"))
+        .expect("worker status");
+    assert!(w.is_worker() && w.host.is_some());
+    let c = Config::parse(br#"{"role":"host","pollSeconds":5,"workers":[{"name":"mb"}]}"#)
+        .expect("config");
+    assert_eq!((c.poll_seconds, c.workers.len()), (10, 1));
+    assert_eq!(Catalog::load(catalog, "en").tf("Quit", &[]), "Quit");
+    assert_eq!(
+        Catalog::load(catalog, "id").tf("Quit", &[]),
+        "Keluar",
+        "{} has no Indonesian",
+        catalog.display()
+    );
+    for (k, n) in [(GLink::Tb, 1), (GLink::Other, 2), (GLink::Down, 3)] {
+        let g = glyph::image(k, n, false);
+        let px: Vec<isize> = g.representations().iter().map(|r| r.pixelsWide()).collect();
+        assert!(
+            g.isTemplate() && g.size().width == 22.0 && g.size().height == 16.0 && px == [22, 44]
+        );
+    }
+    let tmp = std::env::temp_dir().join(format!("sidekick-selftest-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).expect("temp home");
+    let p = Paths::new(
+        Some(tmp.clone().into()),
+        std::path::Path::new("/nonexistent"),
+        &resources_dir(),
+    );
+    assert_eq!(p.config(), tmp.join("config.json"));
+    assert_eq!(p.jobs(), tmp.join("state/jobs.jsonl"));
+    assert_eq!(
+        p.cli,
+        Some(resources_dir().join("sidekick")),
+        "the bundled CLI is missing"
+    );
+    let v = p
+        .run_cli(&["version"], None, &[], &[0])
+        .expect("the bundled CLI answers");
+    assert!(
+        v.starts_with(b"sidekick "),
+        "the bundled CLI is not the CLI"
+    );
+    let _ = std::fs::remove_dir(&tmp);
+}

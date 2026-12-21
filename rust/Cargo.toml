@@ -8,3 +8,9 @@ libc = "0.2.192"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 signal-hook = "0.4.6"
 uuid = { version = "1.29.3", features = ["v4"] }
+
+[workspace]
+members = [".", "app"]
+# The CLI only: `rust-anything spec check` runs the last binary a plain `cargo build` makes. The app is
+# built and tested with `--workspace` or `-p sidekick-app` (DECISIONS.md, app wave D1).
+default-members = ["."]

@@ -1,0 +1,75 @@
+{
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "tautan",
+          "glass": false,
+          "image-name-specializations": [
+            {
+              "value": "tautan-terang.png"
+            },
+            {
+              "appearance": "dark",
+              "value": "tautan-gelap.png"
+            }
+          ],
+          "position": {
+            "scale": 1.2427,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "name": "perangkat",
+          "glass": false,
+          "image-name-specializations": [
+            {
+              "value": "perangkat-terang.png"
+            },
+            {
+              "appearance": "dark",
+              "value": "perangkat-gelap.png"
+            }
+          ],
+          "position": {
+            "scale": 1.2427,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "name": "latar",
+          "glass": false,
+          "image-name-specializations": [
+            {
+              "value": "latar-terang.png"
+            },
+            {
+              "appearance": "dark",
+              "value": "latar-gelap.png"
+            }
+          ]
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
