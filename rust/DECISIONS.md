@@ -384,3 +384,28 @@ build or at run time; `xcrun actool` is only used for `Assets.car`.
   `dispatch2` (objc2's GCD crate) for the main-queue hop from the poll thread; `serde` (derive) for the status
   shapes. `objc2-quartz-core` and `block2` are not needed by D1. Every `unsafe` has a `// SAFETY:` line (the
   spec check audits the app crate too).
+
+## App wave D3: S2 in full, the main window, S3 Overview, S4 History
+
+- **One Store**: the poll thread and every action (switch, fix, refresh, update check) lock one shared
+  `Store` off the main thread, then hand a `clone()` to the main queue; the views are rebuilt from that copy.
+  `Store` is `Clone` for this; a copy holds no caffeinate process (only the original spawns them). Controls of
+  a running action show a spinner from a UI-side pending set. `-demo <scene>` (an unknown scene exits 2),
+  `-open ringkasan|riwayat|…|setup|about|menu` and `-appearance` as 1.4.5; `-snapshot` is not ported (captures
+  use `screencapture -l <window id>`).
+- **Views**: AppKit through objc2, laid out by hand in flipped containers; no SwiftUI. Topology, devices,
+  cables and the switch are drawn with `NSBezierPath` from `Theme.swift` geometry (`view.rs`, unit-tested).
+  A switch is the drawn track plus a transparent checkbox over it, so VoiceOver reads a checkbox with the
+  state and "<worker>, worker active/released". Tables are rows of labels, not `NSTableView`; S4 scrolls
+  past 10 rows inside its own scroll view.
+- **S2**: header, problem block with its fix, topology with switches, release confirm under the strip,
+  Shared SSD / Model proxy, jobs, Open (⌘O) / Refresh (⌘R) / Check for Updates (newer version shown) /
+  About / Quit (⌘Q). Arrow keys follow `MenuPanel.entries`, Return activates, Tab moves inside the confirm,
+  Escape closes the confirm, then the panel. A status item the full menu bar hides puts the panel at the
+  top right of the main screen.
+- **Main window**: 1220 pt wide, height from `windowHeight` (600 to the screen), min 1180 × 560, sidebar
+  with counts as 1.4.5, Dock tile while it is open (`.regular`). Board, Quota, Workers, Tools, Settings and
+  Setup are D4 placeholders. Check for Updates runs `update --check --json` and shows the result in an
+  `NSAlert` until the S20 sheet (D4).
+- **Not in D3**: S4 search field, hover highlight in S2, the 2 s live-log timer (logs follow the poll), Copy
+  and Select All menu items (the detail has Copy command), notifications, login item.
