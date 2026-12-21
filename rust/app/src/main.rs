@@ -90,6 +90,7 @@ fn selftest(catalog: &std::path::Path) {
     std::fs::create_dir_all(&tmp).expect("temp home");
     let p = Paths::new(
         Some(tmp.clone().into()),
+        None,
         std::path::Path::new("/nonexistent"),
         &resources_dir(),
     );

@@ -340,13 +340,20 @@ build or at run time; `xcrun actool` is only used for `Assets.car`.
   `target/release/Sidekick` and `target/release/sidekick` are one file, so cargo wrote the app over the CLI and
   the app then ran itself as its own CLI. The bundle executable is still `Contents/MacOS/Sidekick`
   (`CFBundleExecutable`); `--selftest` runs the bundled `sidekick version` to catch a swapped binary.
-- **Data, as `Model.swift`**: the app only reads `config.json` and calls the CLI (`Resources/sidekick`, then
+- **Data, as `Model.swift`**: the app only reads the config and calls the CLI (`Resources/sidekick`, then
   `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`; a bare `target/release/sidekick-app` uses the CLI next
-  to it). Paths follow the CLI's `conf_paths` (`$SIDEKICK_HOME`, empty = unset; else `$HOME/Library/Application
-  Support/Sidekick`). Each refresh reads the config keys one by one (`pollSeconds` clamped 10–300, default 30;
+  to it). Paths follow the CLI's `conf_paths`: state under `$SIDEKICK_HOME` (empty = unset; else
+  `$HOME/Library/Application Support/Sidekick`), config at `$SIDEKICK_CONFIG` when non-empty, else
+  `<home>/config.json`. Each refresh reads the config keys one by one (`pollSeconds` clamped 10–300, default 30;
   `role`; worker names), then `status --json`; a failed call keeps the last status and shows the error with
   "sidekick: " removed. Polling: refresh, then sleep `pollSeconds`, plus a refresh when the panel opens. The CLI
   call has a 30 s timeout (Swift: none), above the 20 s cap of the metrics ssh inside `status`.
+  **No read-only observation path (D1, approved by Rex 2026-12-21)**: the app calls `status --json` on every
+  poll, as the Swift 1.4.5 app does (`Model.swift:543`). That command is the 1.4.5 display contract, effects
+  included: on the host it runs the metrics ssh, rewrites the worker's `running.json`, switch/path state and
+  board copy, sweeps dead queue tickets, and clears stale `state/running` entries by appending
+  `end`/`interrupted` to `jobs.jsonl`. The app has no separate read-only path and the CLI is not changed for
+  it; this is called out as-is.
 - **Strings**: `t()`/`tf()` read the bundled `Localizable.xcstrings` (JSON) at run time; no `xcstringstool`
   compile. Language = the first of the user's preferred languages that is `en` or `id` (as
   `Bundle.preferredLocalizations`), else English; a key with no entry is its own English text. `%@`, `%lld`,

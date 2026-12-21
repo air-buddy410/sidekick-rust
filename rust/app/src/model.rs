@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 pub struct Metrics {
     pub kind: Option<String>,
     pub ssd: Option<bool>,
-    pub ports: Option<BTreeMap<String, bool>>,
+    pub ports: Option<BTreeMap<String, Option<bool>>>,
     pub cpu_pct: Option<f64>,
     pub mem_free_bytes: Option<i64>,
     pub disk_free_bytes: Option<i64>,
@@ -49,7 +49,7 @@ pub struct Worker {
     pub path: Option<String>,
     pub latency_ms: Option<f64>,
     pub ssd: Option<bool>,
-    pub ports: Option<BTreeMap<String, bool>>,
+    pub ports: Option<BTreeMap<String, Option<bool>>>,
     pub cpu_pct: Option<f64>,
     pub mem_free_bytes: Option<i64>,
     pub disk_free_bytes: Option<i64>,
@@ -342,30 +342,46 @@ pub fn parse_ts(s: &str) -> Option<i64> {
 }
 
 /// Where the app reads: `$SIDEKICK_HOME` (empty = unset, as the CLI) or the default app folder.
+/// The config is `$SIDEKICK_CONFIG` when non-empty, else `<home>/config.json`, as `conf_paths`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paths {
     pub home: PathBuf,
+    config: PathBuf,
     /// the CLI the app runs; none = not found
     pub cli: Option<PathBuf>,
 }
 
 impl Paths {
-    pub fn new(sidekick_home: Option<OsString>, user_home: &Path, resources: &Path) -> Paths {
+    pub fn new(
+        sidekick_home: Option<OsString>,
+        sidekick_config: Option<OsString>,
+        user_home: &Path,
+        resources: &Path,
+    ) -> Paths {
         let home = sidekick_home.filter(|h| !h.is_empty()).map_or_else(
             || user_home.join("Library/Application Support/Sidekick"),
             PathBuf::from,
         );
+        let config = sidekick_config
+            .filter(|c| !c.is_empty())
+            .map_or_else(|| home.join("config.json"), PathBuf::from);
         Paths {
             home,
+            config,
             cli: cli_path(user_home, resources),
         }
     }
     pub fn from_env() -> Paths {
         let user = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        Paths::new(std::env::var_os("SIDEKICK_HOME"), &user, &resources_dir())
+        Paths::new(
+            std::env::var_os("SIDEKICK_HOME"),
+            std::env::var_os("SIDEKICK_CONFIG"),
+            &user,
+            &resources_dir(),
+        )
     }
     pub fn config(&self) -> PathBuf {
-        self.home.join("config.json")
+        self.config.clone()
     }
     pub fn jobs(&self) -> PathBuf {
         self.home.join("state/jobs.jsonl")
@@ -617,7 +633,12 @@ impl Snapshot {
             ));
         }
         for w in s.workers.iter().filter(|w| w.up() == Up::Up) {
-            for (port, _) in w.ports.iter().flatten().filter(|(_, ok)| !**ok) {
+            for (port, _) in w
+                .ports
+                .iter()
+                .flatten()
+                .filter(|(_, ok)| **ok == Some(false))
+            {
                 out.push(p(
                     ProblemKind::Port,
                     Some(&w.name),
@@ -711,6 +732,7 @@ mod tests {
 
     const HOST: &str = include_str!("../tests/fixtures/status-host.json");
     const WORKER: &str = include_str!("../tests/fixtures/status-worker.json");
+    const PORTS_NULL: &str = include_str!("../tests/fixtures/status-ports-null.json");
     /// Shapes from the Swift selftest (T57): full, locked, queue; plus unreachable, SSD and port.
     const MIXED: &str = r#"{"ts":"2026-12-02T14:32:00+08:00","role":"host","dataRoot":"/Volumes/W",
       "workers":[{"name":"a","kind":"MacBook Pro","switch":"on","path":"cable","running":2,"maxJobs":2,"waiting":3,"ports":{"20128":false}},
@@ -792,6 +814,32 @@ mod tests {
         );
         assert_eq!(short_dir("/Volumes/X/a/b", None), "a/b");
         assert_eq!(s.jobs[0].start(None), parse_ts("2026-12-02T06:30:00Z"));
+    }
+
+    #[test]
+    fn nullable_ports_keep_status_intact_and_only_false_is_a_problem() {
+        let s = Status::parse(PORTS_NULL.as_bytes()).unwrap();
+        assert_eq!((s.workers.len(), s.jobs.len()), (1, 1));
+        let w = &s.workers[0];
+        assert_eq!((w.up(), w.title()), (Up::Up, "MacBook Pro"));
+        let ports = w.ports.as_ref().unwrap();
+        assert_eq!(
+            (ports["20128"], ports["20129"], ports["20130"]),
+            (Some(true), Some(false), None)
+        );
+        assert_eq!(
+            s.host.as_ref().unwrap().ports.as_ref().unwrap()["20128"],
+            None
+        );
+        let sn = snap(PORTS_NULL);
+        assert!(sn.status.is_some() && sn.cli_error.is_none());
+        let problems = sn.problems();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(
+            (problems[0].kind, problems[0].worker.as_deref()),
+            (ProblemKind::Port, Some("a"))
+        );
+        assert!(problems[0].body.contains("20129"));
     }
 
     #[test]
@@ -877,15 +925,53 @@ mod tests {
     fn paths_follow_sidekick_home_like_the_cli() {
         let tmp = std::env::temp_dir().join(format!("sk-app-paths-{}", std::process::id()));
         let none = Path::new("/nonexistent");
-        let p = Paths::new(Some(tmp.clone().into()), none, none);
+        let p = Paths::new(Some(tmp.clone().into()), None, none, none);
         assert_eq!(p.config(), tmp.join("config.json"));
         assert_eq!(p.jobs(), tmp.join("state/jobs.jsonl"));
         assert_eq!(p.board(), tmp.join("state/board.json"));
         assert_eq!(p.watch_pid(), tmp.join("state/watch/pid"));
         let user = Path::new("/Users/x");
-        let d = Paths::new(Some("".into()), user, none);
+        let d = Paths::new(Some("".into()), None, user, none);
         assert_eq!(d.home, user.join("Library/Application Support/Sidekick"));
-        assert_eq!(Paths::new(None, user, none).home, d.home);
+        assert_eq!(Paths::new(None, None, user, none).home, d.home);
+    }
+
+    #[test]
+    fn sidekick_config_sets_config_path_and_state_stays_in_home() {
+        let base = std::env::temp_dir().join(format!("sk-app-cfg-{}", std::process::id()));
+        let home = base.join("home");
+        let alt = base.join("alternate.json");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            &alt,
+            r#"{"role":"worker","pollSeconds":12,"workers":[{"name":"mb"}]}"#,
+        )
+        .unwrap();
+        let none = Path::new("/nonexistent");
+        let p = Paths::new(
+            Some(home.clone().into()),
+            Some(alt.clone().into()),
+            none,
+            none,
+        );
+        assert_eq!(p.config(), alt);
+        assert_eq!(p.jobs(), home.join("state/jobs.jsonl"));
+        assert_eq!(p.board(), home.join("state/board.json"));
+        let mut sn = Snapshot::new();
+        sn.refresh(&p, 7);
+        assert!(sn.has_config);
+        assert_eq!(sn.poll_seconds(), 12);
+        let c = sn.config.as_ref().unwrap();
+        assert_eq!(c.role.as_deref(), Some("worker"));
+        assert_eq!(c.workers, ["mb"]);
+        let def = Paths::new(Some(home.clone().into()), None, none, none);
+        assert_eq!(def.config(), home.join("config.json"));
+        let empty = Paths::new(Some(home.clone().into()), Some("".into()), none, none);
+        assert_eq!(empty.config(), home.join("config.json"));
+        let mut dsn = Snapshot::new();
+        dsn.refresh(&def, 8);
+        assert!(!dsn.has_config && dsn.config.is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -893,7 +979,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sk-app-cli-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let none = Path::new("/nonexistent");
-        let mut p = Paths::new(Some(dir.clone().into()), none, none);
+        let mut p = Paths::new(Some(dir.clone().into()), None, none, none);
         p.cli = None;
         assert_eq!(
             p.run_cli(&["status"], None, &[], &[0]),
