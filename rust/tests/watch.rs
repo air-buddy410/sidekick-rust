@@ -458,3 +458,59 @@ fn watch_worker_serves_the_host_copy() {
     assert!(out.status.success());
     assert!(!h.0.join("home/state/board.json").exists());
 }
+
+#[test]
+fn watch_once_worker_board_keeps_delegation_fields() {
+    let h = Home::new("boardallow");
+    h.host_config();
+    let dir =
+        h.0.join("userhome/.hermes/profiles/leo/cache/delegation/live/deleg_w");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("manifest.json"),
+        r#"{"delegation_id":"deleg_w","started":"2026-12-22 15:17:35","task_count":2,"model":"m","provider":"p","tasks":[{"index":0,"goal":"Goal done"},{"index":1,"goal":"Goal work"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("task-0.log"),
+        "=== Hermes subagent live transcript ===\ndelegation: deleg_w   task: 0\ngoal: Goal done\nstarted: 2026-12-22 15:17:35\n========================================\n15:17:35 user     | kickoff\n16:47:38 final    | status=completed duration=1.0s summary: selesai\n16:47:38 final    | end status=completed exit_reason=completed\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("task-1.log"),
+        "=== Hermes subagent live transcript ===\ndelegation: deleg_w   task: 1\ngoal: Goal work\nstarted: 2026-12-22 15:17:35\n========================================\n15:17:41 tool     | -> terminal(echo hi)\n",
+    )
+    .unwrap();
+    let out = h.sk(&["watch", "--once"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "watch --once failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let board: serde_json::Value = serde_json::from_str(&h.read("home/state/board.json")).unwrap();
+    let wb: serde_json::Value =
+        serde_json::from_str(&h.read("home/state/board-worker.json")).unwrap();
+    let find = |b: &serde_json::Value, id: &str| {
+        b["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .cloned()
+    };
+    let done_id = "hermes-delegation:leo:deleg_w/0";
+    let work_id = "hermes-delegation:leo:deleg_w/1";
+    let main_done = find(&board, done_id).expect("main done card");
+    assert!(main_done.get("open").is_some());
+    assert!(main_done.get("lastAt").is_some());
+    let done = find(&wb, done_id).expect("worker done card");
+    assert!(done.get("lastAt").is_some());
+    assert_eq!(done["tool"], "final");
+    assert_eq!(done["summary"], "selesai");
+    assert!(done.get("open").is_none(), "open leaked: {done}");
+    let work = find(&wb, work_id).expect("worker working card");
+    assert!(work.get("lastAt").is_some());
+    assert_eq!(work["tool"], "terminal");
+    assert!(work.get("summary").is_none());
+    assert!(work.get("open").is_none(), "open leaked: {work}");
+}

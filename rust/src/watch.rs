@@ -198,7 +198,7 @@ const BOARD_ALLOW_JQ: &str = r##"def keep($k): if type == "object" then with_ent
       | keep(["ts", "lang", "staleDays", "waitMinutes", "host", "sources", "cards", "workers", "queue", "machinesAt", "machines"])
       | .host |= keep(["title", "kind"])
       | .sources |= each(["name", "ok", "error", "cards", "since"])
-      | .cards = (.cards[:$n] | each(["id", "source", "harness", "agent", "machine", "title", "state", "since", "reason", "exit", "subs"]))
+      | .cards = (.cards[:$n] | each(["id", "source", "harness", "agent", "machine", "title", "state", "since", "reason", "exit", "subs", "lastAt", "tool", "summary"]))
       | .workers |= each(["name", "title", "kind", "switch", "reason", "path", "busy", "running", "maxJobs", "waiting", "up"])
       | .queue |= each(["id", "kind", "label", "cmd", "workers", "since", "pos"])
       | .machines |= (each(["name", "title", "kind", "role", "up", "switch", "reason", "path", "latencyMs", "iface", "since",

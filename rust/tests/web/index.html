@@ -147,6 +147,7 @@ section{margin-top:24px}
 .r2.mono{font-size:14px}
 .r3{display:flex;align-items:center;flex-wrap:wrap;column-gap:6px;font-size:13px;color:var(--text2)}
 .r3 .w{color:var(--warn);font-weight:500}.r3 .f{color:var(--fail);font-weight:500}
+.r5{font-size:13px;color:var(--text2);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
 
 /* v1.3 queue (S18, D-33): rows, not cards */
 .qhead{display:flex;align-items:baseline;gap:6px;margin-top:20px;font-size:15px;font-weight:600}
@@ -356,7 +357,8 @@ const T = {
     jump: {decide: 'Decide', working: 'Working', done: 'Done', stuck: 'Stuck'},
     empty: {decide: 'Nothing is waiting for you.', working: 'No agent or job is working.', done: 'Nothing finished today yet.', stuck: 'Nothing is stuck.'},
     waiting: d => `waiting ${d}`, since: t => `since ${t}`, doneAt: t => `done ${t}`, scheduled: () => 'scheduled', subs: n => n === 1 ? '1 sub-agent' : `${n} sub-agents`,
-    failed: c => `Failed · exit ${c}`, blocked: t => `Blocked since ${t}`, silent: t => `No news since ${t}`,
+    failed: c => c == null ? 'Failed' : `Failed · exit ${c}`, blocked: t => `Blocked since ${t}`, silent: t => `No news since ${t}`,
+    ago: d => `${d} ago`, justNow: 'just now',
     more: n => `Show ${n} more from today`,
     srcFail: (s, t) => t ? `${s} not readable since ${t}` : `${s} not readable`, srcTitle: {'hermes-chat': 'Hermes chat'},
     usage: '9router usage today', usageSince: t => `since ${t}`,
@@ -432,7 +434,8 @@ const T = {
     jump: {decide: 'Keputusan', working: 'Kerja', done: 'Selesai', stuck: 'Macet'},
     empty: {decide: 'Tidak ada yang menunggumu.', working: 'Tidak ada agen atau job yang sedang kerja.', done: 'Belum ada yang selesai hari ini.', stuck: 'Tidak ada yang macet.'},
     waiting: d => `menunggu ${d}`, since: t => `sejak ${t}`, doneAt: t => `selesai ${t}`, scheduled: () => 'terjadwal', subs: n => `${n} sub-agent`,
-    failed: c => `Gagal · kode ${c}`, blocked: t => `Diblokir sejak ${t}`, silent: t => `Tanpa kabar sejak ${t}`,
+    failed: c => c == null ? 'Gagal' : `Gagal · kode ${c}`, blocked: t => `Diblokir sejak ${t}`, silent: t => `Tanpa kabar sejak ${t}`,
+    ago: d => `${d} lalu`, justNow: 'baru saja',
     more: n => `Tampilkan ${n} lainnya hari ini`,
     srcFail: (s, t) => t ? `${s} tidak terbaca sejak ${t}` : `${s} tidak terbaca`, srcTitle: {'hermes-chat': 'Chat Hermes'},
     usage: 'Pemakaian 9router hari ini', usageSince: t => `sejak ${t}`,
@@ -674,11 +677,12 @@ function when(c) {
   const ts = toDate(data.ts) || now(), t = hm(c.since);
   switch (c.state) {
     case 'decide': return h('span', {class: 'w'}, S.waiting(dur(ts - (toDate(c.since) || ts))));
-    case 'working': return h('span', {}, c.reason === 'scheduled' ? S.scheduled() : S.since(t));
+    // a card that reports its last activity also shows how long it has run (app card_when)
+    case 'working': return h('span', {}, c.reason === 'scheduled' ? S.scheduled() : c.lastAt ? `${S.since(t)} · ${dur(ts - (toDate(c.since) || ts))}` : S.since(t));
     case 'done': return h('span', {}, S.doneAt(t));
     default: {
       const warn = c.reason === 'triage' || c.reason === 'waiting-bot' || c.reason === 'expired';
-      const r = c.reason === 'failed' ? S.failed(str(c.exit ?? '?')) : c.reason === 'blocked' ? S.blocked(t) : c.reason === 'expired' ? S.expired(t)
+      const r = c.reason === 'failed' ? S.failed(c.exit) : c.reason === 'blocked' ? S.blocked(t) : c.reason === 'expired' ? S.expired(t)
         : c.reason === 'triage' ? S.triage(t) : c.reason === 'waiting-bot' ? S.waitingBot(t) : S.silent(t);
       return h('span', {class: warn ? 'w' : 'f'}, warn ? sym(c.reason === 'triage' ? 's-decide' : c.reason === 'expired' ? 's-expired' : 's-wait', 'c-warn', 16, 16) : null, r);
     }
@@ -696,12 +700,27 @@ function actionRow(c) {
 function card(c, showMachine) {
   const sk = c.harness === 'Sidekick';
   const acts = Array.isArray(c.actions) ? c.actions : [];
+  const note = cardNote(c);
   return h('li', {class: 'card'},
     h('p', {class: 'r1'}, h('span', {class: 'a'}, str(c.agent)), h('span', {class: 'h'}, str(c.harness))),
     h('p', {class: sk ? 'r2 mono' : 'r2'}, str(c.title)),
     h('p', {class: 'r3'}, showMachine ? [dev(kindOf(c.machine), 18, 12), h('span', {}, mTitle(c.machine)), h('span', {'aria-hidden': 'true'}, '·')] : null, when(c),
       c.subs > 0 ? [h('span', {'aria-hidden': 'true'}, '·'), h('span', {}, S.subs(c.subs))] : null), // U141
+    note ? h('p', {class: 'r5'}, note) : null,
     (acts.length || c.chat) && data.readOnly !== true ? actionRow(c) : null); // D-42b: no action row on a worker copy
+}
+// app card_note: last activity of a working or silent card, the summary of a done or failed one
+function cardNote(c) {
+  const txt = v => str(v).trim();
+  if (c.state === 'working' || (c.state === 'stuck' && c.reason === 'silent')) {
+    const at = c.lastAt ? toDate(c.lastAt) : null; // new Date(null) is 1970, not invalid
+    if (!at) return null;
+    const d = (toDate(data.ts) || now()) - at, ago = d < 60000 ? S.justNow : S.ago(dur(d)), tool = txt(c.tool);
+    return tool ? `${ago} · ${tool}` : ago;
+  }
+  if (c.state !== 'done' && !(c.state === 'stuck' && c.reason === 'failed')) return null;
+  const s = str(c.summary); // §3b: as is, edge spaces kept
+  return s.trim() ? s : null;
 }
 
 function colBody(k, cs) {
