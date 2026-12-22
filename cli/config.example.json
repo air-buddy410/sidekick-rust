@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "role": "host",
+  "dataRoot": "/Volumes/Work",
+  "share": { "url": "smb://my-host.local/Work" },
+  "forwardPorts": [20128],
+  "pollSeconds": 30,
+  "notify": { "longJobSeconds": 60 },
+  "syncExclude": ["node_modules", ".DS_Store"],
+  "run": { "vpnMaxMB": 50 },
+  "tools": { "exclude": ["docker", "nginx", "postgresql@16"] },
+  "workers": [
+    { "name": "macbook", "kind": "MacBook Pro", "tags": ["render"],
+      "cable": "macbook-cable", "lan": "macbook-lan", "vpn": "macbook-vpn" },
+    { "name": "studio", "kind": "Mac Studio", "tags": ["render", "3d"], "lan": "studio-lan" }
+  ]
+}

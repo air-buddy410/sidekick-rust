@@ -51,10 +51,10 @@ Agent checks: `ssh -o BatchMode=yes macbook true` exits 0. After step 5, if the 
 ## 5. Config (agent)
 ```sh
 mkdir -p ~/Library/Application\ Support/Sidekick
-cp ~/Sidekick/cli/config.example.json ~/Library/Application\ Support/Sidekick/config.json
+curl -fsSL -o ~/Library/Application\ Support/Sidekick/config.json https://raw.githubusercontent.com/air-buddy410/sidekick-rust/main/cli/config.example.json
 ```
 Edit it with the facts from step 2. Delete `cable` and `vpn` from a worker unless a matching ssh alias exists.
-Field reference: `docs/BSD.md` §1. Do not put secrets in this file.
+Field reference: `docs/BSD.md` §1 (in the repository). Do not put secrets in this file.
 
 ## 6. Doctor
 ```sh
