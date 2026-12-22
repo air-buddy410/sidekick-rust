@@ -102,6 +102,31 @@ fn uappver(app: &str) -> Option<String> {
     )
 }
 
+/// The bundled CLI matches `v`: the 1.4.5 CLI is a bash script with a `VERSION=` line; this Rust CLI
+/// is a binary and answers `version` ("sidekick <v>").
+fn bundle_cli_matches(bdl: &Path, v: &str) -> bool {
+    let cli = bdl.join("Contents/Resources/sidekick");
+    if let Ok(text) = fs::read_to_string(&cli) {
+        let lines = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("VERSION="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !lines.is_empty() {
+            return lines == v;
+        }
+    }
+    Command::new(&cli)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).trim() == format!("sidekick {v}")
+        })
+}
+
 fn raw_value(v: &Value) -> Option<String> {
     match v {
         Value::Null => None,
@@ -987,16 +1012,11 @@ impl Install<'_> {
         {
             why = "not a Sidekick bundle".into();
         }
-        if why.is_empty() {
-            let res_cli = fs::read_to_string(bdl.join("Contents/Resources/sidekick"))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| l.strip_prefix("VERSION="))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if uappver(&bdl.display().to_string()).as_deref() != Some(v.as_str()) || res_cli != v {
-                why = format!("version in the bundle is not {v}");
-            }
+        if why.is_empty()
+            && (uappver(&bdl.display().to_string()).as_deref() != Some(v.as_str())
+                || !bundle_cli_matches(&bdl, &v))
+        {
+            why = format!("version in the bundle is not {v}");
         }
         if why.is_empty() {
             let m = plutil_extract(&info, "LSMinimumSystemVersion").unwrap_or_default();
@@ -1347,6 +1367,28 @@ mod tests {
         assert!(!uallowed("http://github.com/x"));
         assert!(!uallowed("https://evil.example/x"));
         assert!(!uallowed("https://user@github.com/x"));
+    }
+
+    #[test]
+    fn bundle_cli_version_bash_script_or_rust_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = uswap_tmp("cli");
+        let res = dir.join("Contents/Resources");
+        fs::create_dir_all(&res).unwrap();
+        let cli = res.join("sidekick");
+        // bash 1.4.5 CLI: a script with VERSION=1.4.5
+        fs::write(&cli, "#!/bin/bash\nVERSION=1.4.6\n").unwrap();
+        assert!(bundle_cli_matches(&dir, "1.4.6"));
+        assert!(!bundle_cli_matches(&dir, "1.4.7"));
+        // this Rust CLI: a binary that answers `version`
+        fs::write(&cli, "#!/bin/sh\necho sidekick 1.4.6\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(bundle_cli_matches(&dir, "1.4.6"));
+        assert!(!bundle_cli_matches(&dir, "1.4.5"));
+        // a script that answers something else fails
+        fs::write(&cli, "#!/bin/sh\necho bogus\n").unwrap();
+        assert!(!bundle_cli_matches(&dir, "1.4.6"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
