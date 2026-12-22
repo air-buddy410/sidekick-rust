@@ -3,18 +3,19 @@ use crate::node::{Ctx, entries, json_file};
 use crate::{day0, die, iso, iso_epoch, now_s, qnow, sql_json, truthy};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BOARD_SRCS: [&str; 9] = [
+const BOARD_SRCS: [&str; 10] = [
     "sidekick",
     "hermes-kanban",
     "orca",
     "hermes-chat",
+    "hermes-delegation",
     "claude-code",
     "omp",
     "codex",
@@ -802,6 +803,306 @@ fn src_hermes_chat(now: i64) -> Result<Value, (i32, String)> {
     Ok(Value::Array(cards))
 }
 
+fn delegation_roots(home: &str) -> Vec<(String, PathBuf)> {
+    let mut out = vec![];
+    let def = PathBuf::from(format!("{home}/.hermes/cache/delegation/live"));
+    if def.is_dir() {
+        out.push(("default".to_string(), def));
+    }
+    if let Ok(rd) = std::fs::read_dir(format!("{home}/.hermes/profiles")) {
+        let mut profs: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let live = e.path().join("cache/delegation/live");
+                live.is_dir()
+                    .then(|| (e.file_name().to_string_lossy().into_owned(), live))
+            })
+            .collect();
+        profs.sort_by(|a, b| a.0.cmp(&b.0));
+        out.extend(profs);
+    }
+    out
+}
+
+fn read_prefix(path: &Path, cap: usize) -> String {
+    let Ok(f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = f.take(cap as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn read_tail(path: &Path, cap: usize) -> String {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(cap as u64);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(cap as u64).read_to_end(&mut buf);
+    let mut s = String::from_utf8_lossy(&buf).into_owned();
+    if start > 0 {
+        match s.find('\n') {
+            Some(i) => s = s[i + 1..].to_string(),
+            None => s.clear(),
+        }
+    }
+    s
+}
+
+/// `HH:MM:SS <kind><padding>| <text>` from Hermes `live_log.py`.
+fn parse_log_line(line: &str) -> Option<(&str, &str)> {
+    let b = line.as_bytes();
+    if b.len() < 11
+        || !(b[0].is_ascii_digit()
+            && b[1].is_ascii_digit()
+            && b[2] == b':'
+            && b[3].is_ascii_digit()
+            && b[4].is_ascii_digit()
+            && b[5] == b':'
+            && b[6].is_ascii_digit()
+            && b[7].is_ascii_digit()
+            && b[8] == b' ')
+    {
+        return None;
+    }
+    let (kind, text) = line[9..].split_once('|')?;
+    let kind = kind.trim();
+    if !matches!(
+        kind,
+        "user" | "start" | "tool" | "result" | "assistant" | "think" | "final"
+    ) {
+        return None;
+    }
+    Some((kind, text.trim_start()))
+}
+
+fn marker_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(marker) {
+        let idx = from + i;
+        if idx == 0 || text.as_bytes()[idx - 1].is_ascii_whitespace() {
+            return Some(&text[idx + marker.len()..]);
+        }
+        from = idx + marker.len();
+    }
+    None
+}
+
+fn delegation_tool(kind: &str, text: &str) -> Option<String> {
+    let raw = match kind {
+        "tool" => {
+            let rest = text.strip_prefix("-> ")?;
+            let end = rest
+                .find(|c: char| c == '(' || c.is_whitespace())
+                .unwrap_or(rest.len());
+            &rest[..end]
+        }
+        "result" => text.split_whitespace().next()?,
+        other => other,
+    };
+    let cleaned = clean_ctrl(raw, 40);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn header_value(head: &str, key: &str) -> Option<String> {
+    head.lines().find_map(|l| {
+        l.strip_prefix(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn local_ts(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let o = Command::new("date")
+        .args(["-j", "-f", "%Y-%m-%d %H:%M:%S", s, "+%s"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+}
+
+fn src_hermes_delegation(now: i64, day0v: i64) -> Result<Value, (i32, String)> {
+    let home = home();
+    let roots = delegation_roots(&home);
+    if roots.is_empty() {
+        return Err((3, String::new()));
+    }
+    let mut cards = vec![];
+    for (profile, root) in roots {
+        let mut delegs: Vec<PathBuf> = std::fs::read_dir(&root)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+        delegs.sort();
+        for dir in delegs {
+            let deleg_id = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let manifest = std::fs::read_to_string(dir.join("manifest.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let manifest_started = manifest
+                .as_ref()
+                .and_then(|m| m.get("started"))
+                .and_then(Value::as_str)
+                .map(String::from);
+            let mut goals: BTreeMap<i64, String> = BTreeMap::new();
+            if let Some(tasks) = manifest
+                .as_ref()
+                .and_then(|m| m.get("tasks"))
+                .and_then(Value::as_array)
+            {
+                for (pos, t) in tasks.iter().enumerate() {
+                    let idx = t.get("index").and_then(Value::as_i64).unwrap_or(pos as i64);
+                    if let Some(goal) = t.get("goal").and_then(Value::as_str) {
+                        goals.insert(idx, goal.to_string());
+                    }
+                }
+            }
+            let mut logs: Vec<(i64, PathBuf)> = std::fs::read_dir(&dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            if !p.is_file() {
+                                return None;
+                            }
+                            let name = e.file_name();
+                            let name = name.to_string_lossy();
+                            let num = name.strip_prefix("task-")?.strip_suffix(".log")?;
+                            let idx = num.parse::<i64>().ok()?;
+                            (idx >= 0).then_some((idx, p))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            logs.sort_by_key(|(i, _)| *i);
+            for (index, log_path) in logs {
+                let Some(mtime) = mtime_s(&log_path) else {
+                    continue;
+                };
+                let head = read_prefix(&log_path, 8192);
+                let title = goals
+                    .get(&index)
+                    .filter(|g| !g.trim().is_empty())
+                    .cloned()
+                    .or_else(|| header_value(&head, "goal:"))
+                    .unwrap_or_default();
+                let tail = read_tail(&log_path, 65536);
+                let mut has_final = false;
+                let mut status = String::new();
+                let mut final_summary: Option<String> = None;
+                let mut final_error: Option<String> = None;
+                let mut last_line: Option<(&str, &str)> = None;
+                for line in tail.lines() {
+                    let Some((kind, text)) = parse_log_line(line) else {
+                        continue;
+                    };
+                    last_line = Some((kind, text));
+                    if kind != "final" {
+                        continue;
+                    }
+                    has_final = true;
+                    if let Some(w) = text
+                        .split_whitespace()
+                        .rev()
+                        .find_map(|w| w.strip_prefix("status="))
+                    {
+                        status = w.to_string();
+                    }
+                    if let Some(s) = marker_after(text, "summary: ") {
+                        final_summary = Some(s.to_string());
+                    }
+                    if let Some(e) = marker_after(text, "error: ") {
+                        final_error = Some(e.to_string());
+                    }
+                }
+                let mut summary: Option<String> = None;
+                let mut reason: Option<&str> = None;
+                let state;
+                let since;
+                if has_final {
+                    let completed = status == "completed";
+                    if completed && mtime < day0v {
+                        continue;
+                    }
+                    state = if completed { "done" } else { "stuck" };
+                    if !completed {
+                        reason = Some("failed");
+                    }
+                    since = Some(mtime);
+                    summary = final_summary.or(final_error).and_then(|s| {
+                        let s: String = s.chars().take(400).collect();
+                        (!s.trim().is_empty()).then_some(s)
+                    });
+                } else if now - mtime > 600 {
+                    state = "stuck";
+                    reason = Some("silent");
+                    since = Some(mtime);
+                } else {
+                    state = "working";
+                    since = header_value(&head, "started:")
+                        .and_then(|s| local_ts(&s))
+                        .or_else(|| manifest_started.as_deref().and_then(local_ts));
+                }
+                let tool = last_line.and_then(|(k, t)| delegation_tool(k, t));
+                let mut raw = Map::new();
+                raw.insert(
+                    "id".into(),
+                    Value::String(format!("{profile}:{deleg_id}/{index}")),
+                );
+                raw.insert("agent".into(), Value::String(profile.clone()));
+                raw.insert("machine".into(), Value::String("host".into()));
+                raw.insert("title".into(), Value::String(title));
+                raw.insert("state".into(), Value::String(state.into()));
+                raw.insert("t".into(), since.map(Value::from).unwrap_or(Value::Null));
+                if let Some(r) = reason {
+                    raw.insert("reason".into(), Value::String(r.into()));
+                }
+                raw.insert(
+                    "open".into(),
+                    Value::Array(vec![
+                        Value::String("open".into()),
+                        Value::String("-t".into()),
+                        Value::String(log_path.to_string_lossy().into_owned()),
+                    ]),
+                );
+                let mut card =
+                    make_card("hermes-delegation", "Hermes subagent", &Value::Object(raw));
+                if let Some(o) = card.as_object_mut() {
+                    o.insert("lastAt".into(), Value::String(iso(mtime)));
+                    if let Some(t) = tool {
+                        o.insert("tool".into(), Value::String(t));
+                    }
+                    if let Some(s) = summary {
+                        o.insert("summary".into(), Value::String(s));
+                    }
+                }
+                cards.push(card);
+            }
+        }
+    }
+    Ok(Value::Array(cards))
+}
+
 fn mtime_s(p: &Path) -> Option<i64> {
     std::fs::metadata(p)
         .ok()?
@@ -1484,6 +1785,7 @@ fn adaptor_result(ctx: &Ctx, name: &str) -> Result<Value, (i32, String)> {
         "hermes-kanban" => src_hermes_kanban(ctx, now, d0),
         "orca" => src_orca(d0),
         "hermes-chat" => src_hermes_chat(now),
+        "hermes-delegation" => src_hermes_delegation(now, d0),
         "claude-code" => src_claude_code(d0),
         "omp" => src_omp(d0),
         "codex" => src_codex(d0),
