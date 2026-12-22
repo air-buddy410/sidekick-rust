@@ -718,7 +718,9 @@ function cardNote(c) {
     const d = (toDate(data.ts) || now()) - at, ago = d < 60000 ? S.justNow : S.ago(dur(d)), tool = txt(c.tool);
     return tool ? `${ago} · ${tool}` : ago;
   }
-  return c.state === 'done' || (c.state === 'stuck' && c.reason === 'failed') ? txt(c.summary) || null : null;
+  if (c.state !== 'done' && !(c.state === 'stuck' && c.reason === 'failed')) return null;
+  const s = str(c.summary); // §3b: as is, edge spaces kept
+  return s.trim() ? s : null;
 }
 
 function colBody(k, cs) {
