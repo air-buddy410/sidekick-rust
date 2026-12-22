@@ -42,8 +42,8 @@
       "at": "2026-12-20T14:48:52Z"
     },
     "c2a-mcp-initialize": {
-      "hash": "7bb938309d5bf4e0a39a6b3bcfda5f7e5f7c731ce9c87ec5408f8527286cda5d",
-      "at": "2026-12-21T14:43:32Z"
+      "hash": "aaee2413e27119c76a2b70e3e2e6a30a9fa54ec2b84c56238dfb3dd828653af9",
+      "at": "2026-12-22T12:26:07Z"
     },
     "c2a-mcp-invalid-byte-in-string": {
       "hash": "f4bf2dd8e6edbd6e248ebc2ae34adfc2d97300cec3a7818eef2d5254b34ad2a5",
@@ -222,8 +222,8 @@
       "at": "2026-12-20T17:10:00Z"
     },
     "version": {
-      "hash": "cbbc193081314edbb987dc637fca3368fac622677987397cee8ee00a6795eafa",
-      "at": "2026-12-21T14:43:32Z"
+      "hash": "641ca90beaf72fea9a9032951ca2c00ab621019cb77fe45d16da8d8ebc32bb11",
+      "at": "2026-12-22T12:26:07Z"
     },
     "watch-bad-arg": {
       "hash": "6213e8c0a46e975cf3dc5f7f55c937c1b21992a824fbedc9dcb9c6f4cb74982b",

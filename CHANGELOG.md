@@ -3,6 +3,23 @@
 What changed in each Sidekick release. Requirement and test identifiers (U, AC, T) point into `docs/`.
 Earlier releases are on the [Releases](https://github.com/air-buddy410/sidekick/releases) page.
 
+## 1.4.6 — 2026-12-22
+
+- **Board source `hermes-delegation`**: sub-agents started with Hermes `delegate_task` in any bot profile show as
+  cards (Working / Done / Stuck), read from the live transcript tail; status comes from the `final` line, a task
+  quiet for 10 minutes reads as stuck, and cards carry the bot, the goal, run time, last tool and final summary.
+  Worker copies keep the new fields, never the log path.
+- **App as 1.4.5**: title-less unified top bar, full-height 200 pt sidebar in its own colour with the taupe
+  selection pill, round 38 pt toolbar buttons (sidebar toggle, Refresh with spinner and ⌘R), the "Checked hh:mm"
+  capsule, hover states on the menu panel rows, board cards and toolbar buttons, 200 ms crossfades for the
+  topology and board (all off with Reduce Motion).
+- **Dock and reopen**: the Dock tile shows from launch and a click on it opens the main window, also when it was
+  closed or minimized; a second launch of the same copy quits instead of running twice.
+- **`-snapshot <file.png>`** review flag (window, menu bar panel, update sheet, About); `-open <page>` waits for the
+  first refresh so the window takes its data height; Settings uses the 1.4.5 grouped form.
+- **Docs**: README and README.id.md like 1.4.5 (story, phone board, demo screenshots), `docs/` (PRD..IPD),
+  `cli/README.md` and `cli/config.example.json` are in this repository.
+
 ## 1.4.5 - 2026-12-21 (Rust)
 
 - Sidekick ships as one native Rust app on macOS 14+: menu bar app, CLI, login and static web server. No Swift or Ruby at runtime.

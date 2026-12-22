@@ -11,14 +11,14 @@ Requirements: macOS 14 or later on every Mac, and both Macs on the same LAN or j
 
 ## 1. Install the Rust bundle (agent)
 ```sh
-V=1.4.5
+V=1.4.6
 curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
 curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
 (cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)
 ditto -x -k /tmp/Sidekick-$V.zip /tmp/sk-install
 rm -rf /Applications/Sidekick.app && ditto /tmp/sk-install/Sidekick.app /Applications/Sidekick.app
 mkdir -p ~/.local/bin && ln -sf /Applications/Sidekick.app/Contents/Resources/sidekick ~/.local/bin/sidekick
-sidekick version                        # sidekick 1.4.5; if not found add ~/.local/bin to PATH in ~/.zshrc
+sidekick version                        # sidekick 1.4.6; if not found add ~/.local/bin to PATH in ~/.zshrc
 /Applications/Sidekick.app/Contents/MacOS/Sidekick --selftest   # prints ok
 ```
 
