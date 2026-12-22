@@ -1154,18 +1154,65 @@ fn fresh_file(p: &Path, max_age: i64) -> bool {
     mtime_s(p).is_some_and(|m| now_s() - m < max_age)
 }
 
-fn src_claude_code(day0v: i64) -> Result<Value, (i32, String)> {
-    let d = PathBuf::from(format!("{}/.claude/projects", home()));
-    if !d.is_dir() {
+fn claude_projects_dirs(ctx: &Ctx) -> Vec<PathBuf> {
+    let h = home();
+    let home_dir = PathBuf::from(&h);
+    let mut cands: Vec<PathBuf> = vec![home_dir.join(".claude/projects")];
+    if let Ok(rd) = std::fs::read_dir(&home_dir) {
+        let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        ents.sort();
+        for p in ents {
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".claude"))
+            {
+                cands.push(p.join("projects"));
+            }
+        }
+    }
+    if let Some(mut cdir) = ctx.conf.get("quota.claudeConfigDir") {
+        if let Some(rest) = cdir.strip_prefix("~/") {
+            cdir = format!("{h}/{rest}");
+        }
+        while cdir.ends_with('/') {
+            cdir.pop();
+        }
+        if !cdir.is_empty() {
+            cands.push(PathBuf::from(cdir).join("projects"));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for p in cands {
+        if !p.is_dir() {
+            continue;
+        }
+        let Ok(real) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        if seen.insert(real.clone()) {
+            out.push(real);
+        }
+    }
+    out
+}
+
+fn src_claude_code(ctx: &Ctx, day0v: i64) -> Result<Value, (i32, String)> {
+    let dirs = claude_projects_dirs(ctx);
+    if dirs.is_empty() {
         return Err((3, String::new()));
     }
-    let files = walk_files(&d, 2, &|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".jsonl"))
-            && p.parent().is_some_and(|par| par != d)
-            && fresh_file(p, 86400)
-    });
+    let mut files = vec![];
+    for d in &dirs {
+        files.extend(walk_files(d, 2, &|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".jsonl"))
+                && p.parent().is_some_and(|par| par != d.as_path())
+                && fresh_file(p, 86400)
+        }));
+    }
     let mut cards = vec![];
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap_or_default();
@@ -1795,7 +1842,7 @@ fn adaptor_result(ctx: &Ctx, name: &str) -> Result<Value, (i32, String)> {
         "orca" => src_orca(d0),
         "hermes-chat" => src_hermes_chat(now),
         "hermes-delegation" => src_hermes_delegation(now, d0),
-        "claude-code" => src_claude_code(d0),
+        "claude-code" => src_claude_code(ctx, d0),
         "omp" => src_omp(d0),
         "codex" => src_codex(d0),
         "opencode" => src_opencode(now, d0),
