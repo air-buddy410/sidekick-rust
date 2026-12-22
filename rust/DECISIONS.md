@@ -642,7 +642,8 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
 - **`-snapshot <file.png>` (D)**: with `-demo`, as Swift `App.swift`: 3 s after launch the app draws the
   surface `-open` names into a PNG through `cacheDisplayInRect:` and quits: the main window with its frame
   (titlebar, traffic lights), S2 for `-open menu`, the S20 sheet for `-open update`, the About panel for
-  `-open about`. No Screen Recording permission. Nothing to draw (no `-open`) exits 1 with a message. Swift's
+  `-open about`. No Screen Recording permission. The app leaves with `exit(0)`, not `terminate:`, which
+  never returns while the S20 sheet is attached. Nothing to draw (no `-open`) exits 1 with a message. Swift's
   `-snapHeight`/`-snapWidth` (borderless tall window) and `-open phone` are not ported.
 - **Window chrome (B)**: measured on the 1.4.5 window capture (`docs/screenshots/overview.png`, 1x).
   `FullSizeContentView`, an empty unified `NSToolbar` (the 52 pt band the traffic lights sit in),

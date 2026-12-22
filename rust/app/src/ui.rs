@@ -475,7 +475,9 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>, snapshot
                 );
                 std::process::exit(1);
             }
-            NSApplication::sharedApplication(self::mtm()).terminate(None);
+            // terminate: waits forever while the S20 sheet is attached; a demo holds nothing to
+            // clean up (no CLI, no caffeinate) and the PNG is already written
+            std::process::exit(0);
         });
     }
     // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu|update` opens that surface at launch
