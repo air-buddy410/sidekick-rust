@@ -80,6 +80,8 @@ pub struct Win {
     side_open: Cell<bool>,
     /// the next layout slides the sidebar (a toggle, not a poll)
     slide: Cell<bool>,
+    /// `board_key` of the Board as last drawn; None after another page
+    board_key: std::cell::RefCell<Option<String>>,
     scroll: Retained<NSScrollView>,
     doc: Retained<Flip>,
     /// S6/S7 button bar under the scrolling form (Save, Continue)
@@ -196,6 +198,7 @@ fn create(st: &Store) -> Win {
         toast_on: Cell::new(false),
         side_open: Cell::new(true),
         slide: Cell::new(false),
+        board_key: Default::default(),
         scroll,
         doc,
         foot,
@@ -386,11 +389,22 @@ fn layout(u: &mut Ui) {
             .map(|(f, _)| f)
             .find(|f| f.currentEditor().is_some())
             .cloned();
+        // Board.swift/Machines.swift animate card order and machine cells over 200 ms; here the
+        // visible board crossfades from the old picture when either changes (DECISIONS.md)
+        let bkey = (u.page == Page::Board)
+            .then(|| u.store.board.as_ref().map(sidekick_app::view::board_key))
+            .flatten();
+        let last = wn.board_key.replace(bkey.clone());
+        let old = match (&last, &bkey) {
+            (Some(a), Some(b)) if a != b => crate::ui::capture(&wn.doc),
+            _ => None,
+        };
         for s in wn.doc.subviews().iter() {
-            let keep = editing.as_deref().is_some_and(|e| {
-                let e: &NSView = e;
-                std::ptr::eq(e, &*s)
-            });
+            let keep = crate::ui::is_fading(&s)
+                || editing.as_deref().is_some_and(|e| {
+                    let e: &NSView = e;
+                    std::ptr::eq(e, &*s)
+                });
             if !keep {
                 s.removeFromSuperview();
             }
@@ -413,6 +427,8 @@ fn layout(u: &mut Ui) {
             Page::Setup => crate::screens::setup(&mut cx, &wn.doc, dw, &u.forms),
         };
         frame(&wn.doc, 0.0, 0.0, dw, ch.max(body_h));
+        crate::ui::keep_fading(&wn.doc, None);
+        crate::ui::fade_out(&wn.doc, old);
         // fields this render did not place leave the page and the cache
         for (k, (f, _)) in &fields {
             if !cx.used.contains(k) {

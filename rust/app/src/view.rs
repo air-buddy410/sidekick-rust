@@ -148,6 +148,35 @@ pub fn shown_job<'a>(h: &'a [JobRecord], f: Filter, sel: Option<&str>) -> Option
     h.iter().find(|r| matches(r, f))
 }
 
+/// What the 200 ms topology crossfade follows (App.swift `Topology.key`, DBD §3): each line's
+/// worker, state and path. Live numbers (CPU, RAM, latency) are not in it.
+pub fn topology_key(st: &crate::store::Store) -> String {
+    st.workers()
+        .iter()
+        .map(|w| format!("{}{:?}{:?};", w.name, w.up(), st.link(w)))
+        .collect()
+}
+
+/// What the 200 ms Board crossfade follows: the card order (Board.swift `order`) and each machine
+/// cell's state and job count (Machines.swift).
+pub fn board_key(b: &crate::board::Board) -> String {
+    let mut k: String = crate::board::STATES
+        .iter()
+        .flat_map(|s| b.cards(s))
+        .map(|c| format!("{},", c.id))
+        .collect();
+    k.push('|');
+    for m in b.cells() {
+        k.push_str(&format!(
+            "{}{:?}{};",
+            m.name,
+            m.st(),
+            m.running.unwrap_or(0)
+        ));
+    }
+    k
+}
+
 /// One running action per key: a duplicate leaves the existing claim busy.
 pub fn claim_pending(pending: &mut BTreeSet<String>, key: &str) -> bool {
     pending.insert(key.to_string())

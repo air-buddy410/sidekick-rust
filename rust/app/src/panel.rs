@@ -1,10 +1,11 @@
 //! S2 menu panel (`MenuPanel` in App.swift) and the parts S3 shares with it: problem block,
 //! topology with switches, release confirm, services, running jobs.
-use crate::canvas::{self, Canvas, Flip};
+use crate::canvas::{self, Canvas, Flip, Hover, HoverStyle};
 use crate::ui::{
     Act, Cx, PANEL_BASE, Surface, UI, Ui, Wt, attributed, color, digits, digits_w, font,
-    key_equivalent, mono, mtm, ns, perform, put, runs,
+    key_equivalent, mono, mtm, ns, perform, put, reduce_motion, runs,
 };
+use objc2::rc::Retained;
 use objc2_app_kit::{NSAccessibility, NSLineBreakMode, NSTextAlignment, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use sidekick_app::demo::Demo;
@@ -15,9 +16,10 @@ use sidekick_app::model::{
 use sidekick_app::store::Store;
 use sidekick_app::strings::{lang, t, tf};
 use sidekick_app::view::{
-    Dev, Entry, REFRESH, Topo, entries, fix_key, in_anchor, out_anchor, step,
+    Dev, Entry, REFRESH, Topo, entries, fix_key, in_anchor, out_anchor, step, topology_key,
 };
 use sidekick_app::workers::worker_sub;
+use std::cell::RefCell;
 
 /// Status item click: open (with a refresh now, as D1) or close the panel.
 pub fn toggle() {
@@ -294,6 +296,8 @@ fn render(u: &mut Ui) {
     root.setAccessibilityLabel(Some(&ns("Sidekick")));
     let acts = cx.acts;
     u.panel_acts = acts;
+    // a topology fade still running moves to the new content view
+    crate::ui::keep_fading(&root, u.panel.contentView().as_deref());
     u.panel.setContentView(Some(&root));
     // right under the status item, kept on its screen; an item the full menu bar hides (its window
     // is not up in the menu bar) puts the panel at the top right of the main screen instead
@@ -452,14 +456,9 @@ pub fn topology(
             });
         }
     }
-    put(
-        parent,
-        &Canvas::new(cx.mtm, width, tp.h, shapes),
-        x0,
-        y0,
-        width,
-        tp.h,
-    );
+    let cv = Canvas::new(cx.mtm, width, tp.h, shapes);
+    put(parent, &cv, x0, y0, width, tp.h);
+    crossfade_topology(parent, &cv, big, topology_key(st));
 
     // host label under the host box, left of where the cables start
     if big {
@@ -511,6 +510,27 @@ pub fn topology(
         );
     }
     tp.h
+}
+
+/// A topology drawing with the `topology_key` it showed.
+type Drawn = Option<(String, Retained<Canvas>)>;
+
+thread_local! {
+    /// last topology drawing of S2 and of the Overview
+    static LAST_TOPO: RefCell<[Drawn; 2]> = const { RefCell::new([None, None]) };
+}
+
+/// Swift `.id(key).transition(.opacity)` + `.animation(.easeInOut(duration: 0.2), value: key)`: a
+/// line that changes state or path fades from the old drawing to the new one. Numbers alone redraw
+/// in place; Reduce motion swaps at once.
+fn crossfade_topology(parent: &NSView, cv: &Retained<Canvas>, big: bool, key: String) {
+    let old = LAST_TOPO.with_borrow_mut(|l| l[big as usize].replace((key.clone(), cv.clone())));
+    let Some((k, old)) = old else { return };
+    if k == key || reduce_motion() {
+        return;
+    }
+    old.setFrameOrigin(cv.frame().origin);
+    crate::ui::fade_view(parent, Retained::into_super(old));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1022,40 +1042,47 @@ fn menu_row(
     ax: Option<&str>,
 ) {
     let th = cx.th;
-    if focused {
-        put(
-            parent,
-            &cx.boxed(th.accent, 5.0),
-            6.0,
-            y,
-            width - 12.0,
-            26.0,
-        );
-    }
     let busy = matches!(a, Act::Refresh) && cx.busy(REFRESH);
-    let fg = match (focused, busy) {
-        (true, _) => th.on_accent,
-        (false, true) => th.text2,
-        (false, false) => th.text,
-    };
+    // MenuRow (App.swift): the accent highlight on hover and on keyboard focus; a running Refresh
+    // is disabled, so it does not light up
+    let hl = (!busy).then(|| {
+        let style = HoverStyle {
+            radius: 5.0,
+            off: None,
+            on: th.accent,
+            border: None,
+        };
+        let h = Hover::new(cx.mtm, style, focused);
+        put(parent, &h, 6.0, y, width - 12.0, 26.0);
+        h
+    });
     let b = cx.button(title, a, false);
     b.setBordered(false);
     b.setAlignment(NSTextAlignment::Left);
-    b.setAttributedTitle(&attributed(title, &font(14.0, Wt::Regular), &color(fg)));
     key_equivalent(&b, key);
     b.setAccessibilityLabel(Some(&ns(ax.unwrap_or(title))));
     b.setEnabled(!busy);
     put(parent, &b, 16.0, y, width - 32.0, 26.0);
-    if busy {
+    let Some(hl) = hl else {
+        b.setAttributedTitle(&attributed(
+            title,
+            &font(14.0, Wt::Regular),
+            &color(th.text2),
+        ));
         cx.spinner(parent, width - 16.0 - 16.0, y + 5.0);
         return;
-    }
-    let k = cx.label(
-        key,
-        &font(13.0, Wt::Regular),
-        if focused { th.on_accent } else { th.text2 },
-    );
+    };
+    let k = cx.label(key, &font(13.0, Wt::Regular), th.text2);
     k.setAlignment(NSTextAlignment::Right);
     k.setAccessibilityElement(false);
     put(parent, &k, width - 16.0 - 140.0, y + 4.0, 140.0, 18.0);
+    let (title, on_accent, text, text2) = (title.to_string(), th.on_accent, th.text, th.text2);
+    hl.follow(move |lit| {
+        b.setAttributedTitle(&attributed(
+            &title,
+            &font(14.0, Wt::Regular),
+            &color(if lit { on_accent } else { text }),
+        ));
+        k.setTextColor(Some(&color(if lit { on_accent } else { text2 })));
+    });
 }

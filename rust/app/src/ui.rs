@@ -9,9 +9,9 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAboutPanelOptionCredits, NSAccessibility, NSAnimationContext, NSApplication,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType,
-    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControl, NSControlSize,
+    NSAboutPanelOptionCredits, NSAccessibility, NSAnimatablePropertyContainer, NSAnimationContext,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBox,
+    NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControl, NSControlSize,
     NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
     NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
@@ -1575,6 +1575,72 @@ pub fn animate(secs: f64, pacing: &str, changes: impl Fn(), done: Option<Box<dyn
     });
     let done = done.map(block2::RcBlock::new);
     NSAnimationContext::runAnimationGroup_completionHandler(&group, done.as_deref());
+}
+
+/// First half of a 200 ms crossfade (Swift `.animation(.easeInOut(duration: 0.2), value:)`): the
+/// visible pixels of `v` before its views are rebuilt; `fade_out` lays them over the new ones.
+pub fn capture(v: &NSView) -> Option<(Retained<NSImageView>, NSRect)> {
+    let r = v.visibleRect();
+    if reduce_motion() || r.size.width < 1.0 || r.size.height < 1.0 {
+        return None;
+    }
+    let rep = v.bitmapImageRepForCachingDisplayInRect(r)?;
+    v.cacheDisplayInRect_toBitmapImageRep(r, &rep);
+    let img = NSImage::initWithSize(<NSImage as objc2::AllocAnyThread>::alloc(), r.size);
+    img.addRepresentation(&rep);
+    let iv = NSImageView::imageViewWithImage(&img, mtm());
+    iv.setImageScaling(objc2_app_kit::NSImageScaling::ScaleAxesIndependently);
+    iv.setAccessibilityElement(false);
+    Some((iv, r))
+}
+
+pub fn fade_out(parent: &NSView, old: Option<(Retained<NSImageView>, NSRect)>) {
+    let Some((iv, r)) = old else { return };
+    iv.setFrame(r);
+    fade_view(parent, Retained::into_super(Retained::into_super(iv)));
+}
+
+thread_local! {
+    /// pictures of the state before a change, fading out over the new one
+    static FADING: RefCell<Vec<Retained<NSView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lays `old` over `parent` and fades it out in 200 ms (easeInOut). A render in between (the busy
+/// flag clearing 1 ms later) keeps it: `is_fading` spares it, `keep_fading` puts it back on top.
+pub fn fade_view(parent: &NSView, old: Retained<NSView>) {
+    old.setAlphaValue(1.0);
+    parent.addSubview(&old);
+    FADING.with_borrow_mut(|f| f.push(old.clone()));
+    let gone = old.clone();
+    animate(
+        0.2,
+        "easeInEaseOut",
+        move || old.animator().setAlphaValue(0.0),
+        Some(Box::new(move || {
+            gone.removeFromSuperview();
+            FADING.with_borrow_mut(|f| f.retain(|v| !std::ptr::eq(&**v, &*gone)));
+        })),
+    );
+}
+
+pub fn is_fading(v: &NSView) -> bool {
+    FADING.with_borrow(|f| f.iter().any(|x| std::ptr::eq(&**x, v)))
+}
+
+/// After a render rebuilt `parent` (or replaced `from` with it): fading pictures go back on top.
+pub fn keep_fading(parent: &NSView, from: Option<&NSView>) {
+    FADING.with_borrow(|f| {
+        for v in f {
+            // SAFETY: superview of a view of this window, read on the main thread.
+            let sup = unsafe { v.superview() };
+            let mine = sup.as_deref().is_some_and(|s| {
+                std::ptr::eq(s, parent) || from.is_some_and(|o| std::ptr::eq(s, o))
+            });
+            if mine {
+                parent.addSubview(v);
+            }
+        }
+    });
 }
 
 /// Command key of a menu row ("⌘O" → "o").

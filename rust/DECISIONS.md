@@ -666,3 +666,17 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
 - **Double-click on the band**: the content view runs under the transparent toolbar, so a double-click there
   reaches the app, not the titlebar. `Root` answers it as macOS does for a title bar
   (`AppleActionOnDoubleClick`: zoom by default, Minimize, None). Dragging the band still moves the window.
+- **Motion (C)**: AppKit groups (`NSAnimationContext`, CAMediaTimingFunction by name, no QuartzCore crate).
+  Topology (S2 and Overview): when `topology_key` (each line's worker, state and path) changes, the old
+  drawing fades out over the new one in 200 ms ease-in-out (App.swift `.id(key).transition(.opacity)`); new
+  numbers alone redraw in place. Board: SwiftUI moves each card and machine cell over 200 ms (Board.swift
+  `order`, Machines.swift cells). The Rust pages are rebuilt by hand on every render with no view identity per
+  card, so a per-card move is not practical; when `board_key` (card order + each cell's state and job count)
+  changes, a picture of the visible board fades out over the new layout in 200 ms instead. A render in
+  the middle of a fade (the busy flag clearing) keeps the fading picture on top. Everything is skipped when
+  `accessibilityDisplayShouldReduceMotion` is on (fade, slide and toast swap at once).
+- **Hover (C)**: S2 menu rows take the accent fill with `onAccent` text and shortcut on hover, as on keyboard
+  focus (App.swift `MenuRow`); a running Refresh row is disabled and does not light. Board cards that open
+  something fill `raised` on hover (Board.swift `CardBox`); the others keep `surface`. Toolbar buttons: darker
+  chip. `canvas::Hover` uses an `NSTrackingArea` (active always, the S2 panel never activates the app) and
+  checks the pointer when a rebuilt view lands under it. Sidebar rows have no hover, as the 1.4.5 List.

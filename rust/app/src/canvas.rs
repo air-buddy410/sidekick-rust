@@ -263,6 +263,123 @@ impl Chip {
     }
 }
 
+type Follow = Box<dyn Fn(bool)>;
+
+/// How a `Hover` view draws: fill off/on (hover or focus) and an optional 1 px border.
+pub struct HoverStyle {
+    pub radius: f64,
+    pub off: Option<u32>,
+    pub on: u32,
+    pub border: Option<u32>,
+}
+
+pub struct HoverIvars {
+    style: HoverStyle,
+    /// keyboard focus draws it on too (the S2 menu rows)
+    forced: bool,
+    hover: Cell<bool>,
+    /// what else changes with it (the S2 row's title and shortcut colours), told the lit state
+    follow: RefCell<Vec<Follow>>,
+}
+
+define_class!(
+    /// Background that answers the pointer (S2 menu rows, Board cards that open something). Views
+    /// are rebuilt with every render, so a new one starts hovered when the pointer is already on it.
+    // SAFETY: NSView can be subclassed; every override keeps its NSView/NSResponder signature.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickHover"]
+    #[ivars = HoverIvars]
+    pub struct Hover;
+
+    impl Hover {
+        // SAFETY: same signature as NSView's drawRect: (rect, no result).
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let iv = self.ivars();
+            let s = &iv.style;
+            let fill = if iv.forced || iv.hover.get() {
+                Some(s.on)
+            } else {
+                s.off
+            };
+            let b = self.bounds();
+            let r = Rect::new(0.5, 0.5, b.size.width - 1.0, b.size.height - 1.0);
+            draw(&round(
+                r,
+                s.radius,
+                fill.map(|c| (c, 1.0)),
+                s.border.map(|c| (c, 1.0)),
+            ));
+        }
+
+        // SAFETY: same signature as NSView's viewDidMoveToWindow (no arguments, no result).
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved(&self) {
+            self.set_hover(mouse_inside(self));
+        }
+
+        // SAFETY: same signature as NSView's setFrameSize: (size, no result).
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: NSView's own setFrameSize:, same argument.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            // a card is framed after its content is laid out: the pointer may be on it already
+            self.set_hover(mouse_inside(self));
+        }
+
+        // SAFETY: same signature as NSResponder's mouseEntered: (event, no result).
+        #[unsafe(method(mouseEntered:))]
+        fn entered(&self, _e: &NSEvent) {
+            self.set_hover(true);
+        }
+
+        // SAFETY: same signature as NSResponder's mouseExited: (event, no result).
+        #[unsafe(method(mouseExited:))]
+        fn exited(&self, _e: &NSEvent) {
+            self.set_hover(false);
+        }
+    }
+);
+
+impl Hover {
+    pub fn new(mtm: MainThreadMarker, style: HoverStyle, forced: bool) -> Retained<Hover> {
+        let this = Hover::alloc(mtm).set_ivars(HoverIvars {
+            style,
+            forced,
+            hover: Cell::new(false),
+            follow: RefCell::new(Vec::new()),
+        });
+        // SAFETY: NSView's designated initializer on a freshly allocated instance.
+        let v: Retained<Hover> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        track(&v);
+        v
+    }
+
+    pub fn lit(&self) -> bool {
+        let iv = self.ivars();
+        iv.forced || iv.hover.get()
+    }
+
+    /// `f` runs now and whenever the lit state changes.
+    pub fn follow(&self, f: impl Fn(bool) + 'static) {
+        f(self.lit());
+        self.ivars().follow.borrow_mut().push(Box::new(f));
+    }
+
+    fn set_hover(&self, on: bool) {
+        let iv = self.ivars();
+        if iv.hover.replace(on) == on {
+            return;
+        }
+        let lit = self.lit();
+        for f in iv.follow.borrow().iter() {
+            f(lit);
+        }
+        self.setNeedsDisplay(true);
+    }
+}
+
 /// Enter/exit events for `v` over its visible part, active even while another app is in front
 /// (the S2 panel never activates the app).
 fn track(v: &NSView) {
@@ -280,6 +397,16 @@ fn track(v: &NSView) {
         )
     };
     v.addTrackingArea(&a);
+}
+
+fn mouse_inside(v: &NSView) -> bool {
+    let Some(w) = v.window() else { return false };
+    let p = v.convertPoint_fromView(w.mouseLocationOutsideOfEventStream(), None);
+    let b = v.bounds();
+    p.x >= b.origin.x
+        && p.y >= b.origin.y
+        && p.x < b.origin.x + b.size.width
+        && p.y < b.origin.y + b.size.height
 }
 
 fn ns_color(hex: u32, a: f64) -> Retained<NSColor> {
