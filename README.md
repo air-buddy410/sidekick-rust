@@ -324,7 +324,8 @@ tools/release.sh [out-dir]           # -> Sidekick-<V>.zip, Sidekick-<V>.dmg, SH
 tools/verify-sidekick.sh [Sidekick.app]   # bundle check: signature, versions, selftest, no Ruby/Python server
 ```
 
-The app takes the same review flags as 1.4.5: `-demo <scene>`, `-open <page>`, `-appearance light|dark`.
+The app takes the same review flags as 1.4.5: `-demo <scene>`, `-open <page>`, `-appearance light|dark`, and
+`-snapshot <file.png>` (writes the window, the menu bar panel, the update sheet or About to a PNG).
 
 ## Project documents
 

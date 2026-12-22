@@ -328,6 +328,9 @@ tools/release.sh [dir-keluaran]      # -> Sidekick-<V>.zip, Sidekick-<V>.dmg, SH
 tools/verify-sidekick.sh [Sidekick.app]   # cek bundel: tanda tangan, versi, selftest, tanpa server Ruby/Python
 ```
 
+App memakai flag review yang sama dengan 1.4.5: `-demo <scene>`, `-open <halaman>`, `-appearance light|dark`, dan
+`-snapshot <file.png>` (menulis jendela, panel menu bar, sheet pembaruan, atau Tentang ke PNG).
+
 ## Dokumen proyek
 
 Kebutuhan, desain, dan rencana 1.4.5 ada di [docs/](docs/): PRD, TRD, AFD, DBD, BSD, IPD. Spec build Rust ada di
