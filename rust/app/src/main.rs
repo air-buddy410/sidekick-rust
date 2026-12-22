@@ -36,10 +36,11 @@ fn main() {
     }
     strings::init(Catalog::load(&catalog, lang));
     let mtm = MainThreadMarker::new().expect("main thread");
+    // NSApp first: before it exists the running-app list does not show this process (no guard at all)
+    let app = NSApplication::sharedApplication(mtm);
     if another_copy_runs() {
         return;
     }
-    let app = NSApplication::sharedApplication(mtm);
     let defaults = NSUserDefaults::standardUserDefaults();
     let flag = |k: &objc2_foundation::NSString| defaults.stringForKey(k).map(|s| s.to_string());
     // review/screenshots: `-appearance light|dark` forces the app's look without changing the system
@@ -84,7 +85,9 @@ fn main() {
 }
 
 /// One instance per bundle copy: a second launch of the same executable quits at once. Another copy
-/// (the Swift app in /Applications) has another path and is left alone.
+/// (the Swift app in /Applications) has another path and is left alone. Needs NSApp first.
+// shortcut: two launches in the same instant see each other and both quit (none left, never two);
+// add a process start-time tie-break if that shows up. Check: app/tools/single-instance.sh.
 fn another_copy_runs() -> bool {
     let Some(id) = NSBundle::mainBundle().bundleIdentifier() else {
         return false;

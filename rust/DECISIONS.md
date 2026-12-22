@@ -430,6 +430,10 @@ build or at run time; `xcrun actool` is only used for `Assets.car`.
   is a window) and the `-demo` / `-open` / `-snapshot` review flags (`-appearance light|dark` is kept).
 - **One instance per bundle copy**: a second launch of the same executable quits at once. The Swift app in
   `/Applications` has the same bundle id but another path, so both run side by side while the port goes on.
+  The check runs after `NSApplication::sharedApplication`: before NSApp exists the running-app list does not
+  hold this process yet and the guard never fired (two PIDs, SATURN 2026-12-22). Two launches in the same
+  instant both quit (each sees the other): none left is safer than two pollers. `app/tools/single-instance.sh`
+  checks it on a built bundle (LaunchServices registration is not reachable from a unit test).
 - **Crates**: `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics` with
   `default-features = false` and only the classes used (the defaults pull in every framework crate);
   `dispatch2` (objc2's GCD crate) for the main-queue hop from the poll thread; `serde` (derive) for the status
