@@ -630,3 +630,18 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   claude / opencode AC14 checks fail; running with `TZ=UTC` while WITA is just past midnight (UTC is still
   the previous day) passes all AC14 checks. `rust/tests/compat/` stays untouched; no product change.
 
+## Board source: `hermes-delegation` (2026-12-22)
+
+- **New source `hermes-delegation`** (after `hermes-chat`, read-only): one card per Hermes subagent
+  `delegate_task` transcript under `~/.hermes/cache/delegation/live/` (profile `default`) and
+  `~/.hermes/profiles/<profile>/cache/delegation/live/<deleg_id>/task-<index>.log`; exit 3 when neither root
+  exists. Reads only the log head and the last 64 KiB; never writes `~/.hermes`.
+- **New card fields** `lastAt` (log file mtime, ISO), `tool` (last matching log line: `tool` name, `result`
+  first token, or the line kind) and `summary` (final summary/error, 400 chars); `open` opens the task log.
+  Manifest `tasks[].status` is stale and ignored: state comes from the last `final` line (`status=...`),
+  `since` is the log mtime for ended tasks and the header `started:` for running ones.
+- **States**: running without a `final` line and mtime older than 600 s is `stuck`/`silent` (since = mtime,
+  the `hermes-kanban` threshold); other terminal statuses are `stuck`/`failed` with `exit: null` (no `exit`
+  value); `reason` enum is `silent` or `failed`. `done` cards are kept only when mtime >= local `day0()`;
+  `stuck` cards always.
+
