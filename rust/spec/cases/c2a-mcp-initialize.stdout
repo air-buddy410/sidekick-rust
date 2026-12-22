@@ -1,4 +1,4 @@
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sidekick","version":"1.4.6"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sidekick","version":"1.4.7"}}}
 {"jsonrpc":"2.0","id":2,"result":{}}
 {"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"method not found: nope"}}
 {"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}

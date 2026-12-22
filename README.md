@@ -53,13 +53,19 @@ The Thunderbolt link measured 18.9 Gbit/s with iperf3 and 0.4 ms ping. Over Tail
 
 ## Status
 
-Version 1.4.6. The CLI and the app are in daily use on a two-Mac setup. The app, the CLI and both web pages are one
+Version 1.4.7. The CLI and the app are in daily use on a two-Mac setup. The app, the CLI and both web pages are one
 native Rust build for macOS 14 or later: Sidekick.app carries everything and needs no Swift or Ruby at runtime. It
 reads the same `config.json`, state files and history as Sidekick 1.4.5, so existing settings and workers carry
 over. The app has the menu bar, overview, history, tools, board, quota, worker health, settings, first-run setup,
 open at login and an About panel (version, build, credits; in the menu bar panel). Download it from
 [Releases](https://github.com/air-buddy410/sidekick-rust/releases/latest) (zip or dmg, Apple silicon) or build it
 from source as shown below.
+
+New in 1.4.7:
+
+- **Claude work on the board**: the `claude-code` source reads Claude Code sessions from every Claude Code config
+  folder on the Mac — `~/.claude`, any `~/.claude*` folder with a `projects/` dir (such as `~/.claude-rc` used by
+  `claude remote-control` from the Claude app and Claude Duet), and `quota.claudeConfigDir` when set.
 
 New in 1.4.6:
 
@@ -176,7 +182,7 @@ The download is not notarized, so see [Opening an app that is not notarized](#op
 From the terminal, one bundle with the app, CLI and web server:
 
 ```sh
-V=1.4.6
+V=1.4.7
 curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
 curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
 (cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)

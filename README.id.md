@@ -53,13 +53,19 @@ Kabel Thunderbolt terukur 18,9 Gbit/s dengan iperf3 dan ping 0,4 ms. Lewat Tails
 
 ## Status
 
-Versi 1.4.6. CLI dan app sudah dipakai setiap hari pada pasangan dua Mac. App, CLI, dan kedua halaman web adalah
+Versi 1.4.7. CLI dan app sudah dipakai setiap hari pada pasangan dua Mac. App, CLI, dan kedua halaman web adalah
 satu build Rust native untuk macOS 14 atau lebih baru: Sidekick.app membawa semuanya dan tidak butuh Swift atau Ruby
 saat jalan. Ia membaca `config.json`, berkas state, dan riwayat yang sama dengan Sidekick 1.4.5, jadi pengaturan dan
 worker yang ada langsung terbawa. App punya menu bar, ringkasan, riwayat, alat, papan, kuota, kesehatan worker,
 pengaturan, penyiapan pertama, buka saat login, dan panel Tentang (versi, build, kredit; di panel menu bar). Unduh
 dari [Releases](https://github.com/air-buddy410/sidekick-rust/releases/latest) (zip atau dmg, Apple silicon) atau
 bangun dari sumber seperti di bawah.
+
+Baru di 1.4.7:
+
+- **Kerja Claude di papan**: sumber `claude-code` membaca sesi Claude Code dari tiap folder config Claude Code di
+  Mac — `~/.claude`, tiap folder `~/.claude*` yang punya `projects/` (misanya `~/.claude-rc` yang dipakai
+  `claude remote-control` dari Claude app dan Claude Duet), dan `quota.claudeConfigDir` bila diisi.
 
 Baru di 1.4.6:
 
@@ -178,7 +184,7 @@ Unduhan ini tidak dinotarisasi, jadi baca [Membuka app yang tidak dinotarisasi](
 Dari terminal, satu bundel berisi app, CLI, dan server web:
 
 ```sh
-V=1.4.6
+V=1.4.7
 curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
 curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
 (cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)

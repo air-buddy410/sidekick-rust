@@ -3,6 +3,14 @@
 What changed in each Sidekick release. Requirement and test identifiers (U, AC, T) point into `docs/`.
 Earlier releases are on the [Releases](https://github.com/air-buddy410/sidekick/releases) page.
 
+## 1.4.7 — 2026-12-23
+
+- **Claude work on the board**: the `claude-code` source reads Claude Code sessions from every Claude Code config
+  folder on the Mac — `~/.claude`, any `~/.claude*` folder with a `projects/` directory (for example
+  `~/.claude-rc`, used by `claude remote-control` from the Claude app and Claude Duet), and
+  `quota.claudeConfigDir` when set. Card rules are unchanged: the last 400 lines, 24-hour freshness, done only
+  from today.
+
 ## 1.4.6 — 2026-12-22
 
 - **Board source `hermes-delegation`**: sub-agents started with Hermes `delegate_task` in any bot profile show as
