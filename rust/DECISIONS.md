@@ -644,3 +644,25 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   (titlebar, traffic lights), S2 for `-open menu`, the S20 sheet for `-open update`, the About panel for
   `-open about`. No Screen Recording permission. Nothing to draw (no `-open`) exits 1 with a message. Swift's
   `-snapHeight`/`-snapWidth` (borderless tall window) and `-open phone` are not ported.
+- **Window chrome (B)**: measured on the 1.4.5 window capture (`docs/screenshots/overview.png`, 1x).
+  `FullSizeContentView`, an empty unified `NSToolbar` (the 52 pt band the traffic lights sit in),
+  `titleVisibility = Hidden`, a transparent titlebar without separator; `setTitle` still names the page for
+  Mission Control and VoiceOver. The D3 in-window header (hairline + boxed "Refresh" button) is gone. The
+  sidebar is 200 pt wide from y = 0 to the bottom, fill `#EEE9E0`; the selected row is a `#D8D3CB` pill
+  (x 10–190, 32 pt tall, radius 8) with the title in `text` semibold, never the teal accent with white text;
+  counts stay text2 and hidden on the selected row. Dark: the 1.4.5 `-snapshot` capture draws the sidebar
+  material black (cacheDisplay does not render materials), so the dark sidebar/pill are one step off the dark
+  canvas (`#1B1D22` / `#2F3239`); tokens in `theme.rs`, contrast unit-tested. Page headings: 22 pt semibold,
+  first glyph on the panels' left edge (x 25 from the sidebar).
+- **Toolbar buttons (B, U132/U134)**: two round 38 pt buttons (`canvas::Chip`: chip `#F7F3EB`, 1 px ring
+  `#CFCAC2`, darker chip on hover and press, focus ring drawn round, `acceptsFirstMouse`), measured centres
+  x 174 / 226, y 26: the sidebar toggle (`sidebar.left`, AX "Hide Sidebar" / "Show Sidebar", two new
+  catalog keys, id "Sembunyikan/Tampilkan Bar Samping": an icon-only button needs a name) and Refresh
+  (`arrow.clockwise`, ⌘R; while it runs the glyph is replaced by a small spinner and the button is disabled).
+  The toggle folds the sidebar to 0 and back; the page takes the width and the buttons move to x 88, after
+  the traffic lights. The slide is 0.25 s ease-in-out (NavigationSplitView's own); a folded sidebar is hidden
+  from VoiceOver. "Checked hh:mm" is a capsule 10 pt under the band, centred on the window (12 pt medium,
+  `raised` fill, `line` border, padding 12×6), faded in/out over 0.15 s and kept 2.5 s, as Window.swift.
+- **Double-click on the band**: the content view runs under the transparent toolbar, so a double-click there
+  reaches the app, not the titlebar. `Root` answers it as macOS does for a title bar
+  (`AppleActionOnDoubleClick`: zoom by default, Minimize, None). Dragging the band still moves the window.

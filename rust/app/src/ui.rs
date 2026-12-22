@@ -9,18 +9,18 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAboutPanelOptionCredits, NSAccessibility, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont,
-    NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
-    NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle,
-    NSPanel, NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
-    NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
-    NSSecureTextField, NSStatusBar, NSStatusItem, NSStepper, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAboutPanelOptionCredits, NSAccessibility, NSAnimationContext, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType,
+    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControl, NSControlSize,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu,
+    NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSPopUpButton, NSPopUpMenuWindowLevel, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSResponder, NSSecureTextField, NSStatusBar, NSStatusItem, NSStepper,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTitlePosition, NSVariableStatusItemLength,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSObject, NSPoint,
@@ -211,6 +211,8 @@ pub enum Act {
     Settings,
     Quit,
     Page(Page),
+    /// the round toolbar button left of Refresh: fold the sidebar away or back
+    Sidebar,
     Select(String),
     Copy(String),
     OpenLog(String),
@@ -905,6 +907,7 @@ pub fn perform(s: Surface, a: Act) {
         Act::Settings => window::open(Some(Page::Settings)),
         Act::Quit => NSApplication::sharedApplication(mtm).terminate(None),
         Act::Page(p) => window::open(Some(p)),
+        Act::Sidebar => window::toggle_sidebar(),
         Act::Select(id) => {
             with_ui(|u| u.sel = Some(id));
             window::render_if_visible();
@@ -1526,10 +1529,52 @@ impl<'a> Cx<'a> {
 
 /// SF Symbol image at `size`, shared by labels and the window Refresh button.
 pub fn symbol_image(name: &str, size: f64) -> Option<Retained<NSImage>> {
+    symbol_w(name, size, Wt::Semibold)
+}
+
+/// SF Symbol drawn in `c` itself (not a template), for views that draw their image by hand.
+pub fn symbol_tinted(name: &str, size: f64, w: Wt, c: u32) -> Option<Retained<NSImage>> {
     let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)?;
-    let cfg =
-        NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(Wt::Semibold));
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(w))
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithPaletteColors(
+                &NSArray::from_retained_slice(&[color(c)]),
+            ),
+        );
+    img.imageWithSymbolConfiguration(&cfg)
+}
+
+fn symbol_w(name: &str, size: f64, w: Wt) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(w));
     Some(img.imageWithSymbolConfiguration(&cfg).unwrap_or(img))
+}
+
+/// The system's Reduce motion setting: no fades, no sliding sidebar.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+/// One AppKit animation group, `secs` long, paced by the named CAMediaTimingFunction
+/// ("easeInEaseOut", "easeOut" as SwiftUI's curves); `changes` sets values through `animator()`.
+pub fn animate(secs: f64, pacing: &str, changes: impl Fn(), done: Option<Box<dyn Fn()>>) {
+    // QuartzCore is loaded with AppKit; the class is looked up so no extra crate is needed
+    let timing: Option<Retained<AnyObject>> =
+        objc2::runtime::AnyClass::get(c"CAMediaTimingFunction")
+            // SAFETY: +functionWithName: takes one of the kCAMediaTimingFunction NSString names.
+            .map(|c| unsafe { msg_send![c, functionWithName: &*ns(pacing)] });
+    let group = block2::RcBlock::new(move |ctx: std::ptr::NonNull<NSAnimationContext>| {
+        // SAFETY: AppKit passes the current context, valid for the block's run.
+        let ctx = unsafe { ctx.as_ref() };
+        ctx.setDuration(secs);
+        if let Some(t) = &timing {
+            // SAFETY: setTimingFunction: takes a CAMediaTimingFunction, which `t` is.
+            let _: () = unsafe { msg_send![ctx, setTimingFunction: &**t] };
+        }
+        changes();
+    });
+    let done = done.map(block2::RcBlock::new);
+    NSAnimationContext::runAnimationGroup_completionHandler(&group, done.as_deref());
 }
 
 /// Command key of a menu row ("⌘O" → "o").

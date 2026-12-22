@@ -39,12 +39,13 @@ pub const WATCH: &str = "watch install";
 
 // ---- shared pieces ----
 
-/// Page heading, 22 pt (DBD §5).
+/// Page heading, 22 pt (DBD §5); the label's 2 pt text inset is taken back so the first glyph sits
+/// on the panels' left edge, as SwiftUI's Text does.
 pub fn heading(cx: &Cx, doc: &NSView, x: f64, y: f64, title: &str) {
     put(
         doc,
         &cx.label(title, &font(22.0, Wt::Semibold), cx.th.text),
-        x,
+        x - 2.0,
         y + 2.0,
         400.0,
         28.0,

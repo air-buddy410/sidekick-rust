@@ -2498,6 +2498,16 @@
         }
       }
     },
+    "Hide Sidebar": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sembunyikan Bar Samping"
+          }
+        }
+      }
+    },
     "Hide from the board": {
       "localizations": {
         "id": {
@@ -4906,6 +4916,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tampilkan %lld lainnya hari ini"
+          }
+        }
+      }
+    },
+    "Show Sidebar": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tampilkan Bar Samping"
           }
         }
       }

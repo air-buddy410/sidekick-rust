@@ -1,18 +1,21 @@
 //! Main window (`MainWindow` in Window.swift): sidebar pages, S3 Overview, S4 History, the D4a
 //! pages (pages.rs), the D4b pages S5 Tools, S6 Settings and S7 Setup (screens.rs) and the S20
 //! sheet (update.rs).
-use crate::canvas::{Flip, Root, accent_fill};
+use crate::canvas::{Chip, Flip, Root, accent_fill};
 use crate::panel::{fix_button, release_confirm, services, topology};
 use crate::ui::{
-    Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, clear, color, digits, font, frame, key_equivalent,
-    mark_failures_seen, mono, mtm, ns, perform, put, runs, symbol_image,
+    Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, animate, clear, color, digits, font, frame,
+    key_equivalent, mark_failures_seen, mono, mtm, ns, perform, put, reduce_motion, runs,
+    symbol_tinted,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSCellImagePosition, NSEvent, NSLineBreakMode,
-    NSResponder, NSScreen, NSScrollView, NSTextAlignment, NSView, NSWindow, NSWindowStyleMask,
+    NSAccessibility, NSAnimatablePropertyContainer, NSBackingStoreType, NSBox, NSControlSize,
+    NSEvent, NSLineBreakMode, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSScreen,
+    NSScrollView, NSTextAlignment, NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSView,
+    NSWindow, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSDate, NSDateFormatter, NSLocale, NSObject, NSPoint, NSRect, NSSize};
 use sidekick_app::demo::Demo;
@@ -54,11 +57,29 @@ define_class!(
     }
 );
 
+/// Height of the unified toolbar band the traffic lights sit in (1.4.5: 52 pt); pages start under it.
+pub const BAR: f64 = 52.0;
+/// Sidebar width (Window.swift `navigationSplitViewColumnWidth(200)`).
+const SIDE: f64 = 200.0;
+
 pub struct Win {
     pub win: Retained<MainWin>,
     root: Retained<Root>,
-    head: Retained<Flip>,
+    /// canvas under everything, the toolbar band included
+    bg: Retained<Flip>,
     side: Retained<Flip>,
+    /// round toolbar buttons (U132/U134): sidebar toggle, Refresh with its spinner
+    toggle: Retained<Chip>,
+    refresh: Retained<Chip>,
+    spin: Retained<NSProgressIndicator>,
+    /// "Checked hh:mm" capsule, top centre (Window.swift overlay), faded in and out
+    toast: Retained<Flip>,
+    toast_bg: Retained<NSBox>,
+    toast_text: Retained<NSTextField>,
+    toast_on: Cell<bool>,
+    side_open: Cell<bool>,
+    /// the next layout slides the sidebar (a toggle, not a poll)
+    slide: Cell<bool>,
     scroll: Retained<NSScrollView>,
     doc: Retained<Flip>,
     /// S6/S7 button bar under the scrolling form (Save, Continue)
@@ -76,10 +97,12 @@ fn create(st: &Store) -> Win {
     let worker = st.status.as_ref().is_some_and(Status::is_worker);
     let h = window_height(st.workers().len(), st.job_count(), worker, screen);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1220.0, h));
+    // 1.4.5 chrome: the sidebar runs under a transparent, title-less toolbar band
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
-        | NSWindowStyleMask::Resizable;
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
     // SAFETY: NSWindow's designated initializer with valid arguments.
     let win: Retained<MainWin> = unsafe {
         msg_send![MainWin::alloc(mtm), initWithContentRect: rect, styleMask: style,
@@ -87,22 +110,61 @@ fn create(st: &Store) -> Win {
     };
     // SAFETY: the window is owned by UI; a close only orders it out.
     unsafe { win.setReleasedWhenClosed(false) };
+    // an empty unified toolbar gives the 52 pt band and puts the traffic lights in it; the page
+    // heading is in the content, so the title is hidden but kept for Mission Control and VoiceOver
+    let bar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &ns("main"));
+    win.setToolbar(Some(&bar));
+    win.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    win.setTitlebarAppearsTransparent(true);
+    win.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
     // topology rows need about 480 pt next to the host column (Window.swift minWidth 1180)
     win.setContentMinSize(NSSize::new(1180.0, 560.0));
     let root = Root::new(mtm);
-    let head = Flip::new(mtm);
+    let bg = Flip::new(mtm);
     let side = Flip::new(mtm);
+    side.setWantsLayer(true);
+    let toggle = Chip::new(mtm);
+    let refresh = Chip::new(mtm);
+    let spin = NSProgressIndicator::new(mtm);
+    spin.setStyle(NSProgressIndicatorStyle::Spinning);
+    spin.setControlSize(NSControlSize::Small);
+    spin.setDisplayedWhenStopped(false);
+    let toast = Flip::new(mtm);
+    toast.setWantsLayer(true);
+    toast.setAlphaValue(0.0);
+    let toast_bg = NSBox::new(mtm);
+    toast_bg.setBoxType(objc2_app_kit::NSBoxType::Custom);
+    toast_bg.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+    toast_bg.setBorderWidth(1.0);
+    let toast_text = NSTextField::labelWithString(&ns(""), mtm);
+    toast_text.setFont(Some(&font(12.0, Wt::Medium)));
+    // VoiceOver: the capsule repeats what the button already did
+    for v in [&*toast_bg as &NSView, &toast_text] {
+        v.setAccessibilityElement(false);
+        toast.addSubview(v);
+    }
     let scroll = NSScrollView::new(mtm);
     scroll.setHasVerticalScroller(true);
+    // the frame already starts under the toolbar band; no inset for it
+    scroll.setAutomaticallyAdjustsContentInsets(false);
     scroll.setAutohidesScrollers(true);
     scroll.setDrawsBackground(true);
     let doc = Flip::new(mtm);
     scroll.setDocumentView(Some(&doc));
     let foot = Flip::new(mtm);
-    root.addSubview(&head);
-    root.addSubview(&side);
-    root.addSubview(&scroll);
-    root.addSubview(&foot);
+    for v in [
+        &*bg as &NSView,
+        &scroll,
+        &foot,
+        &side,
+        &toggle,
+        &refresh,
+        &spin,
+        &toast,
+    ] {
+        root.addSubview(v);
+    }
     win.setContentView(Some(&root));
     // Tab walks the form fields of S6/S7, which are rebuilt with every render
     win.setAutorecalculatesKeyViewLoop(true);
@@ -123,8 +185,17 @@ fn create(st: &Store) -> Win {
     Win {
         win,
         root,
-        head,
+        bg,
         side,
+        toggle,
+        refresh,
+        spin,
+        toast,
+        toast_bg,
+        toast_text,
+        toast_on: Cell::new(false),
+        side_open: Cell::new(true),
+        slide: Cell::new(false),
         scroll,
         doc,
         foot,
@@ -163,6 +234,17 @@ pub fn open(page: Option<Page>) {
 
 pub fn render_if_visible() {
     render(false);
+}
+
+/// The sidebar toggle in the toolbar: the sidebar slides away (pages take the width) or back.
+pub fn toggle_sidebar() {
+    UI.with_borrow(|u| {
+        if let Some(w) = u.as_ref().and_then(|u| u.win.as_ref()) {
+            w.side_open.set(!w.side_open.get());
+            w.slide.set(true);
+        }
+    });
+    render_if_visible();
 }
 
 fn render(force: bool) {
@@ -269,25 +351,31 @@ fn layout(u: &mut Ui) {
         let b = wn.root.bounds().size;
         let (w, h) = (b.width, b.height);
         wn.size.set((w, h));
-        let head_h = 44.0;
-        clear(&wn.head);
-        frame(&wn.head, 0.0, 0.0, w, head_h);
-        window_header(&mut cx, &wn.head, w, u.refresh_note.as_deref());
+        clear(&wn.bg);
+        frame(&wn.bg, 0.0, 0.0, w, h);
+        put(&wn.bg, &cx.boxed(cx.th.canvas, 0.0), 0.0, 0.0, w, h);
         clear(&wn.side);
-        frame(&wn.side, 0.0, head_h, 201.0, h - head_h);
-        sidebar(&mut cx, &wn.side, h - head_h, u.page);
-        let dw = w - 201.0;
+        sidebar(&mut cx, &wn.side, h, u.page);
+        let open = wn.side_open.get();
+        let sw = if open { SIDE } else { 0.0 };
+        let dw = w - sw;
         // S6/S7 keep their buttons in a bar under the form (Settings footer, Setup button row)
         let foot_h = if crate::screens::has_footer(u) {
             53.0
         } else {
             0.0
         };
-        let body_h = h - head_h - foot_h;
-        frame(&wn.scroll, 201.0, head_h, dw, body_h);
+        let body_h = h - BAR - foot_h;
+        chrome(
+            &mut cx,
+            wn,
+            w,
+            h,
+            (dw, body_h, foot_h),
+            u.refresh_note.as_deref(),
+        );
         wn.scroll.setBackgroundColor(&color(cx.th.canvas));
         clear(&wn.foot);
-        frame(&wn.foot, 201.0, head_h + body_h, dw, foot_h);
         if foot_h > 0.0 {
             crate::screens::footer(&mut cx, &wn.foot, dw, u);
         }
@@ -356,44 +444,117 @@ fn layout(u: &mut Ui) {
     u.win_acts = acts;
 }
 
-/// Main-window header: the U134 Refresh button (icon, AX label, ⌘R), spinner and feedback.
-fn window_header(cx: &mut Cx, bar: &NSView, w: f64, note: Option<&str>) {
+/// Toolbar band of 1.4.5: the round sidebar toggle at the sidebar's right edge (after the traffic
+/// lights once folded) and Refresh next to it (U134: spinner and disabled while it runs, ⌘R); the
+/// "Checked hh:mm" capsule; sidebar, page and footer frames. A toggle slides them (0.25 s).
+fn chrome(
+    cx: &mut Cx,
+    wn: &Win,
+    w: f64,
+    h: f64,
+    (dw, body_h, foot_h): (f64, f64, f64),
+    note: Option<&str>,
+) {
     let th = cx.th;
-    put(bar, &cx.boxed(th.surface, 0.0), 0.0, 0.0, w, 44.0);
-    cx.hair(bar, 0.0, 43.0, w);
-    let mut x = w - 20.0;
-    if let Some(note) = note {
-        let l = cx.label(note, &font(12.0, Wt::Medium), th.text2);
-        let lw = cx.text_w(&l);
-        x -= lw;
-        put(bar, &l, x, 13.0, lw, 17.0);
-        x -= 12.0;
-    }
+    let open = wn.side_open.get();
+    let sw = w - dw;
+    let tx = if open { 155.0 } else { 88.0 };
+    let label = t(if open { "Hide Sidebar" } else { "Show Sidebar" });
+    wn.toggle
+        .setImage(symbol_tinted("sidebar.left", 15.0, Wt::Regular, th.text).as_deref());
+    wn.toggle.setAccessibilityLabel(Some(&ns(&label)));
+    wn.toggle.setToolTip(Some(&ns(&label)));
+    cx.wire(&wn.toggle, Act::Sidebar);
     let busy = cx.busy(REFRESH);
     let label = t("Refresh");
-    let b = cx.button(&label, Act::Refresh, false);
-    if let Some(img) = symbol_image("arrow.clockwise", 13.0) {
-        b.setImage(Some(&img));
-        b.setImagePosition(NSCellImagePosition::ImageLeading);
-    }
-    b.setAccessibilityLabel(Some(&ns(&label)));
-    key_equivalent(&b, "⌘R");
-    b.setEnabled(!busy);
-    let bw = cx.button_w(&b);
-    x -= bw;
-    put(bar, &b, x, 9.0, bw, 26.0);
+    let img = if busy {
+        None
+    } else {
+        symbol_tinted("arrow.clockwise", 15.0, Wt::Medium, th.text)
+    };
+    wn.refresh.setImage(img.as_deref());
+    wn.refresh.setAccessibilityLabel(Some(&ns(&label)));
+    wn.refresh.setToolTip(Some(&ns(&label)));
+    key_equivalent(&wn.refresh, "⌘R");
+    wn.refresh.setEnabled(!busy);
+    cx.wire(&wn.refresh, Act::Refresh);
     if busy {
-        cx.spinner(bar, x - 24.0, 14.0);
+        // SAFETY: startAnimation: takes an optional sender.
+        unsafe { wn.spin.startAnimation(None) };
+    } else {
+        // SAFETY: stopAnimation: takes an optional sender.
+        unsafe { wn.spin.stopAnimation(None) };
+    }
+    let r = |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    let frames: [(&NSView, NSRect); 6] = [
+        (&wn.side, r(if open { 0.0 } else { -SIDE }, 0.0, SIDE, h)),
+        (&wn.scroll, r(sw, BAR, dw, body_h)),
+        (&wn.foot, r(sw, BAR + body_h, dw, foot_h)),
+        (&wn.toggle, r(tx, 7.0, 38.0, 38.0)),
+        (&wn.refresh, r(tx + 52.0, 7.0, 38.0, 38.0)),
+        (&wn.spin, r(tx + 52.0 + 11.0, 7.0 + 11.0, 16.0, 16.0)),
+    ];
+    if wn.slide.replace(false) && !reduce_motion() {
+        wn.side.setHidden(false);
+        animate(
+            0.25,
+            "easeInEaseOut",
+            || {
+                for (v, f) in &frames {
+                    v.animator().setFrame(*f);
+                }
+            },
+            // a folded sidebar leaves the VoiceOver order once it is out of sight
+            Some(Box::new(|| {
+                UI.with_borrow(|u| {
+                    if let Some(w) = u.as_ref().and_then(|u| u.win.as_ref()) {
+                        w.side.setHidden(!w.side_open.get());
+                    }
+                })
+            })),
+        );
+    } else {
+        for (v, f) in &frames {
+            v.setFrame(*f);
+        }
+        wn.side.setHidden(!open);
+    }
+    // the capsule keeps its last text while it fades out
+    if let Some(n) = note {
+        wn.toast_text.setStringValue(&ns(n));
+        wn.toast_text.setTextColor(Some(&color(th.text)));
+        wn.toast_bg.setFillColor(&color(th.raised));
+        wn.toast_bg.setBorderColor(&color(th.line));
+        let tw = cx.text_w(&wn.toast_text);
+        let (bw, bh) = (tw + 24.0, 28.0);
+        frame(&wn.toast, ((w - bw) / 2.0).round(), BAR + 10.0, bw, bh);
+        frame(&wn.toast_bg, 0.0, 0.0, bw, bh);
+        wn.toast_bg.setCornerRadius(bh / 2.0);
+        frame(&wn.toast_text, 12.0, 6.0, tw, 16.0);
+    }
+    let on = note.is_some();
+    if wn.toast_on.replace(on) != on {
+        let a = if on { 1.0 } else { 0.0 };
+        if reduce_motion() {
+            wn.toast.setAlphaValue(a);
+        } else {
+            animate(
+                0.15,
+                "easeOut",
+                || wn.toast.animator().setAlphaValue(a),
+                None,
+            );
+        }
     }
 }
 
-/// Pages with their counts in text2, hidden on the selected row (review T6 A-5, D B-2).
+/// Pages with their counts in text2, hidden on the selected row (review T6 A-5, D B-2). 1.4.5
+/// sidebar: full height under the toolbar band, warm fill, a taupe pill with semibold text.
 fn sidebar(cx: &mut Cx, side: &NSView, h: f64, page: Page) {
     let (th, st) = (cx.th, cx.st);
-    put(side, &cx.boxed(th.surface, 0.0), 0.0, 0.0, 200.0, h);
-    put(side, &cx.boxed(th.line, 0.0), 200.0, 0.0, 1.0, h);
+    put(side, &cx.boxed(th.sidebar, 0.0), 0.0, 0.0, SIDE, h);
     let worker = st.role.as_deref() == Some("worker");
-    let mut y = 12.0;
+    let mut y = BAR;
     for p in Page::sidebar(worker) {
         let n = match p {
             Page::History if page != Page::History => st.unseen_failures(),
@@ -404,14 +565,7 @@ fn sidebar(cx: &mut Cx, side: &NSView, h: f64, page: Page) {
         };
         let sel = p == page;
         if sel {
-            put(
-                side,
-                &cx.boxed(accent_fill(cx.dark), 6.0),
-                8.0,
-                y,
-                184.0,
-                28.0,
-            );
+            put(side, &cx.boxed(th.pill, 8.0), 10.0, y, 180.0, 32.0);
         }
         let title = p.title();
         let ax = match (n, p) {
@@ -423,14 +577,14 @@ fn sidebar(cx: &mut Cx, side: &NSView, h: f64, page: Page) {
         let b = cx.button(&title, Act::Page(p), false);
         b.setBordered(false);
         b.setAlignment(NSTextAlignment::Left);
-        let fg = if sel { 0xFFFFFF } else { th.text };
+        let wt = if sel { Wt::Semibold } else { Wt::Regular };
         b.setAttributedTitle(&crate::ui::attributed(
             &title,
-            &font(14.0, Wt::Regular),
-            &color(fg),
+            &font(14.0, wt),
+            &color(th.text),
         ));
         b.setAccessibilityLabel(Some(&ns(&ax)));
-        put(side, &b, 18.0, y, 164.0, 28.0);
+        put(side, &b, 16.0, y, 168.0, 32.0);
         if n > 0 && !sel {
             let c = cx.label(
                 &n.to_string(),
@@ -439,9 +593,9 @@ fn sidebar(cx: &mut Cx, side: &NSView, h: f64, page: Page) {
             );
             c.setAlignment(NSTextAlignment::Right);
             c.setAccessibilityElement(false);
-            put(side, &c, 132.0, y + 6.0, 50.0, 16.0);
+            put(side, &c, 134.0, y + 8.0, 50.0, 16.0);
         }
-        y += 30.0;
+        y += 32.0;
     }
 }
 
@@ -451,14 +605,7 @@ fn overview(cx: &mut Cx, doc: &NSView, dw: f64, releasing: Option<&str>) -> f64 
     let (x, cw) = (24.0, dw - 48.0);
     let mut y = 24.0;
     let look = st.look_at();
-    put(
-        doc,
-        &cx.label(&t("Overview"), &font(22.0, Wt::Semibold), th.text),
-        x,
-        y + 2.0,
-        300.0,
-        28.0,
-    );
+    crate::pages::heading(cx, doc, x, y, &t("Overview"));
     let mut rx = x + cw;
     if let Some(p) = st.top() {
         rx -= fix_button(cx, doc, rx, y + 4.0, &p);

@@ -1,13 +1,18 @@
 //! Drawn parts (`Theme.swift`: drawDev, drawLink, the Switch style) and the flipped containers every
 //! screen is laid out in (top-left origin, like SwiftUI).
 use objc2::rc::Retained;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSColor, NSLineCapStyle, NSResponder, NSView};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
+use objc2_app_kit::{
+    NSBezierPath, NSButton, NSButtonType, NSCellImagePosition, NSColor, NSCompositingOperation,
+    NSControl, NSEvent, NSLineCapStyle, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
+};
 use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
 use sidekick_app::model::{Link, Up};
-use sidekick_app::theme::Tokens;
+use sidekick_app::theme::{Tokens, tokens};
 use sidekick_app::view::{Dev, Pt, Rect, link_curve, sub_cubic};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// `AccentColor` of Assets.xcassets: native selections and filled buttons carry white text on it
 /// (white on the dark token accent would be 2.28:1, Theme.swift note).
@@ -116,6 +121,30 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
             crate::window::resized();
         }
+
+        // SAFETY: same signature as NSResponder's mouseDown: (event, no result).
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, e: &NSEvent) {
+            // the page runs under the transparent toolbar band, so a double-click there reaches
+            // this view, not the titlebar: do what System Settings asks for a title bar
+            let p = self.convertPoint_fromView(e.locationInWindow(), None);
+            if e.clickCount() == 2
+                && p.y < crate::window::BAR
+                && let Some(w) = self.window()
+            {
+                let pref = objc2_foundation::NSUserDefaults::standardUserDefaults()
+                    .stringForKey(&objc2_foundation::NSString::from_str("AppleActionOnDoubleClick"))
+                    .map(|s| s.to_string());
+                match pref.as_deref() {
+                    Some("Minimize") => w.performMiniaturize(None),
+                    Some("None") => {}
+                    _ => w.performZoom(None),
+                }
+                return;
+            }
+            // SAFETY: NSView's own mouseDown:, same argument.
+            let _: () = unsafe { msg_send![super(self), mouseDown: e] };
+        }
     }
 );
 
@@ -124,6 +153,133 @@ impl Root {
         // SAFETY: NSView's `init` (zero frame) on a freshly allocated instance.
         unsafe { msg_send![Root::alloc(mtm), init] }
     }
+}
+
+define_class!(
+    /// Round 38 pt toolbar button of 1.4.5 (macOS 26 toolbar): chip and 1 px ring, a darker chip
+    /// on hover and press, the system focus ring around the circle; the image is the button's own.
+    // SAFETY: NSButton can be subclassed; every override keeps its NSView/NSResponder signature.
+    #[unsafe(super(NSButton, NSControl, NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickChip"]
+    #[ivars = Cell<bool>]
+    pub struct Chip;
+
+    impl Chip {
+        // SAFETY: same signature as NSView's drawRect: (rect, no result).
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let th = tokens(crate::ui::is_dark(self.mtm()));
+            let fill = if self.isHighlighted() {
+                th.chip_press
+            } else if self.ivars().get() && self.isEnabled() {
+                th.chip_hover
+            } else {
+                th.chip
+            };
+            let b = self.bounds();
+            let r = NSRect::new(
+                NSPoint::new(b.origin.x + 0.5, b.origin.y + 0.5),
+                NSSize::new(b.size.width - 1.0, b.size.height - 1.0),
+            );
+            let p = NSBezierPath::bezierPathWithOvalInRect(r);
+            ns_color(fill, 1.0).setFill();
+            p.fill();
+            ns_color(th.chip_ring, 1.0).setStroke();
+            p.setLineWidth(1.0);
+            p.stroke();
+            // the glyph carries its colour (ui::symbol_tinted), centred on whole points
+            if let Some(img) = self.image() {
+                let s = img.size();
+                let at = NSPoint::new(
+                    ((b.size.width - s.width) / 2.0).round(),
+                    ((b.size.height - s.height) / 2.0).round(),
+                );
+                let a = if self.isEnabled() { 1.0 } else { 0.35 };
+                // SAFETY: a zero source rect draws the whole image; no hints.
+                unsafe {
+                    img.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                        NSRect::new(at, s),
+                        NSRect::ZERO,
+                        NSCompositingOperation::SourceOver,
+                        a,
+                        true,
+                        None,
+                    )
+                };
+            }
+        }
+
+        // SAFETY: same signature as NSResponder's mouseEntered: (event, no result).
+        #[unsafe(method(mouseEntered:))]
+        fn entered(&self, _e: &NSEvent) {
+            self.ivars().set(true);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        // SAFETY: same signature as NSResponder's mouseExited: (event, no result).
+        #[unsafe(method(mouseExited:))]
+        fn exited(&self, _e: &NSEvent) {
+            self.ivars().set(false);
+            NSView::setNeedsDisplay(self, true);
+        }
+
+        // SAFETY: same signature as NSView's drawFocusRingMask (no arguments, no result).
+        #[unsafe(method(drawFocusRingMask))]
+        fn focus_mask(&self) {
+            NSBezierPath::bezierPathWithOvalInRect(self.bounds()).fill();
+        }
+
+        // SAFETY: same signature as NSView's focusRingMaskBounds (NSRect, no arguments).
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focus_bounds(&self) -> NSRect {
+            self.bounds()
+        }
+
+        // SAFETY: same signature as NSView's acceptsFirstMouse: (event, BOOL).
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn first_mouse(&self, _e: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        // SAFETY: same signature as NSView's mouseDownCanMoveWindow (BOOL, no arguments).
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn can_move(&self) -> bool {
+            false
+        }
+    }
+);
+
+impl Chip {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Chip> {
+        let this = Chip::alloc(mtm).set_ivars(Cell::new(false));
+        // SAFETY: NSView's designated initializer on a freshly allocated instance.
+        let b: Retained<Chip> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        b.setButtonType(NSButtonType::MomentaryChange);
+        b.setBordered(false);
+        b.setImagePosition(NSCellImagePosition::ImageOnly);
+        track(&b);
+        b
+    }
+}
+
+/// Enter/exit events for `v` over its visible part, active even while another app is in front
+/// (the S2 panel never activates the app).
+fn track(v: &NSView) {
+    let opts = NSTrackingAreaOptions::MouseEnteredAndExited
+        | NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect;
+    // SAFETY: the owner is the view itself, which keeps the area; no user info.
+    let a = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            opts,
+            Some(v),
+            None,
+        )
+    };
+    v.addTrackingArea(&a);
 }
 
 fn ns_color(hex: u32, a: f64) -> Retained<NSColor> {

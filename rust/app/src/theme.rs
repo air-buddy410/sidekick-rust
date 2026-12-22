@@ -14,6 +14,14 @@ pub struct Tokens {
     pub caution: u32,
     pub caution_fill: u32,
     pub fail_bg: u32,
+    /// window chrome of 1.4.5 (NavigationSplitView sidebar, macOS 26 toolbar buttons), measured
+    /// from its screenshots: sidebar, selected sidebar row, round toolbar button and its ring
+    pub sidebar: u32,
+    pub pill: u32,
+    pub chip: u32,
+    pub chip_ring: u32,
+    pub chip_hover: u32,
+    pub chip_press: u32,
 }
 
 pub const LIGHT: Tokens = Tokens {
@@ -31,6 +39,12 @@ pub const LIGHT: Tokens = Tokens {
     caution: 0x876000,
     caution_fill: 0xA27A00,
     fail_bg: 0xF8E8E3,
+    sidebar: 0xEEE9E0,
+    pill: 0xD8D3CB,
+    chip: 0xF7F3EB,
+    chip_ring: 0xCFCAC2,
+    chip_hover: 0xEDE9E1,
+    chip_press: 0xE2DED5,
 };
 
 pub const DARK: Tokens = Tokens {
@@ -48,6 +62,13 @@ pub const DARK: Tokens = Tokens {
     caution: 0xE5C453,
     caution_fill: 0xE5C453,
     fail_bg: 0x3A2121,
+    // the dark capture leaves the sidebar material transparent: one step off the canvas, as light
+    sidebar: 0x1B1D22,
+    pill: 0x2F3239,
+    chip: 0x1C1C1E,
+    chip_ring: 0x111215,
+    chip_hover: 0x26272B,
+    chip_press: 0x303136,
 };
 
 pub fn tokens(dark: bool) -> &'static Tokens {
@@ -95,5 +116,26 @@ mod tests {
             }
         }
         assert!((contrast(0xFFFFFF, 0x000000) - 21.0).abs() < 1e-9);
+    }
+
+    /// 1.4.5 chrome: a warm sidebar a step under the canvas with a taupe pill, never the teal
+    /// accent or the surface; sidebar text, counts and toolbar glyphs stay >= 4.5:1 in every state.
+    #[test]
+    fn chrome_tokens_match_145_and_pass_contrast() {
+        assert_eq!((LIGHT.sidebar, LIGHT.pill), (0xEEE9E0, 0xD8D3CB));
+        for t in [&LIGHT, &DARK] {
+            assert!(t.sidebar != t.surface && t.pill != t.accent);
+            for (fg, bg) in [
+                (t.text, t.sidebar),
+                (t.text2, t.sidebar),
+                (t.text, t.pill),
+                (t.text, t.chip),
+                (t.text, t.chip_hover),
+                (t.text, t.chip_press),
+                (t.text, t.raised),
+            ] {
+                assert!(contrast(fg, bg) >= 4.5, "{fg:06X} on {bg:06X}");
+            }
+        }
     }
 }
