@@ -11,7 +11,7 @@ mod window;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSRunningApplication,
+    NSRunningApplication,
 };
 use objc2_foundation::{NSBundle, NSLocale, NSUserDefaults, ns_string};
 use sidekick_app::demo::Demo;
@@ -36,12 +36,11 @@ fn main() {
     }
     strings::init(Catalog::load(&catalog, lang));
     let mtm = MainThreadMarker::new().expect("main thread");
+    // NSApp first: before it exists the running-app list does not show this process (no guard at all)
+    let app = NSApplication::sharedApplication(mtm);
     if another_copy_runs() {
         return;
     }
-    let app = NSApplication::sharedApplication(mtm);
-    // LSUIElement: menu bar only; the Dock tile comes with the main window
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let defaults = NSUserDefaults::standardUserDefaults();
     let flag = |k: &objc2_foundation::NSString| defaults.stringForKey(k).map(|s| s.to_string());
     // review/screenshots: `-appearance light|dark` forces the app's look without changing the system
@@ -76,12 +75,19 @@ fn main() {
         platform::request_notification_auth();
         store.read_install_result();
     }
-    ui::start(mtm, store, flag(ns_string!("open")));
+    ui::start(
+        mtm,
+        store,
+        flag(ns_string!("open")),
+        flag(ns_string!("snapshot")),
+    );
     app.run();
 }
 
 /// One instance per bundle copy: a second launch of the same executable quits at once. Another copy
-/// (the Swift app in /Applications) has another path and is left alone.
+/// (the Swift app in /Applications) has another path and is left alone. Needs NSApp first.
+// shortcut: two launches in the same instant see each other and both quit (none left, never two);
+// add a process start-time tie-break if that shows up. Check: app/tools/single-instance.sh.
 fn another_copy_runs() -> bool {
     let Some(id) = NSBundle::mainBundle().bundleIdentifier() else {
         return false;

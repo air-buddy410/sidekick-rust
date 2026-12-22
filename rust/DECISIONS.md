@@ -432,6 +432,10 @@ build or at run time; `xcrun actool` is only used for `Assets.car`.
   is a window) and the `-demo` / `-open` / `-snapshot` review flags (`-appearance light|dark` is kept).
 - **One instance per bundle copy**: a second launch of the same executable quits at once. The Swift app in
   `/Applications` has the same bundle id but another path, so both run side by side while the port goes on.
+  The check runs after `NSApplication::sharedApplication`: before NSApp exists the running-app list does not
+  hold this process yet and the guard never fired (two PIDs, SATURN 2026-12-22). Two launches in the same
+  instant both quit (each sees the other): none left is safer than two pollers. `app/tools/single-instance.sh`
+  checks it on a built bundle (LaunchServices registration is not reachable from a unit test).
 - **Crates**: `objc2`, `objc2-foundation`, `objc2-app-kit`, `objc2-core-foundation`, `objc2-core-graphics` with
   `default-features = false` and only the classes used (the defaults pull in every framework crate);
   `dispatch2` (objc2's GCD crate) for the main-queue hop from the poll thread; `serde` (derive) for the status
@@ -654,3 +658,60 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   `task-<n>.log` names are read (`<n>` = canonical decimal index, no leading zeros or sign). The worker
   board copy (`BOARD_ALLOW_JQ`) also keeps `lastAt`, `tool`, `summary` (still no `open`), per contract §2c.
 
+
+## App UI parity with 1.4.5: Dock, chrome, motion, `-snapshot` (2026-12-22)
+
+- **Dock tile and reopen (A, U131)**: an `NSApplicationDelegate` (`ui.rs` `AppDelegate`) does what Swift's
+  `AppDelegate` does: `applicationDidFinishLaunching:` asks for `.regular` (Info.plist keeps `LSUIElement`, so
+  a launch still pops no window by itself) and `applicationShouldHandleReopen:hasVisibleWindows:` opens the main
+  window when none is on screen, closed or minimized (`window::open` deminiaturizes), then activates. The window
+  keeps the page it was on (Swift opened a fresh window on Overview). The app stays `.regular` after the window
+  closes, as 1.4.5. `another_copy_runs`, `-open` and `-demo` are unchanged.
+- **`-snapshot <file.png>` (D)**: with `-demo`, as Swift `App.swift`: 3 s after launch the app draws the
+  surface `-open` names into a PNG through `cacheDisplayInRect:` and quits: the main window with its frame
+  (titlebar, traffic lights), S2 for `-open menu`, the S20 sheet for `-open update`, the About panel for
+  `-open about`. No Screen Recording permission. The app leaves with `exit(0)`, not `terminate:`, which
+  never returns while the S20 sheet is attached. Nothing to draw (no `-open`) exits 1 with a message. Swift's
+  `-snapHeight`/`-snapWidth` (borderless tall window) and `-open phone` are not ported.
+- **Window chrome (B)**: measured on the 1.4.5 window capture (`docs/screenshots/overview.png`, 1x).
+  `FullSizeContentView`, an empty unified `NSToolbar` (the 52 pt band the traffic lights sit in),
+  `titleVisibility = Hidden`, a transparent titlebar without separator; `setTitle` still names the page for
+  Mission Control and VoiceOver. The D3 in-window header (hairline + boxed "Refresh" button) is gone. The
+  sidebar is 200 pt wide from y = 0 to the bottom, fill `#EEE9E0`; the selected row is a `#D8D3CB` pill
+  (x 10–190, 32 pt tall, radius 8) with the title in `text` semibold, never the teal accent with white text;
+  counts stay text2 and hidden on the selected row. Dark: the 1.4.5 `-snapshot` capture draws the sidebar
+  material black (cacheDisplay does not render materials), so the dark sidebar/pill are one step off the dark
+  canvas (`#1B1D22` / `#2F3239`); tokens in `theme.rs`, contrast unit-tested. Page headings: 22 pt semibold,
+  first glyph on the panels' left edge (x 25 from the sidebar).
+- **Toolbar buttons (B, U132/U134)**: two round 38 pt buttons (`canvas::Chip`: chip `#F7F3EB`, 1 px ring
+  `#CFCAC2`, darker chip on hover and press, focus ring drawn round, `acceptsFirstMouse`), measured centres
+  x 174 / 226, y 26: the sidebar toggle (`sidebar.left`, AX "Hide Sidebar" / "Show Sidebar", two new
+  catalog keys, id "Sembunyikan/Tampilkan Bar Samping": an icon-only button needs a name) and Refresh
+  (`arrow.clockwise`, ⌘R; while it runs the glyph is replaced by a small spinner and the button is disabled).
+  The toggle folds the sidebar to 0 and back; the page takes the width and the buttons move to x 88, after
+  the traffic lights. The slide is 0.25 s ease-in-out (NavigationSplitView's own); a folded sidebar is hidden
+  from VoiceOver. "Checked hh:mm" is a capsule 10 pt under the band, centred on the window (12 pt medium,
+  `raised` fill, `line` border, padding 12×6), faded in/out over 0.15 s and kept 2.5 s, as Window.swift.
+- **Double-click on the band**: the content view runs under the transparent toolbar, so a double-click there
+  reaches the app, not the titlebar. `Root` answers it as macOS does for a title bar
+  (`AppleActionOnDoubleClick`: zoom by default, Minimize, None). Dragging the band still moves the window.
+- **Motion (C)**: AppKit groups (`NSAnimationContext`, CAMediaTimingFunction by name, no QuartzCore crate).
+  Topology (S2 and Overview): when `topology_key` (each line's worker, state and path) changes, the old
+  drawing fades out over the new one in 200 ms ease-in-out (App.swift `.id(key).transition(.opacity)`); new
+  numbers alone redraw in place. Board: SwiftUI moves each card and machine cell over 200 ms (Board.swift
+  `order`, Machines.swift cells). The Rust pages are rebuilt by hand on every render with no view identity per
+  card, so a per-card move is not practical; when `board_key` (card order + each cell's state and job count)
+  changes, a picture of the visible board fades out over the new layout in 200 ms instead. A render in
+  the middle of a fade (the busy flag clearing) keeps the fading picture on top. Everything is skipped when
+  `accessibilityDisplayShouldReduceMotion` is on (fade, slide and toast swap at once).
+- **Hover (C)**: S2 menu rows take the accent fill with `onAccent` text and shortcut on hover, as on keyboard
+  focus (App.swift `MenuRow`); a running Refresh row is disabled and does not light. Board cards that open
+  something fill `raised` on hover (Board.swift `CardBox`); the others keep `surface`. Toolbar buttons: darker
+  chip. `canvas::Hover` uses an `NSTrackingArea` (active always, the S2 panel never activates the app) and
+  checks the pointer when a rebuilt view lands under it. Sidebar rows have no hover, as the 1.4.5 List.
+- **Page sweep (E)**: Settings is a grouped Form in 1.4.5: no page heading, the form centred at 704 pt,
+  sections filled `#EAE8E1` (radius 12, no border), hairlines and labels 10 pt in, text fields plain and
+  right-aligned, a stepper's value right after its title (`LabeledContent` in the Stepper label). Setup
+  uses the same sections. S2 compact Shared SSD value ends at the right edge (App.swift `row` Spacer);
+  Tools' missing-tool hairlines are 12 pt in (`Hair`). Overview, Board, Quota, Workers, History, About,
+  the S20 sheet and S2 matched the 1.4.5 captures apart from the chrome above and were left as they are.

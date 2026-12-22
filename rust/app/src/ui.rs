@@ -9,18 +9,18 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAboutPanelOptionCredits, NSAccessibility, NSApplication, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
-    NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
-    NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView,
-    NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
-    NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
-    NSSecureTextField, NSStatusBar, NSStatusItem, NSStepper, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAboutPanelOptionCredits, NSAccessibility, NSAnimatablePropertyContainer, NSAnimationContext,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBox,
+    NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControl, NSControlSize,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeight, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
+    NSImageSymbolConfiguration, NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu,
+    NSMenuItem, NSMutableParagraphStyle, NSPanel, NSParagraphStyleAttributeName, NSPasteboard,
+    NSPasteboardTypeString, NSPopUpButton, NSPopUpMenuWindowLevel, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSResponder, NSSecureTextField, NSStatusBar, NSStatusItem, NSStepper,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTitlePosition, NSVariableStatusItemLength,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSObject, NSPoint,
@@ -122,6 +122,40 @@ define_class!(
 );
 
 define_class!(
+    /// U131 (Swift `AppDelegate`): the Dock tile from launch, and a Dock click that reaches the window.
+    // SAFETY: NSObject has no subclassing requirements.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickAppDelegate"]
+    pub struct AppDelegate;
+
+    // SAFETY: NSObject's protocol is implemented by the NSObject superclass.
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    // SAFETY: both methods keep NSApplicationDelegate's signatures; the others are optional.
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        // The bundle stays an agent (Info.plist LSUIElement), so a launch never pops a window by
+        // itself; the Dock tile is asked for at run time, so menu bar and Dock both show it.
+        // SAFETY: same signature as the delegate method (notification, no result).
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _note: &NSObject) {
+            NSApplication::sharedApplication(self.mtm())
+                .setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
+
+        // A Dock click with no window on screen (closed or minimized) brings the main window back.
+        // SAFETY: same signature as the delegate method (application, BOOL; BOOL result).
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, visible: bool) -> bool {
+            if !visible {
+                window::open(None);
+            }
+            true
+        }
+    }
+);
+
+define_class!(
     /// Borderless panel that takes keys (arrows, Return, Escape) and closes when it loses them (a
     /// click outside, another app).
     // SAFETY: NSPanel can be subclassed; the overrides below keep NSWindow's signatures.
@@ -179,6 +213,8 @@ pub enum Act {
     Settings,
     Quit,
     Page(Page),
+    /// the round toolbar button left of Refresh: fold the sidebar away or back
+    Sidebar,
     Select(String),
     Copy(String),
     OpenLog(String),
@@ -231,6 +267,8 @@ pub struct Ui {
     pub item: Retained<NSStatusItem>,
     pub panel: Retained<Panel>,
     pub target: Retained<Target>,
+    /// NSApplication holds its delegate weakly
+    _delegate: Retained<AppDelegate>,
     pub win: Option<window::Win>,
     /// what the views draw: a copy of the shared Store from the last refresh or action
     pub store: Store,
@@ -260,6 +298,14 @@ pub struct Ui {
     /// text fields of the last render with the text they had then; reused so the one being typed
     /// in keeps its editor
     pub fields: RefCell<Fields>,
+    /// `-open <page>` held until the first refresh lands (`release_open`)
+    pending_open: Option<Page>,
+}
+
+/// The window takes its height once, when created (1.4.5), so `-open <page>` waits until the first
+/// status or CLI error arrives; hands the page back once, then nothing.
+fn release_open(pending: &mut Option<Page>, checking: bool) -> Option<Page> {
+    if checking { None } else { pending.take() }
 }
 
 impl Ui {
@@ -312,7 +358,7 @@ fn poll_due(
     }
 }
 
-pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
+pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>, snapshot: Option<String>) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
     let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
@@ -324,10 +370,14 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         }
     }
     main_menu(mtm, &target);
+    // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
+    let delegate: Retained<AppDelegate> = unsafe { msg_send![AppDelegate::alloc(mtm), init] };
+    NSApplication::sharedApplication(mtm).setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let (poke, rx) = mpsc::channel::<()>();
     // readInstallResult found a result: S20 shows it once (Update.swift)
     let update_sheet = store.show_update;
-    let no_setup = store.demo.is_some() || store.paths.config().exists();
+    let demo = store.demo.is_some();
+    let no_setup = demo || store.paths.config().exists();
     let copy = store.clone();
     let shared = SharedStore::with_publisher(
         store,
@@ -340,6 +390,7 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         item,
         panel: new_panel(mtm),
         target,
+        _delegate: delegate,
         win: None,
         store: copy,
         shared,
@@ -360,6 +411,7 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         update_sheet,
         forms: Forms::default(),
         fields: RefCell::new(BTreeMap::new()),
+        pending_open: None,
     }));
     UI.with_borrow(|u| u.as_ref().map(update_item));
     // Store.refresh on pollSeconds; while `sidekick update` runs, poll_install reads the stage
@@ -419,6 +471,24 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
             }
         }
     });
+    // review without Screen Recording: `-demo <scene> -snapshot <file.png>` draws the surface `-open`
+    // names itself after 3 s (cacheDisplay, window frame included), then quits (Swift App.swift)
+    if let (true, Some(path)) = (demo, snapshot) {
+        let what = open.clone();
+        let when = DispatchTime::try_from(Duration::from_secs(3)).expect("3 s");
+        let _ = DispatchQueue::main().after(when, move || {
+            if !self::snapshot(what.as_deref(), &path) {
+                eprintln!(
+                    "sidekick: no {} to snapshot",
+                    what.as_deref().unwrap_or("window")
+                );
+                std::process::exit(1);
+            }
+            // terminate: waits forever while the S20 sheet is attached; a demo holds nothing to
+            // clean up (no CLI, no caffeinate) and the PNG is already written
+            std::process::exit(0);
+        });
+    }
     // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu|update` opens that surface at launch
     DispatchQueue::main().exec_async(move || match open.as_deref() {
         None if update_sheet => window::open(None),
@@ -428,13 +498,62 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         Some("menu") => panel::toggle(),
         Some("about") => about(self::mtm()),
         Some("update") => perform(Surface::Window, Act::Update),
-        Some(p) => window::open(Some(Page::parse(p).unwrap_or(Page::Overview))),
+        Some(p) => {
+            let page = Page::parse(p).unwrap_or(Page::Overview);
+            let now = UI.with_borrow_mut(|u| {
+                let u = u.as_mut()?;
+                u.pending_open = Some(page);
+                release_open(&mut u.pending_open, u.store.checking())
+            });
+            if let Some(p) = now {
+                window::open(Some(p));
+            }
+        }
     });
 }
 
+/// `-snapshot`: S2 for `menu`, the S20 sheet for `update`, the About panel for `about`, else the
+/// main window with its frame. False = nothing on screen to draw or the file was not written.
+fn snapshot(open: Option<&str>, path: &str) -> bool {
+    let mtm = mtm();
+    let view = match open {
+        Some("about") => NSApplication::sharedApplication(mtm)
+            .windows()
+            .iter()
+            .find(|w| w.isVisible() && w.isKindOfClass(<NSPanel as objc2::ClassType>::class()))
+            .and_then(|w| w.contentView())
+            // SAFETY: the content view's superview is the window's frame view, read on the main thread.
+            .and_then(|c| unsafe { c.superview() }),
+        _ => UI.with_borrow(|u| {
+            let u = u.as_ref()?;
+            match open {
+                Some("menu") => u.panel.contentView(),
+                Some("update") => u.win.as_ref()?.sheet.contentView(),
+                // SAFETY: as above, the frame view (titlebar included).
+                _ => unsafe { u.win.as_ref()?.win.contentView()?.superview() },
+            }
+        }),
+    };
+    let Some(v) = view else { return false };
+    v.layoutSubtreeIfNeeded();
+    let b = v.bounds();
+    let Some(rep) = v.bitmapImageRepForCachingDisplayInRect(b) else {
+        return false;
+    };
+    v.cacheDisplayInRect_toBitmapImageRep(b, &rep);
+    // SAFETY: an empty property dictionary is valid for PNG.
+    let png = unsafe {
+        rep.representationUsingType_properties(
+            objc2_app_kit::NSBitmapImageFileType::PNG,
+            &NSDictionary::new(),
+        )
+    };
+    png.is_some_and(|d| d.writeToFile_atomically(&ns(path), true))
+}
+
 fn show(mut copy: Store) {
-    UI.with_borrow_mut(|u| {
-        let Some(u) = u else { return };
+    let open = UI.with_borrow_mut(|u| {
+        let u = u.as_mut()?;
         // History marks failures seen on the UI copy at once; a copy taken before must not undo it
         copy.seen_failures_at = copy.seen_failures_at.max(u.store.seen_failures_at);
         u.store = copy;
@@ -448,8 +567,12 @@ fn show(mut copy: Store) {
             screens::settings_follow(u);
         }
         update_item(u);
+        release_open(&mut u.pending_open, u.store.checking())
     });
     render_all();
+    if let Some(p) = open {
+        window::open(Some(p));
+    }
 }
 
 pub fn render_all() {
@@ -811,6 +934,7 @@ pub fn perform(s: Surface, a: Act) {
         Act::Settings => window::open(Some(Page::Settings)),
         Act::Quit => NSApplication::sharedApplication(mtm).terminate(None),
         Act::Page(p) => window::open(Some(p)),
+        Act::Sidebar => window::toggle_sidebar(),
         Act::Select(id) => {
             with_ui(|u| u.sel = Some(id));
             window::render_if_visible();
@@ -938,13 +1062,6 @@ fn main_menu(mtm: MainThreadMarker, target: &Target) {
     app_item.setSubmenu(Some(&m));
     top.addItem(&app_item);
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&top));
-}
-
-/// The main window brings the Dock tile (U131: 1.4.5 asks for `.regular`).
-pub fn regular(mtm: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    app.activate();
 }
 
 fn new_panel(mtm: MainThreadMarker) -> Retained<Panel> {
@@ -1439,10 +1556,118 @@ impl<'a> Cx<'a> {
 
 /// SF Symbol image at `size`, shared by labels and the window Refresh button.
 pub fn symbol_image(name: &str, size: f64) -> Option<Retained<NSImage>> {
+    symbol_w(name, size, Wt::Semibold)
+}
+
+/// SF Symbol drawn in `c` itself (not a template), for views that draw their image by hand.
+pub fn symbol_tinted(name: &str, size: f64, w: Wt, c: u32) -> Option<Retained<NSImage>> {
     let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)?;
-    let cfg =
-        NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(Wt::Semibold));
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(w))
+        .configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithPaletteColors(
+                &NSArray::from_retained_slice(&[color(c)]),
+            ),
+        );
+    img.imageWithSymbolConfiguration(&cfg)
+}
+
+fn symbol_w(name: &str, size: f64, w: Wt) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None)?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight(w));
     Some(img.imageWithSymbolConfiguration(&cfg).unwrap_or(img))
+}
+
+/// The system's Reduce motion setting: no fades, no sliding sidebar.
+pub fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+/// One AppKit animation group, `secs` long, paced by the named CAMediaTimingFunction
+/// ("easeInEaseOut", "easeOut" as SwiftUI's curves); `changes` sets values through `animator()`.
+pub fn animate(secs: f64, pacing: &str, changes: impl Fn(), done: Option<Box<dyn Fn()>>) {
+    // QuartzCore is loaded with AppKit; the class is looked up so no extra crate is needed
+    let timing: Option<Retained<AnyObject>> =
+        objc2::runtime::AnyClass::get(c"CAMediaTimingFunction")
+            // SAFETY: +functionWithName: takes one of the kCAMediaTimingFunction NSString names.
+            .map(|c| unsafe { msg_send![c, functionWithName: &*ns(pacing)] });
+    let group = block2::RcBlock::new(move |ctx: std::ptr::NonNull<NSAnimationContext>| {
+        // SAFETY: AppKit passes the current context, valid for the block's run.
+        let ctx = unsafe { ctx.as_ref() };
+        ctx.setDuration(secs);
+        if let Some(t) = &timing {
+            // SAFETY: setTimingFunction: takes a CAMediaTimingFunction, which `t` is.
+            let _: () = unsafe { msg_send![ctx, setTimingFunction: &**t] };
+        }
+        changes();
+    });
+    let done = done.map(block2::RcBlock::new);
+    NSAnimationContext::runAnimationGroup_completionHandler(&group, done.as_deref());
+}
+
+/// First half of a 200 ms crossfade (Swift `.animation(.easeInOut(duration: 0.2), value:)`): the
+/// visible pixels of `v` before its views are rebuilt; `fade_out` lays them over the new ones.
+pub fn capture(v: &NSView) -> Option<(Retained<NSImageView>, NSRect)> {
+    let r = v.visibleRect();
+    if reduce_motion() || r.size.width < 1.0 || r.size.height < 1.0 {
+        return None;
+    }
+    let rep = v.bitmapImageRepForCachingDisplayInRect(r)?;
+    v.cacheDisplayInRect_toBitmapImageRep(r, &rep);
+    let img = NSImage::initWithSize(<NSImage as objc2::AllocAnyThread>::alloc(), r.size);
+    img.addRepresentation(&rep);
+    let iv = NSImageView::imageViewWithImage(&img, mtm());
+    iv.setImageScaling(objc2_app_kit::NSImageScaling::ScaleAxesIndependently);
+    iv.setAccessibilityElement(false);
+    Some((iv, r))
+}
+
+pub fn fade_out(parent: &NSView, old: Option<(Retained<NSImageView>, NSRect)>) {
+    let Some((iv, r)) = old else { return };
+    iv.setFrame(r);
+    fade_view(parent, Retained::into_super(Retained::into_super(iv)));
+}
+
+thread_local! {
+    /// pictures of the state before a change, fading out over the new one
+    static FADING: RefCell<Vec<Retained<NSView>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lays `old` over `parent` and fades it out in 200 ms (easeInOut). A render in between (the busy
+/// flag clearing 1 ms later) keeps it: `is_fading` spares it, `keep_fading` puts it back on top.
+pub fn fade_view(parent: &NSView, old: Retained<NSView>) {
+    old.setAlphaValue(1.0);
+    parent.addSubview(&old);
+    FADING.with_borrow_mut(|f| f.push(old.clone()));
+    let gone = old.clone();
+    animate(
+        0.2,
+        "easeInEaseOut",
+        move || old.animator().setAlphaValue(0.0),
+        Some(Box::new(move || {
+            gone.removeFromSuperview();
+            FADING.with_borrow_mut(|f| f.retain(|v| !std::ptr::eq(&**v, &*gone)));
+        })),
+    );
+}
+
+pub fn is_fading(v: &NSView) -> bool {
+    FADING.with_borrow(|f| f.iter().any(|x| std::ptr::eq(&**x, v)))
+}
+
+/// After a render rebuilt `parent` (or replaced `from` with it): fading pictures go back on top.
+pub fn keep_fading(parent: &NSView, from: Option<&NSView>) {
+    FADING.with_borrow(|f| {
+        for v in f {
+            // SAFETY: superview of a view of this window, read on the main thread.
+            let sup = unsafe { v.superview() };
+            let mine = sup.as_deref().is_some_and(|s| {
+                std::ptr::eq(s, parent) || from.is_some_and(|o| std::ptr::eq(s, o))
+            });
+            if mine {
+                parent.addSubview(v);
+            }
+        }
+    });
 }
 
 /// Command key of a menu row ("⌘O" → "o").
@@ -1456,6 +1681,30 @@ pub fn key_equivalent(b: &NSButton, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selector typo would leave the Dock tile dead without any error (U131).
+    #[test]
+    fn app_delegate_answers_launch_and_dock_reopen() {
+        use objc2::{ClassType, ProtocolType};
+        let c = AppDelegate::class();
+        assert!(c.responds_to(sel!(applicationShouldHandleReopen:hasVisibleWindows:)));
+        assert!(c.responds_to(sel!(applicationDidFinishLaunching:)));
+        let p = <dyn NSApplicationDelegate>::protocol().expect("NSApplicationDelegate");
+        assert!(c.conforms_to(p));
+    }
+
+    #[test]
+    fn open_waits_for_first_refresh_and_fires_once() {
+        let mut p = Some(Page::Board);
+        // status not there yet: held
+        assert_eq!(release_open(&mut p, true), None);
+        assert_eq!(p, Some(Page::Board));
+        // status or a CLI error arrived: released once
+        assert_eq!(release_open(&mut p, false), Some(Page::Board));
+        assert_eq!(release_open(&mut p, false), None);
+        // nothing asked: nothing opens
+        assert_eq!(release_open(&mut None, false), None);
+    }
 
     #[test]
     fn poll_due_runs_refresh_and_stage_independently_while_installing() {

@@ -3210,6 +3210,37 @@ esac
         let _ = fs::remove_dir_all(&dhome);
     }
 
+    /// The crossfades fire on a line that changes state or path, a moved card or a machine cell
+    /// that changes; a refresh with only new numbers must not flash the page.
+    #[test]
+    fn motion_keys_follow_lines_cards_and_cells_not_numbers() {
+        use crate::view::{board_key, topology_key};
+        let (dhome, dp) = setup("motion");
+        let mut d = Store::with_demo(dp, "v13");
+        d.refresh();
+        let k = topology_key(&d);
+        let s = d.status.as_mut().unwrap();
+        s.workers[0].cpu_pct = Some(1.0);
+        s.workers[0].latency_ms = Some(99.0);
+        assert_eq!(topology_key(&d), k);
+        let name = d.status.as_ref().unwrap().workers[0].name.clone();
+        d.act(&["switch", &name, "off"]);
+        assert_ne!(topology_key(&d), k);
+
+        d.load_board(true, false);
+        let b = d.board.as_mut().unwrap();
+        let k = board_key(b);
+        b.machines
+            .iter_mut()
+            .flatten()
+            .for_each(|m| m.cpu_pct = Some(50.0));
+        assert_eq!(board_key(b), k);
+        let i = b.cards.iter().position(|c| c.state == "decide").unwrap();
+        b.cards[i].state = "done".into();
+        assert_ne!(board_key(b), k);
+        let _ = fs::remove_dir_all(&dhome);
+    }
+
     #[test]
     fn save_doctor_ssh_tools_and_board_action() {
         let (base, p) = setup("ops");

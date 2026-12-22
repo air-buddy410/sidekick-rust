@@ -1,7 +1,7 @@
 //! D4a pages of the main window: S8 Board (Board.swift), S15 Quota (Quota.swift), S16 Workers
 //! (Workers.swift), and the board's answer and close dialogs. Same layout style as window.rs:
 //! flipped views, frames computed top-down, every control wired through `Cx`.
-use crate::canvas::{self, Canvas, Flip, Shape};
+use crate::canvas::{self, Canvas, Flip, HoverStyle, Shape};
 use crate::panel::release_confirm;
 use crate::ui::{
     Act, Cx, Wt, attributed, bg, color, digits, digits_w, font, frame, mono, mtm, ns, put, runs,
@@ -39,12 +39,13 @@ pub const WATCH: &str = "watch install";
 
 // ---- shared pieces ----
 
-/// Page heading, 22 pt (DBD §5).
+/// Page heading, 22 pt (DBD §5); the label's 2 pt text inset is taken back so the first glyph sits
+/// on the panels' left edge, as SwiftUI's Text does.
 pub fn heading(cx: &Cx, doc: &NSView, x: f64, y: f64, title: &str) {
     put(
         doc,
         &cx.label(title, &font(22.0, Wt::Semibold), cx.th.text),
-        x,
+        x - 2.0,
         y + 2.0,
         400.0,
         28.0,
@@ -1196,14 +1197,20 @@ fn card(
     ro: bool,
 ) -> f64 {
     let (th, st) = (cx.th, cx.st);
-    let bg = cx.boxed(th.surface, 8.0);
-    bg.setBorderWidth(1.0);
-    bg.setBorderColor(&color(th.line));
+    let open = c.open.is_some() && !ro;
+    // CardBox (Board.swift): surface, 1 px line, radius 8; hover fills `raised` only when the card
+    // opens something
+    let style = HoverStyle {
+        radius: 8.0,
+        off: Some(th.surface),
+        on: if open { th.raised } else { th.surface },
+        border: Some(th.line),
+    };
+    let bg = canvas::Hover::new(cx.mtm, style, false);
     doc.addSubview(&bg);
     let (when, tone) = card_when(c, b.ts);
     let (ix, iw) = (x + 12.0, w - 24.0);
     let mut cy = y + 12.0;
-    let open = c.open.is_some() && !ro;
     let pad = if open { 18.0 } else { 0.0 };
     let ag = cx.label(
         c.agent.as_deref().unwrap_or(""),
