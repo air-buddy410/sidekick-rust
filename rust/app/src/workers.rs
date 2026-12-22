@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(stage_text("sha256 matches"), "Download is intact.");
         assert_eq!(stage_text("bundle checked"), "App checked.");
         assert_eq!(stage_text("x y"), "x y");
-        assert_eq!(app_version(), "1.4.5");
+        assert_eq!(app_version(), env!("CARGO_PKG_VERSION"));
         assert_eq!(cli_version(b"sidekick 1.4.5\n").as_deref(), Some("1.4.5"));
         assert_eq!(cli_version(b"sidekick \n"), None);
         assert_eq!(cli_version(b"usage: sidekick ..."), None);

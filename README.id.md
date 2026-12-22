@@ -53,13 +53,23 @@ Kabel Thunderbolt terukur 18,9 Gbit/s dengan iperf3 dan ping 0,4 ms. Lewat Tails
 
 ## Status
 
-Versi 1.4.5. CLI dan app sudah dipakai setiap hari pada pasangan dua Mac. App, CLI, dan kedua halaman web adalah
+Versi 1.4.6. CLI dan app sudah dipakai setiap hari pada pasangan dua Mac. App, CLI, dan kedua halaman web adalah
 satu build Rust native untuk macOS 14 atau lebih baru: Sidekick.app membawa semuanya dan tidak butuh Swift atau Ruby
 saat jalan. Ia membaca `config.json`, berkas state, dan riwayat yang sama dengan Sidekick 1.4.5, jadi pengaturan dan
 worker yang ada langsung terbawa. App punya menu bar, ringkasan, riwayat, alat, papan, kuota, kesehatan worker,
 pengaturan, penyiapan pertama, buka saat login, dan panel Tentang (versi, build, kredit; di panel menu bar). Unduh
 dari [Releases](https://github.com/air-buddy410/sidekick-rust/releases/latest) (zip atau dmg, Apple silicon) atau
 bangun dari sumber seperti di bawah.
+
+Baru di 1.4.6:
+
+- Sub-agen dari `delegate_task` Hermes tampil di papan untuk tiap bot (berjalan, selesai, gagal, macet),
+  dibaca dari transkrip langsung, di samping kartu Kanban dan chat.
+- App tampil dan bergerak seperti 1.4.5: bar jendela tanpa judul, sidebar 200 pt dengan warnanya sendiri,
+  tombol toolbar bulat (toggle sidebar, Segarkan), hover, crossfade 200 ms, dan kapsul "Dicek HH:MM".
+- Ikon Dock ada sejak app mulai dan klik ikon itu membuka lagi jendela utama; peluncuran kedua salinan yang
+  sama langsung keluar.
+- `-snapshot <file.png>` menggambar jendela, panel menu bar, sheet pembaruan, atau Tentang ke PNG (review).
 
 Baru di 1.4 (daftar lengkap: [CHANGELOG.md](CHANGELOG.md)):
 
@@ -168,7 +178,7 @@ Unduhan ini tidak dinotarisasi, jadi baca [Membuka app yang tidak dinotarisasi](
 Dari terminal, satu bundel berisi app, CLI, dan server web:
 
 ```sh
-V=1.4.5
+V=1.4.6
 curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
 curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
 (cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)
@@ -195,7 +205,7 @@ jalankan `sidekick update back`. Di repositori ini `sidekick update` dan pemerik
 ```sh
 git clone https://github.com/air-buddy410/sidekick-rust.git ~/sidekick-rust
 cd ~/sidekick-rust/rust
-cargo build --release                      # CLI: target/release/sidekick (versi 1.4.5)
+cargo build --release                      # CLI: target/release/sidekick (versi 1.4.6)
 cargo test && cargo test -p sidekick-app   # tes unit CLI dan app
 app/build.sh                               # membangun app/build/Sidekick.app dan menjalankan uji-dirinya
 cp -R app/build/Sidekick.app /Applications/

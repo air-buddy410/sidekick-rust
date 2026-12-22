@@ -53,13 +53,24 @@ The Thunderbolt link measured 18.9 Gbit/s with iperf3 and 0.4 ms ping. Over Tail
 
 ## Status
 
-Version 1.4.5. The CLI and the app are in daily use on a two-Mac setup. The app, the CLI and both web pages are one
+Version 1.4.6. The CLI and the app are in daily use on a two-Mac setup. The app, the CLI and both web pages are one
 native Rust build for macOS 14 or later: Sidekick.app carries everything and needs no Swift or Ruby at runtime. It
 reads the same `config.json`, state files and history as Sidekick 1.4.5, so existing settings and workers carry
 over. The app has the menu bar, overview, history, tools, board, quota, worker health, settings, first-run setup,
 open at login and an About panel (version, build, credits; in the menu bar panel). Download it from
 [Releases](https://github.com/air-buddy410/sidekick-rust/releases/latest) (zip or dmg, Apple silicon) or build it
 from source as shown below.
+
+New in 1.4.6:
+
+- Sub-agents from Hermes `delegate_task` show on the board for every bot (running, done, failed, stuck),
+  read from the live transcript, next to the Kanban and chat cards.
+- The app looks and moves like 1.4.5: title-less unified window bar, the 200 pt sidebar in its own colour,
+  round toolbar buttons (sidebar toggle, Refresh), hover states, 200 ms crossfades and the "Checked hh:mm"
+  capsule.
+- The Dock tile is there from launch and a click on it reopens the main window; a second launch of the same
+  copy quits.
+- `-snapshot <file.png>` draws the window, menu bar panel, update sheet or About to a PNG (review).
 
 New in 1.4 (full list: [CHANGELOG.md](CHANGELOG.md)):
 
@@ -165,7 +176,7 @@ The download is not notarized, so see [Opening an app that is not notarized](#op
 From the terminal, one bundle with the app, CLI and web server:
 
 ```sh
-V=1.4.5
+V=1.4.6
 curl -fsSL -o /tmp/Sidekick-$V.zip https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/Sidekick-$V.zip
 curl -fsSL -o /tmp/SHA256SUMS https://github.com/air-buddy410/sidekick-rust/releases/download/v$V/SHA256SUMS
 (cd /tmp && grep " Sidekick-$V.zip$" SHA256SUMS | shasum -a 256 -c -)
@@ -192,7 +203,7 @@ replaced: `git pull`.
 ```sh
 git clone https://github.com/air-buddy410/sidekick-rust.git ~/sidekick-rust
 cd ~/sidekick-rust/rust
-cargo build --release                      # CLI: target/release/sidekick (version 1.4.5)
+cargo build --release                      # CLI: target/release/sidekick (version 1.4.6)
 cargo test && cargo test -p sidekick-app   # CLI and app unit tests
 app/build.sh                               # builds app/build/Sidekick.app and runs its self-test
 cp -R app/build/Sidekick.app /Applications/

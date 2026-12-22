@@ -74,7 +74,7 @@ fn update_check_without_app_falls_back_to_compat_145() {
     assert_eq!(j["current"], "1.4.5");
     assert_eq!(j["latest"], "1.4.5");
     assert_eq!(j["available"], false);
-    assert_eq!(j["cli"], "1.4.5");
+    assert_eq!(j["cli"], env!("CARGO_PKG_VERSION"));
 
     h.api("1.4.6");
     let o = h.sk(&["update", "--check", "--json"]).output().unwrap();
