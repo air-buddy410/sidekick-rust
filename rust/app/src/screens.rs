@@ -77,8 +77,10 @@ fn ssh_key(alias: &str) -> String {
     format!("ssh {alias}")
 }
 
-const PAD: f64 = 14.0;
+const PAD: f64 = 10.0;
 const ROW: f64 = 40.0;
+/// Width a grouped Form keeps on a wide window (measured on the 1.4.5 Settings capture).
+const FORM_W: f64 = 704.0;
 
 // ---- grouped-form pieces (`Form { Section }` with `.formStyle(.grouped)`) ----
 
@@ -101,6 +103,9 @@ impl<'v> Sec<'v> {
             put(doc, &l, x + 4.0, y, w - 8.0, 17.0);
             y += 25.0;
         }
+        // a grouped Form section (1.4.5): its own fill, no border, radius 12
+        let bg = cx.boxed(cx.th.group, 12.0);
+        doc.addSubview(&bg);
         Sec {
             doc,
             x,
@@ -108,7 +113,7 @@ impl<'v> Sec<'v> {
             top: y,
             y,
             n: 0,
-            bg: cx.panel_bg(doc),
+            bg,
         }
     }
 
@@ -247,8 +252,12 @@ fn row_field(
     let fld = cx.field(key, prompt, title, &f, false, |typed| {
         resync(draft, key.1, typed)
     });
+    // a TextField in a grouped Form (1.4.5): plain text ending at the right edge, no box
+    fld.setBordered(false);
+    fld.setDrawsBackground(false);
+    fld.setAlignment(NSTextAlignment::Right);
     let fx = s.x + PAD + lw;
-    put(s.doc, &fld, fx, y + 9.0, right - fx, 22.0);
+    put(s.doc, &fld, fx, y + 10.0, right - fx, 20.0);
     s.y = y + ROW;
 }
 
@@ -284,6 +293,7 @@ fn row_stepper(
 ) {
     let y = s.row(cx);
     row_label(cx, s, y, title, None, s.w - 2.0 * PAD - 200.0);
+    let lw = cx.text_w(&cx.label(title, &font(13.0, Wt::Regular), cx.th.text));
     let st = cx.stepper(
         range.0,
         range.1,
@@ -296,10 +306,11 @@ fn row_stepper(
     let rx = s.x + s.w - PAD;
     put(s.doc, &st, rx - 15.0, y + 9.0, 15.0, 22.0);
     if let Some(shown) = shown {
+        // LabeledContent in the Stepper's label (1.4.5): the value follows the title
         let l = cx.label(shown, &crate::ui::digits(13.0), cx.th.text);
-        l.setAlignment(NSTextAlignment::Right);
         l.setAccessibilityElement(false);
-        put(s.doc, &l, rx - 175.0, y + 11.5, 152.0, 17.0);
+        let lx = s.x + PAD + lw + 10.0;
+        put(s.doc, &l, lx, y + 11.5, (rx - 23.0 - lx).max(0.0), 17.0);
     }
     s.y = y + ROW;
 }
@@ -594,7 +605,8 @@ fn diff(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, wk: &ToolsW) -> f64 {
         return cy - y;
     }
     for k in TOOL_KINDS {
-        cx.hair(doc, x + 1.0, cy, w - 2.0);
+        // `Hair` (App.swift): 12 pt in from each side
+        cx.hair(doc, x + 12.0, cy, w - 24.0);
         let names = m.get(k).cloned().unwrap_or_default();
         put(
             doc,
@@ -760,10 +772,10 @@ pub fn settings(cx: &mut Cx, doc: &NSView, dw: f64, f: &Forms) -> f64 {
     let st = cx.st;
     let s = &f.settings;
     let d = &s.draft;
-    let (x, cw) = (24.0, dw - 48.0);
-    let mut y = 24.0;
-    heading(cx, doc, x, y, &t("Settings"));
-    y += 32.0 + 16.0;
+    // `Form { }.formStyle(.grouped)` (1.4.5): no page heading, the form centred at a readable width
+    let cw = (dw - 48.0).min(FORM_W);
+    let x = ((dw - cw) / 2.0).round();
+    let mut y = 20.0;
     let host = d.role == "host";
     let k = |fk| (Form::Settings, fk);
 

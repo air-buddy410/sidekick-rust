@@ -680,3 +680,9 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   something fill `raised` on hover (Board.swift `CardBox`); the others keep `surface`. Toolbar buttons: darker
   chip. `canvas::Hover` uses an `NSTrackingArea` (active always, the S2 panel never activates the app) and
   checks the pointer when a rebuilt view lands under it. Sidebar rows have no hover, as the 1.4.5 List.
+- **Page sweep (E)**: Settings is a grouped Form in 1.4.5: no page heading, the form centred at 704 pt,
+  sections filled `#EAE8E1` (radius 12, no border), hairlines and labels 10 pt in, text fields plain and
+  right-aligned, a stepper's value right after its title (`LabeledContent` in the Stepper label). Setup
+  uses the same sections. S2 compact Shared SSD value ends at the right edge (App.swift `row` Spacer);
+  Tools' missing-tool hairlines are 12 pt in (`Hair`). Overview, Board, Quota, Workers, History, About,
+  the S20 sheet and S2 matched the 1.4.5 captures apart from the chrome above and were left as they are.

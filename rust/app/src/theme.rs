@@ -22,6 +22,8 @@ pub struct Tokens {
     pub chip_ring: u32,
     pub chip_hover: u32,
     pub chip_press: u32,
+    /// section fill of a grouped Form (Settings, Setup)
+    pub group: u32,
 }
 
 pub const LIGHT: Tokens = Tokens {
@@ -45,6 +47,7 @@ pub const LIGHT: Tokens = Tokens {
     chip_ring: 0xCFCAC2,
     chip_hover: 0xEDE9E1,
     chip_press: 0xE2DED5,
+    group: 0xEAE8E1,
 };
 
 pub const DARK: Tokens = Tokens {
@@ -69,6 +72,8 @@ pub const DARK: Tokens = Tokens {
     chip_ring: 0x111215,
     chip_hover: 0x26272B,
     chip_press: 0x303136,
+    // no dark capture of the 1.4.5 form: the light step (canvas, 3 % darker) mirrored to lighter
+    group: 0x202227,
 };
 
 pub fn tokens(dark: bool) -> &'static Tokens {
@@ -133,6 +138,10 @@ mod tests {
                 (t.text, t.chip_hover),
                 (t.text, t.chip_press),
                 (t.text, t.raised),
+                (t.text, t.group),
+                (t.text2, t.group),
+                (t.warn, t.group),
+                (t.fail, t.group),
             ] {
                 assert!(contrast(fg, bg) >= 4.5, "{fg:06X} on {bg:06X}");
             }

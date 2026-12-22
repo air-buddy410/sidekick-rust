@@ -863,8 +863,9 @@ pub fn services(
         if compact {
             let nw = cx.text_w(&n);
             put(parent, &n, x + pad, cy + (row_h - 18.0) / 2.0, nw, 18.0);
-            l.setAlignment(NSTextAlignment::Right);
-            let lx = x + pad + nw + 12.0;
+            // App.swift `row`: Spacer, then the value, so it ends at the right edge (an attributed
+            // value ignores the field's alignment, so it is placed by its width)
+            let lx = (x + w - pad - cx.text_w(&l)).max(x + pad + nw + 12.0);
             put(
                 parent,
                 &l,
