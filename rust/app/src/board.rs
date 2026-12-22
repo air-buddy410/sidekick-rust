@@ -605,7 +605,7 @@ pub fn card_when(c: &Card, ts: i64) -> (String, Option<Tone>) {
 }
 
 /// The small line under the time: last activity of a working or silent card ("3 min ago · terminal"),
-/// the final summary of a done or failed one; None = no line.
+/// the final summary of a done or failed one, as is (§3b); None = no line.
 pub fn card_note(c: &Card, ts: i64) -> Option<String> {
     let text = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     match (c.state.as_str(), c.reason.as_deref()) {
@@ -621,7 +621,11 @@ pub fn card_note(c: &Card, ts: i64) -> Option<String> {
                 None => ago,
             })
         }
-        ("done", _) | ("stuck", Some("failed")) => text(c.summary.as_deref()),
+        ("done", _) | ("stuck", Some("failed")) => c
+            .summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from),
         _ => None,
     }
 }
@@ -1089,7 +1093,7 @@ mod tests {
         };
         let ts = parse_ts("2026-12-22T17:03:00+08:00").unwrap();
         let mut c = card(
-            r#","lastAt":"2026-12-22T17:00:00+08:00","tool":"terminal","summary":" done ok ""#,
+            r#","lastAt":"2026-12-22T17:00:00+08:00","tool":"terminal","summary":"  done ok  ""#,
         );
         assert_eq!(c.last_at, Some(ts - 180));
         assert_eq!(c.tool.as_deref(), Some("terminal"));
@@ -1120,15 +1124,17 @@ mod tests {
         c.state = "stuck".into();
         c.reason = Some("silent".into());
         assert_eq!(card_note(&c, ts).as_deref(), Some("3 min ago · terminal"));
-        // done or failed: the summary, trimmed
+        // done or failed: the summary as is, edge spaces kept
         c.reason = Some("failed".into());
-        assert_eq!(card_note(&c, ts).as_deref(), Some("done ok"));
+        assert_eq!(card_note(&c, ts).as_deref(), Some("  done ok  "));
         assert_eq!(card_when(&c, ts), ("Failed".into(), Some(Tone::Fail)));
         c.exit = Some(3);
         assert_eq!(card_when(&c, ts).0, "Failed · exit 3");
         c.state = "done".into();
         c.reason = None;
-        assert_eq!(card_note(&c, ts).as_deref(), Some("done ok"));
+        assert_eq!(card_note(&c, ts).as_deref(), Some("  done ok  "));
+        c.summary = Some(" \n ".into());
+        assert_eq!(card_note(&c, ts), None);
         c.summary = None;
         assert_eq!(card_note(&c, ts), None);
         // other states never get a line
