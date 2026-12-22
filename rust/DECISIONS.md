@@ -630,3 +630,12 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   claude / opencode AC14 checks fail; running with `TZ=UTC` while WITA is just past midnight (UTC is still
   the previous day) passes all AC14 checks. `rust/tests/compat/` stays untouched; no product change.
 
+
+## App UI parity with 1.4.5: Dock, chrome, motion, `-snapshot` (2026-12-22)
+
+- **Dock tile and reopen (A, U131)**: an `NSApplicationDelegate` (`ui.rs` `AppDelegate`) does what Swift's
+  `AppDelegate` does: `applicationDidFinishLaunching:` asks for `.regular` (Info.plist keeps `LSUIElement`, so
+  a launch still pops no window by itself) and `applicationShouldHandleReopen:hasVisibleWindows:` opens the main
+  window when none is on screen, closed or minimized (`window::open` deminiaturizes), then activates. The window
+  keeps the page it was on (Swift opened a fresh window on Overview). The app stays `.regular` after the window
+  closes, as 1.4.5. `another_copy_runs`, `-open` and `-demo` are unchanged.

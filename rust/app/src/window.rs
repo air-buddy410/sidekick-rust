@@ -5,7 +5,7 @@ use crate::canvas::{Flip, Root, accent_fill};
 use crate::panel::{fix_button, release_confirm, services, topology};
 use crate::ui::{
     Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, clear, color, digits, font, frame, key_equivalent,
-    mark_failures_seen, mono, mtm, ns, perform, put, regular, runs, symbol_image,
+    mark_failures_seen, mono, mtm, ns, perform, put, runs, symbol_image,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -154,8 +154,11 @@ pub fn open(page: Option<Page>) {
     }
     crate::ui::load_page(history);
     render(true);
-    regular(mtm());
+    if win.isMiniaturized() {
+        win.deminiaturize(None);
+    }
     win.makeKeyAndOrderFront(None);
+    objc2_app_kit::NSApplication::sharedApplication(mtm()).activate();
 }
 
 pub fn render_if_visible() {

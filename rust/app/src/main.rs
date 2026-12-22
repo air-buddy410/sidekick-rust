@@ -11,7 +11,7 @@ mod window;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationPolicy, NSRunningApplication,
+    NSRunningApplication,
 };
 use objc2_foundation::{NSBundle, NSLocale, NSUserDefaults, ns_string};
 use sidekick_app::demo::Demo;
@@ -40,8 +40,6 @@ fn main() {
         return;
     }
     let app = NSApplication::sharedApplication(mtm);
-    // LSUIElement: menu bar only; the Dock tile comes with the main window
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let defaults = NSUserDefaults::standardUserDefaults();
     let flag = |k: &objc2_foundation::NSString| defaults.stringForKey(k).map(|s| s.to_string());
     // review/screenshots: `-appearance light|dark` forces the app's look without changing the system

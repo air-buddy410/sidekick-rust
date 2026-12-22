@@ -10,13 +10,13 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAboutPanelOptionCredits, NSAccessibility, NSApplication, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor,
-    NSControl, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
-    NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
-    NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration, NSImageView,
-    NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
-    NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
+    NSApplicationDelegate, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
+    NSCellImagePosition, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSFont,
+    NSFontAttributeName, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage, NSImageSymbolConfiguration,
+    NSImageView, NSLineBreakMode, NSLinkAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle,
+    NSPanel, NSParagraphStyleAttributeName, NSPasteboard, NSPasteboardTypeString, NSPopUpButton,
     NSPopUpMenuWindowLevel, NSProgressIndicator, NSProgressIndicatorStyle, NSResponder,
     NSSecureTextField, NSStatusBar, NSStatusItem, NSStepper, NSTextAlignment, NSTextField,
     NSTextFieldDelegate, NSTitlePosition, NSVariableStatusItemLength, NSView, NSWindow,
@@ -117,6 +117,38 @@ define_class!(
                 2 => Filter::OnHost,
                 _ => Filter::All,
             });
+        }
+    }
+);
+
+define_class!(
+    /// U131 (Swift `AppDelegate`): the Dock tile from launch, and a Dock click that reaches the window.
+    // SAFETY: NSObject has no subclassing requirements.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "SidekickAppDelegate"]
+    pub struct AppDelegate;
+
+    // SAFETY: NSObject's protocol is implemented by the NSObject superclass.
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    // SAFETY: both methods keep NSApplicationDelegate's signatures; the others are optional.
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        /// The bundle stays an agent (Info.plist LSUIElement), so a launch never pops a window by
+        /// itself; the Dock tile is asked for at run time, so menu bar and Dock both show it.
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _note: &NSObject) {
+            NSApplication::sharedApplication(self.mtm())
+                .setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        }
+
+        /// A Dock click with no window on screen (closed or minimized) brings the main window back.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, visible: bool) -> bool {
+            if !visible {
+                window::open(None);
+            }
+            true
         }
     }
 );
@@ -231,6 +263,8 @@ pub struct Ui {
     pub item: Retained<NSStatusItem>,
     pub panel: Retained<Panel>,
     pub target: Retained<Target>,
+    /// NSApplication holds its delegate weakly
+    _delegate: Retained<AppDelegate>,
     pub win: Option<window::Win>,
     /// what the views draw: a copy of the shared Store from the last refresh or action
     pub store: Store,
@@ -324,6 +358,9 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         }
     }
     main_menu(mtm, &target);
+    // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
+    let delegate: Retained<AppDelegate> = unsafe { msg_send![AppDelegate::alloc(mtm), init] };
+    NSApplication::sharedApplication(mtm).setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     let (poke, rx) = mpsc::channel::<()>();
     // readInstallResult found a result: S20 shows it once (Update.swift)
     let update_sheet = store.show_update;
@@ -340,6 +377,7 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         item,
         panel: new_panel(mtm),
         target,
+        _delegate: delegate,
         win: None,
         store: copy,
         shared,
@@ -940,13 +978,6 @@ fn main_menu(mtm: MainThreadMarker, target: &Target) {
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&top));
 }
 
-/// The main window brings the Dock tile (U131: 1.4.5 asks for `.regular`).
-pub fn regular(mtm: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    app.activate();
-}
-
 fn new_panel(mtm: MainThreadMarker) -> Retained<Panel> {
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(340.0, 100.0));
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
@@ -1456,6 +1487,17 @@ pub fn key_equivalent(b: &NSButton, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selector typo would leave the Dock tile dead without any error (U131).
+    #[test]
+    fn app_delegate_answers_launch_and_dock_reopen() {
+        use objc2::{ClassType, ProtocolType};
+        let c = AppDelegate::class();
+        assert!(c.responds_to(sel!(applicationShouldHandleReopen:hasVisibleWindows:)));
+        assert!(c.responds_to(sel!(applicationDidFinishLaunching:)));
+        let p = <dyn NSApplicationDelegate>::protocol().expect("NSApplicationDelegate");
+        assert!(c.conforms_to(p));
+    }
 
     #[test]
     fn poll_due_runs_refresh_and_stage_independently_while_installing() {
