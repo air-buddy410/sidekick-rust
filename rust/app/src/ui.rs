@@ -134,15 +134,17 @@ define_class!(
 
     // SAFETY: both methods keep NSApplicationDelegate's signatures; the others are optional.
     unsafe impl NSApplicationDelegate for AppDelegate {
-        /// The bundle stays an agent (Info.plist LSUIElement), so a launch never pops a window by
-        /// itself; the Dock tile is asked for at run time, so menu bar and Dock both show it.
+        // The bundle stays an agent (Info.plist LSUIElement), so a launch never pops a window by
+        // itself; the Dock tile is asked for at run time, so menu bar and Dock both show it.
+        // SAFETY: same signature as the delegate method (notification, no result).
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSObject) {
             NSApplication::sharedApplication(self.mtm())
                 .setActivationPolicy(NSApplicationActivationPolicy::Regular);
         }
 
-        /// A Dock click with no window on screen (closed or minimized) brings the main window back.
+        // A Dock click with no window on screen (closed or minimized) brings the main window back.
+        // SAFETY: same signature as the delegate method (application, BOOL; BOOL result).
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _app: &NSApplication, visible: bool) -> bool {
             if !visible {
