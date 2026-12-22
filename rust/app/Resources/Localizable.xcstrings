@@ -71,6 +71,16 @@
         }
       }
     },
+    "%@ ago": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ lalu"
+          }
+        }
+      }
+    },
     "%@ as worker": {
       "localizations": {
         "id": {
@@ -6709,6 +6719,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "%@ lagi"
+          }
+        }
+      }
+    },
+    "just now": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "baru saja"
           }
         }
       }

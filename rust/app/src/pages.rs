@@ -20,7 +20,7 @@ use objc2_foundation::{
 };
 use sidekick_app::board::{
     Board, Card, MSt, Machine as Cell, MachineJob, Note, STATES, Session, Tone, Usage, UsageRow,
-    action_note, card_when, column_empty, column_title, fmt_load, fmt_pct, heavy_detail,
+    action_note, card_note, card_when, column_empty, column_title, fmt_load, fmt_pct, heavy_detail,
 };
 use sidekick_app::model::{Link, fmt_tokens, fmt_wait, hm};
 use sidekick_app::quota::{
@@ -1307,6 +1307,12 @@ fn card(
     }
     put(doc, &wl, wx, cy, (ix + iw - wx).max(0.0), 16.0);
     cy += 16.0;
+    let note = card_note(c, b.ts);
+    if let Some(n) = note.as_deref() {
+        let (l, h) = wrap_lines(cx, n, &font(12.0, Wt::Regular), th.text2, iw, 2);
+        put(doc, &l, ix, cy + 2.0, iw, h);
+        cy += 2.0 + h;
+    }
     let close = c.acts().iter().any(|a| a == "close");
     let acts = !ro && (c.main().is_some() || c.chat_url().is_some() || close);
     let total = cy + if acts { 10.0 + 22.0 } else { 0.0 } + 12.0 - y;
@@ -1318,6 +1324,7 @@ fn card(
             c.title.clone(),
             machine.then(|| b.title(c.machine.as_deref())),
             Some(when.clone()),
+            note,
         ]
         .into_iter()
         .flatten()

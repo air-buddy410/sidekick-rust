@@ -572,6 +572,9 @@ impl Demo {
                     stale: None,
                     chat: None,
                     subs: None,
+                    last_at: None,
+                    tool: None,
+                    summary: None,
                 },
             );
         }

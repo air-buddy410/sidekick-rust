@@ -43,6 +43,11 @@ pub struct Card {
     pub chat: Option<String>,
     /// U141 (BSD 12.11): busy sub-agents of a Hermes chat
     pub subs: Option<i64>,
+    /// hermes-delegation: last activity (log mtime), the tool of the last log line, the final summary
+    #[serde(default, deserialize_with = "serde_ts::opt")]
+    pub last_at: Option<i64>,
+    pub tool: Option<String>,
+    pub summary: Option<String>,
 }
 
 impl Card {
@@ -563,11 +568,19 @@ pub fn card_when(c: &Card, ts: i64) -> (String, Option<Tone>) {
     } else {
         match c.state.as_str() {
             "decide" => (tf("waiting %@", &[&fmt_wait(ts - t0)]), Some(Tone::Warn)),
-            "working" => (tf("since %@", &[&hm(t0)]), None),
+            "working" => {
+                let s = tf("since %@", &[&hm(t0)]);
+                // a card that reports its last activity also shows how long it has run
+                match c.last_at {
+                    Some(_) => (format!("{s} · {}", fmt_wait(ts - t0)), None),
+                    None => (s, None),
+                }
+            }
             "done" => (tf("done %@", &[&hm(t0)]), None),
             _ => match c.reason.as_deref() {
                 Some("failed") => (
-                    tf("Failed · exit %lld", &[&c.exit.unwrap_or(1)]),
+                    c.exit
+                        .map_or_else(|| t("Failed"), |e| tf("Failed · exit %lld", &[&e])),
                     Some(Tone::Fail),
                 ),
                 // D-35: never ran, warn
@@ -588,6 +601,28 @@ pub fn card_when(c: &Card, ts: i64) -> (String, Option<Tone>) {
     match c.subs {
         Some(n) if n > 0 => (format!("{w} · {}", tf("%lld sub-agents", &[&n])), tone),
         _ => (w, tone),
+    }
+}
+
+/// The small line under the time: last activity of a working or silent card ("3 min ago · terminal"),
+/// the final summary of a done or failed one; None = no line.
+pub fn card_note(c: &Card, ts: i64) -> Option<String> {
+    let text = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    match (c.state.as_str(), c.reason.as_deref()) {
+        ("working", _) | ("stuck", Some("silent")) => {
+            let d = ts - c.last_at?;
+            let ago = if d < 60 {
+                t("just now")
+            } else {
+                tf("%@ ago", &[&fmt_wait(d)])
+            };
+            Some(match text(c.tool.as_deref()) {
+                Some(tool) => format!("{ago} · {tool}"),
+                None => ago,
+            })
+        }
+        ("done", _) | ("stuck", Some("failed")) => text(c.summary.as_deref()),
+        _ => None,
     }
 }
 
@@ -1041,6 +1076,65 @@ mod tests {
         assert_eq!(bd.source_name(chat), "Hermes chat");
         assert_eq!(column_title("stuck"), "Stuck or missed");
         assert_eq!(column_empty("decide"), "Nothing is waiting for you.");
+    }
+
+    #[test]
+    fn delegation_fields_decode_and_drive_when_and_note() {
+        use crate::model::parse_ts;
+        let card = |extra: &str| {
+            let raw = format!(
+                r#"{{"ts":"2026-12-22T17:03:00+08:00","sources":[],"cards":[{{"id":"hermes-delegation:leo:deleg_b09f3389/1","source":"hermes-delegation","harness":"Hermes subagent","agent":"leo","machine":"host","title":"T","state":"working","since":"2026-12-22T15:17:35+08:00","reason":null,"exit":null,"open":["open","-t","/x/task-1.log"]{extra}}}]}}"#
+            );
+            Board::decode(raw.as_bytes()).unwrap().cards.remove(0)
+        };
+        let ts = parse_ts("2026-12-22T17:03:00+08:00").unwrap();
+        let mut c = card(
+            r#","lastAt":"2026-12-22T17:00:00+08:00","tool":"terminal","summary":" done ok ""#,
+        );
+        assert_eq!(c.last_at, Some(ts - 180));
+        assert_eq!(c.tool.as_deref(), Some("terminal"));
+        // an older card without the new fields still decodes, with none of them
+        let old = card("");
+        assert!(old.last_at.is_none() && old.tool.is_none() && old.summary.is_none());
+        assert_eq!(card_note(&old, ts), None);
+        assert_eq!(
+            card_when(&old, ts).0,
+            format!("since {}", hm(old.since.unwrap()))
+        );
+
+        // §3a: working + lastAt also shows the run time since `since`
+        assert_eq!(
+            card_when(&c, ts),
+            (format!("since {} · 1 h 45 min", hm(c.since.unwrap())), None)
+        );
+        // §3b: last activity on working and silent cards
+        assert_eq!(card_note(&c, ts).as_deref(), Some("3 min ago · terminal"));
+        c.last_at = Some(ts - 59);
+        assert_eq!(card_note(&c, ts).as_deref(), Some("just now · terminal"));
+        c.last_at = Some(ts - 180);
+        c.tool = Some(" ".into());
+        assert_eq!(card_note(&c, ts).as_deref(), Some("3 min ago"));
+        c.tool = None;
+        assert_eq!(card_note(&c, ts).as_deref(), Some("3 min ago"));
+        c.tool = Some("terminal".into());
+        c.state = "stuck".into();
+        c.reason = Some("silent".into());
+        assert_eq!(card_note(&c, ts).as_deref(), Some("3 min ago · terminal"));
+        // done or failed: the summary, trimmed
+        c.reason = Some("failed".into());
+        assert_eq!(card_note(&c, ts).as_deref(), Some("done ok"));
+        assert_eq!(card_when(&c, ts), ("Failed".into(), Some(Tone::Fail)));
+        c.exit = Some(3);
+        assert_eq!(card_when(&c, ts).0, "Failed · exit 3");
+        c.state = "done".into();
+        c.reason = None;
+        assert_eq!(card_note(&c, ts).as_deref(), Some("done ok"));
+        c.summary = None;
+        assert_eq!(card_note(&c, ts), None);
+        // other states never get a line
+        c.state = "decide".into();
+        c.summary = Some("x".into());
+        assert_eq!(card_note(&c, ts), None);
     }
 
     #[test]
