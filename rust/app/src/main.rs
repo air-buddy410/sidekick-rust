@@ -74,7 +74,12 @@ fn main() {
         platform::request_notification_auth();
         store.read_install_result();
     }
-    ui::start(mtm, store, flag(ns_string!("open")));
+    ui::start(
+        mtm,
+        store,
+        flag(ns_string!("open")),
+        flag(ns_string!("snapshot")),
+    );
     app.run();
 }
 

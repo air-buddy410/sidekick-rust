@@ -24,7 +24,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
     "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSBundle", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSFormatter",
+    "std", "NSArray", "NSAttributedString", "NSBundle", "NSData", "NSDate", "NSDateFormatter", "NSDictionary", "NSEnumerator", "NSFormatter",
     "NSGeometry", "NSLocale", "NSNumberFormatter", "NSObject", "NSString", "NSURL", "NSUserDefaults", "NSValue",
 ] }
  libc = "0.2"

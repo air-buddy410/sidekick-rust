@@ -346,7 +346,7 @@ fn poll_due(
     }
 }
 
-pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
+pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>, snapshot: Option<String>) {
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     // SAFETY: a plain NSObject subclass without ivars; `init` is NSObject's.
     let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
@@ -364,7 +364,8 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
     let (poke, rx) = mpsc::channel::<()>();
     // readInstallResult found a result: S20 shows it once (Update.swift)
     let update_sheet = store.show_update;
-    let no_setup = store.demo.is_some() || store.paths.config().exists();
+    let demo = store.demo.is_some();
+    let no_setup = demo || store.paths.config().exists();
     let copy = store.clone();
     let shared = SharedStore::with_publisher(
         store,
@@ -457,6 +458,22 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
             }
         }
     });
+    // review without Screen Recording: `-demo <scene> -snapshot <file.png>` draws the surface `-open`
+    // names itself after 3 s (cacheDisplay, window frame included), then quits (Swift App.swift)
+    if let (true, Some(path)) = (demo, snapshot) {
+        let what = open.clone();
+        let when = DispatchTime::try_from(Duration::from_secs(3)).expect("3 s");
+        let _ = DispatchQueue::main().after(when, move || {
+            if !self::snapshot(what.as_deref(), &path) {
+                eprintln!(
+                    "sidekick: no {} to snapshot",
+                    what.as_deref().unwrap_or("window")
+                );
+                std::process::exit(1);
+            }
+            NSApplication::sharedApplication(self::mtm()).terminate(None);
+        });
+    }
     // review/screenshots: `-open ringkasan|riwayat|…|setup|about|menu|update` opens that surface at launch
     DispatchQueue::main().exec_async(move || match open.as_deref() {
         None if update_sheet => window::open(None),
@@ -468,6 +485,45 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>) {
         Some("update") => perform(Surface::Window, Act::Update),
         Some(p) => window::open(Some(Page::parse(p).unwrap_or(Page::Overview))),
     });
+}
+
+/// `-snapshot`: S2 for `menu`, the S20 sheet for `update`, the About panel for `about`, else the
+/// main window with its frame. False = nothing on screen to draw or the file was not written.
+fn snapshot(open: Option<&str>, path: &str) -> bool {
+    let mtm = mtm();
+    let view = match open {
+        Some("about") => NSApplication::sharedApplication(mtm)
+            .windows()
+            .iter()
+            .find(|w| w.isVisible() && w.isKindOfClass(<NSPanel as objc2::ClassType>::class()))
+            .and_then(|w| w.contentView())
+            // SAFETY: the content view's superview is the window's frame view, read on the main thread.
+            .and_then(|c| unsafe { c.superview() }),
+        _ => UI.with_borrow(|u| {
+            let u = u.as_ref()?;
+            match open {
+                Some("menu") => u.panel.contentView(),
+                Some("update") => u.win.as_ref()?.sheet.contentView(),
+                // SAFETY: as above, the frame view (titlebar included).
+                _ => unsafe { u.win.as_ref()?.win.contentView()?.superview() },
+            }
+        }),
+    };
+    let Some(v) = view else { return false };
+    v.layoutSubtreeIfNeeded();
+    let b = v.bounds();
+    let Some(rep) = v.bitmapImageRepForCachingDisplayInRect(b) else {
+        return false;
+    };
+    v.cacheDisplayInRect_toBitmapImageRep(b, &rep);
+    // SAFETY: an empty property dictionary is valid for PNG.
+    let png = unsafe {
+        rep.representationUsingType_properties(
+            objc2_app_kit::NSBitmapImageFileType::PNG,
+            &NSDictionary::new(),
+        )
+    };
+    png.is_some_and(|d| d.writeToFile_atomically(&ns(path), true))
 }
 
 fn show(mut copy: Store) {

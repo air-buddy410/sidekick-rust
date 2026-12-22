@@ -66,7 +66,7 @@ pub struct Win {
     /// size of the last layout: a resize to another size lays out again
     size: Cell<(f64, f64)>,
     /// S20 sheet window and its content
-    sheet: Retained<NSWindow>,
+    pub sheet: Retained<NSWindow>,
     sheet_doc: Retained<Flip>,
 }
 

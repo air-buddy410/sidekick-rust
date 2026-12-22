@@ -639,3 +639,8 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   window when none is on screen, closed or minimized (`window::open` deminiaturizes), then activates. The window
   keeps the page it was on (Swift opened a fresh window on Overview). The app stays `.regular` after the window
   closes, as 1.4.5. `another_copy_runs`, `-open` and `-demo` are unchanged.
+- **`-snapshot <file.png>` (D)**: with `-demo`, as Swift `App.swift`: 3 s after launch the app draws the
+  surface `-open` names into a PNG through `cacheDisplayInRect:` and quits: the main window with its frame
+  (titlebar, traffic lights), S2 for `-open menu`, the S20 sheet for `-open update`, the About panel for
+  `-open about`. No Screen Recording permission. Nothing to draw (no `-open`) exits 1 with a message. Swift's
+  `-snapHeight`/`-snapWidth` (borderless tall window) and `-open phone` are not ported.
