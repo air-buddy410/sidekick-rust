@@ -298,6 +298,14 @@ pub struct Ui {
     /// text fields of the last render with the text they had then; reused so the one being typed
     /// in keeps its editor
     pub fields: RefCell<Fields>,
+    /// `-open <page>` held until the first refresh lands (`release_open`)
+    pending_open: Option<Page>,
+}
+
+/// The window takes its height once, when created (1.4.5), so `-open <page>` waits until the first
+/// status or CLI error arrives; hands the page back once, then nothing.
+fn release_open(pending: &mut Option<Page>, checking: bool) -> Option<Page> {
+    if checking { None } else { pending.take() }
 }
 
 impl Ui {
@@ -403,6 +411,7 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>, snapshot
         update_sheet,
         forms: Forms::default(),
         fields: RefCell::new(BTreeMap::new()),
+        pending_open: None,
     }));
     UI.with_borrow(|u| u.as_ref().map(update_item));
     // Store.refresh on pollSeconds; while `sidekick update` runs, poll_install reads the stage
@@ -489,7 +498,17 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>, snapshot
         Some("menu") => panel::toggle(),
         Some("about") => about(self::mtm()),
         Some("update") => perform(Surface::Window, Act::Update),
-        Some(p) => window::open(Some(Page::parse(p).unwrap_or(Page::Overview))),
+        Some(p) => {
+            let page = Page::parse(p).unwrap_or(Page::Overview);
+            let now = UI.with_borrow_mut(|u| {
+                let u = u.as_mut()?;
+                u.pending_open = Some(page);
+                release_open(&mut u.pending_open, u.store.checking())
+            });
+            if let Some(p) = now {
+                window::open(Some(p));
+            }
+        }
     });
 }
 
@@ -533,8 +552,8 @@ fn snapshot(open: Option<&str>, path: &str) -> bool {
 }
 
 fn show(mut copy: Store) {
-    UI.with_borrow_mut(|u| {
-        let Some(u) = u else { return };
+    let open = UI.with_borrow_mut(|u| {
+        let u = u.as_mut()?;
         // History marks failures seen on the UI copy at once; a copy taken before must not undo it
         copy.seen_failures_at = copy.seen_failures_at.max(u.store.seen_failures_at);
         u.store = copy;
@@ -548,8 +567,12 @@ fn show(mut copy: Store) {
             screens::settings_follow(u);
         }
         update_item(u);
+        release_open(&mut u.pending_open, u.store.checking())
     });
     render_all();
+    if let Some(p) = open {
+        window::open(Some(p));
+    }
 }
 
 pub fn render_all() {
@@ -1668,6 +1691,19 @@ mod tests {
         assert!(c.responds_to(sel!(applicationDidFinishLaunching:)));
         let p = <dyn NSApplicationDelegate>::protocol().expect("NSApplicationDelegate");
         assert!(c.conforms_to(p));
+    }
+
+    #[test]
+    fn open_waits_for_first_refresh_and_fires_once() {
+        let mut p = Some(Page::Board);
+        // status not there yet: held
+        assert_eq!(release_open(&mut p, true), None);
+        assert_eq!(p, Some(Page::Board));
+        // status or a CLI error arrived: released once
+        assert_eq!(release_open(&mut p, false), Some(Page::Board));
+        assert_eq!(release_open(&mut p, false), None);
+        // nothing asked: nothing opens
+        assert_eq!(release_open(&mut None, false), None);
     }
 
     #[test]
