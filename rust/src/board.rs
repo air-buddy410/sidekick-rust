@@ -851,6 +851,12 @@ fn read_tail(path: &Path, cap: usize) -> String {
             None => s.clear(),
         }
     }
+    if !s.is_empty() && !s.ends_with('\n') {
+        match s.rfind('\n') {
+            Some(i) => s.truncate(i + 1),
+            None => s.clear(),
+        }
+    }
     s
 }
 
@@ -989,7 +995,7 @@ fn src_hermes_delegation(now: i64, day0v: i64) -> Result<Value, (i32, String)> {
                             let name = name.to_string_lossy();
                             let num = name.strip_prefix("task-")?.strip_suffix(".log")?;
                             let idx = num.parse::<i64>().ok()?;
-                            (idx >= 0).then_some((idx, p))
+                            (idx >= 0 && idx.to_string() == num).then_some((idx, p))
                         })
                         .collect()
                 })
@@ -1021,11 +1027,14 @@ fn src_hermes_delegation(now: i64, day0v: i64) -> Result<Value, (i32, String)> {
                         continue;
                     }
                     has_final = true;
-                    if let Some(w) = text
-                        .split_whitespace()
-                        .rev()
-                        .find_map(|w| w.strip_prefix("status="))
-                    {
+                    let mut words = text.split_whitespace();
+                    let first = words.next().unwrap_or("");
+                    let tok = if first == "end" {
+                        words.next().unwrap_or("")
+                    } else {
+                        first
+                    };
+                    if let Some(w) = tok.strip_prefix("status=") {
                         status = w.to_string();
                     }
                     if let Some(s) = marker_after(text, "summary: ") {

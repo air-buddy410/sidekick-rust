@@ -418,3 +418,147 @@ fn delegation_without_roots_hides_source() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn delegation_status_only_from_final_marker_head() {
+    let h = Home::new("statushead");
+    let now = now_s();
+    let dir = h
+        .userhome()
+        .join(".hermes/profiles/leo/cache/delegation/live/deleg_head");
+    let started = "2026-12-22 15:17:35";
+    write_deleg(
+        &dir,
+        started,
+        &[
+            (0, "Goal summary text"),
+            (1, "Goal end marker"),
+            (2, "Goal malformed"),
+        ],
+    );
+    write_log(
+        &dir.join("task-0.log"),
+        "Goal summary text",
+        started,
+        &[
+            "16:47:38 final    | status=completed duration=1.0s summary: sisa status=failed dan status=stuck",
+        ],
+    );
+    write_log(
+        &dir.join("task-1.log"),
+        "Goal end marker",
+        started,
+        &[
+            "16:47:38 final    | end status=interrupted exit_reason=interrupted error: berhenti status=completed",
+        ],
+    );
+    write_log(
+        &dir.join("task-2.log"),
+        "Goal malformed",
+        started,
+        &["16:47:38 final    | completion status=completed"],
+    );
+    for i in 0..3 {
+        set_mtime(&dir.join(format!("task-{i}.log")), now);
+    }
+
+    let b = h.board();
+    let c0 = card(&b, "hermes-delegation:leo:deleg_head/0").expect("summary text card");
+    assert_eq!(c0["state"], "done");
+    assert_eq!(c0["summary"], "sisa status=failed dan status=stuck");
+    let c1 = card(&b, "hermes-delegation:leo:deleg_head/1").expect("end marker card");
+    assert_eq!(c1["state"], "stuck");
+    assert_eq!(c1["reason"], "failed");
+    assert_eq!(c1["summary"], "berhenti status=completed");
+    let c2 = card(&b, "hermes-delegation:leo:deleg_head/2").expect("malformed card");
+    assert_eq!(c2["state"], "stuck");
+    assert_eq!(c2["reason"], "failed");
+    assert!(c2.get("summary").is_none());
+}
+
+#[test]
+fn delegation_final_line_without_newline_is_ignored() {
+    let h = Home::new("nonewline");
+    let now = now_s();
+    let dir = h
+        .userhome()
+        .join(".hermes/profiles/leo/cache/delegation/live/deleg_nl");
+    let started = "2026-12-22 15:17:35";
+    write_deleg(&dir, started, &[(0, "Goal partial")]);
+    let p = dir.join("task-0.log");
+    write_log(
+        &p,
+        "Goal partial",
+        started,
+        &["15:17:41 tool     | -> terminal(echo hi)"],
+    );
+    let mut body = fs::read_to_string(&p).unwrap();
+    body.push_str(
+        "16:47:38 final    | status=completed duration=1.0s summary: belum selesai ditulis",
+    );
+    fs::write(&p, body).unwrap();
+    set_mtime(&p, now);
+
+    let b = h.board();
+    let c = card(&b, "hermes-delegation:leo:deleg_nl/0").expect("partial card");
+    assert_eq!(c["state"], "working");
+    assert!(c.get("summary").is_none());
+    assert_eq!(c["tool"], "terminal");
+
+    let mut body = fs::read_to_string(&p).unwrap();
+    body.push('\n');
+    fs::write(&p, body).unwrap();
+    set_mtime(&p, now);
+    let b = h.board();
+    let c = card(&b, "hermes-delegation:leo:deleg_nl/0").expect("completed card");
+    assert_eq!(c["state"], "done");
+    assert_eq!(c["summary"], "belum selesai ditulis");
+}
+
+#[test]
+fn delegation_ignores_noncanonical_task_log_names() {
+    let h = Home::new("canonical");
+    let now = now_s();
+    let started = "2026-12-22 15:17:35";
+    let dir = h
+        .userhome()
+        .join(".hermes/profiles/leo/cache/delegation/live/deleg_names");
+    write_deleg(&dir, started, &[(1, "Goal one")]);
+    for (name, summary) in [
+        ("task-1.log", "canonical"),
+        ("task-01.log", "leading zero"),
+        ("task-+1.log", "plus sign"),
+    ] {
+        let p = dir.join(name);
+        let line = format!("16:47:38 final    | status=completed duration=1.0s summary: {summary}");
+        write_log(&p, "Goal one", started, &[&line]);
+        set_mtime(&p, now);
+    }
+    let bad = h
+        .userhome()
+        .join(".hermes/profiles/leo/cache/delegation/live/deleg_badonly");
+    write_deleg(&bad, started, &[(0, "Goal bad")]);
+    let p = bad.join("task-00.log");
+    write_log(
+        &p,
+        "Goal bad",
+        started,
+        &["16:47:38 final    | status=completed duration=1.0s summary: noncanon"],
+    );
+    set_mtime(&p, now);
+
+    let b = h.board();
+    let cards: Vec<_> = b["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c["id"].as_str().is_some_and(|id| {
+                id.contains("leo:deleg_names/") || id.contains("leo:deleg_badonly/")
+            })
+        })
+        .collect();
+    assert_eq!(cards.len(), 1, "cards: {cards:?}");
+    assert_eq!(cards[0]["id"], "hermes-delegation:leo:deleg_names/1");
+    assert_eq!(cards[0]["summary"], "canonical");
+}

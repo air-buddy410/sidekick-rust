@@ -101,6 +101,9 @@ Ambil baris **terakhir** log yang cocok pola `HH:MM:SS <jenis> | <teks>`:
 - **Baca-saja**: jangan menulis/menghapus/mengubah apa pun di `~/.hermes/**` (folder delegation, cache,
   state.db). Jangan menjalankan `hermes`, `sidekick watch`, atau apa pun yang menulis state Budi.
 - Jangan menyalin isi log mentah ke board.json; hanya field di §2.
+- Salinan papan untuk worker (`BOARD_ALLOW_JQ` di `rust/src/watch.rs`) ikut memuat `lastAt`, `tool`, `summary`
+  supaya durasi/catatan tampil di papan worker; `open` tetap tersaring seperti sekarang. Salinan web
+  (`WEB_BOARD_JQ`) tidak berubah aturannya.
 - Jangan mengubah keluaran sumber lain (`hermes-chat`, `hermes-kanban`, dst. termasuk `subs`), `sessions[]`,
   `workers[]`, `machines[]`, urutan `sources[]` selain menambah `hermes-delegation` sesudah `hermes-chat`.
 - Jangan mengubah fixture demo (`rust/app/src/demo.rs` BOARD_JSON) atau `rust/tests/compat/**`.
