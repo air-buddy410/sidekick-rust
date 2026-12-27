@@ -1,10 +1,10 @@
 //! AppKit shell (waves D1 + D3): the status item, the S2 panel and the main window share one
 //! `Store`. The poll thread and every action work on the shared Store and hand a copy back through the
 //! main dispatch queue; the views are rebuilt from that copy, on the main thread only.
-use crate::canvas::{Canvas, accent_fill};
+use crate::canvas::{Canvas, Flip, accent_fill};
 use crate::{canvas, pages, panel, screens, update, window};
 use dispatch2::{DispatchQueue, DispatchTime};
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -38,9 +38,9 @@ use sidekick_app::view::{
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 define_class!(
@@ -382,7 +382,15 @@ pub fn start(mtm: MainThreadMarker, store: Store, open: Option<String>, snapshot
     let shared = SharedStore::with_publisher(
         store,
         Arc::new(|copy: Store| {
-            DispatchQueue::main().exec_async(move || show(copy));
+            static NEXT: Mutex<Option<Store>> = Mutex::new(None);
+            if put_next(&NEXT, copy) {
+                DispatchQueue::main().exec_async(|| {
+                    let copy = NEXT.lock().unwrap().take();
+                    if let Some(copy) = copy {
+                        autoreleasepool(|_| show(copy));
+                    }
+                });
+            }
         }),
     );
     let poll = shared.clone();
@@ -549,6 +557,13 @@ fn snapshot(open: Option<&str>, path: &str) -> bool {
         )
     };
     png.is_some_and(|d| d.writeToFile_atomically(&ns(path), true))
+}
+
+/// Leaves `copy` for the main thread in place of one it has not drawn yet; true = nothing was
+/// waiting, so a draw must be queued. A poll publishes about 6 copies: drawn one by one on a busy
+/// Mac they queue up, and AppKit frees the replaced pages only once the whole queue is empty.
+fn put_next<T>(next: &Mutex<Option<T>>, copy: T) -> bool {
+    next.lock().unwrap().replace(copy).is_none()
 }
 
 fn show(mut copy: Store) {
@@ -1213,10 +1228,17 @@ pub fn put(parent: &NSView, v: &NSView, x: f64, y: f64, w: f64, h: f64) {
     parent.addSubview(v);
 }
 
-pub fn clear(v: &NSView) {
+/// A new container in `v` for one render; the last render's leaves with everything in it. On
+/// macOS 27 a view keeps an `NSKeyValueDependency` per subview it ever had, until it is freed
+/// itself: refilling the views that live as long as the window grew the app to 12 GB
+/// (app/tools/memory.sh).
+pub fn fresh(v: &NSView, w: f64, h: f64) -> Retained<Flip> {
     for s in v.subviews().iter() {
         s.removeFromSuperview();
     }
+    let page = Flip::new(mtm());
+    put(v, &page, 0.0, 0.0, w, h);
+    page
 }
 
 /// What one render needs: the copy to draw, the tokens, and the list the controls' tags index.
@@ -1681,6 +1703,15 @@ pub fn key_equivalent(b: &NSButton, key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Copies published while the main thread is busy cost one draw, of the newest.
+    #[test]
+    fn a_busy_main_thread_draws_only_the_newest_copy() {
+        let next = Mutex::new(None);
+        let queued = (1..=6).filter(|n| put_next(&next, *n)).count();
+        assert_eq!((queued, next.lock().unwrap().take()), (1, Some(6)));
+        assert!(put_next(&next, 7), "drawn: the next copy queues again");
+    }
 
     /// A selector typo would leave the Dock tile dead without any error (U131).
     #[test]
