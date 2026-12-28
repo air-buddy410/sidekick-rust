@@ -1394,6 +1394,7 @@ fn detail(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, r: &JobRecord) -> f
         Outcome::Failed => tf("Failed · exit %lld", &[&r.exit.unwrap_or(1)]),
         Outcome::Interrupted => t("Interrupted"),
         Outcome::PullFailed => t("Results not pulled"),
+        Outcome::Rejected if r.exit == Some(4) => t("Rejected · worker disk almost full"),
         Outcome::Rejected => t("Rejected · folder outside the data root"),
         Outcome::Expired => t("Expired · not run"),
     };

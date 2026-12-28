@@ -725,6 +725,11 @@ fn warn_line(k: &str, h: &Health, n: &str, app: &str, clean_gb: i64) -> Fix {
             t("A macOS setting keeps this Mac awake (SleepDisabled 1)"),
             tf("Turn it off on %@: sudo pmset -a disablesleep 0", &[&n]),
         ),
+        "clean" => (
+            "trash.slash",
+            t("The automatic cleanup failed"),
+            tf("See why in Terminal: sidekick clean check %@", &[&n]),
+        ),
         "app" => (
             "arrow.down.app",
             tf(

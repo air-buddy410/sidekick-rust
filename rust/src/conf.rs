@@ -134,14 +134,13 @@ impl Conf {
             &|x| x.is_empty() || range(1024, 65535)(x),
             "web.port must be a number 1024-65535",
         )?;
-        if at(&self.v, "run.vpnMaxMB").is_some_and(|v| !v.is_i64() && !v.is_u64()) {
-            return Err("config: run.vpnMaxMB must be a whole number 0-102400".into());
+        for (key, hi) in [("run.vpnMaxMB", 102400), ("run.minDiskGB", 1000)] {
+            let msg = format!("{key} must be a whole number 0-{hi}");
+            if at(&self.v, key).is_some_and(|v| !v.is_i64() && !v.is_u64()) {
+                return Err(format!("config: {msg}"));
+            }
+            bad(key, &range(0, hi), &msg)?;
         }
-        bad(
-            "run.vpnMaxMB",
-            &range(0, 102400),
-            "run.vpnMaxMB must be a whole number 0-102400",
-        )?;
         bad(
             "queue.waitMinutes",
             &range(0, 1440),
@@ -373,6 +372,14 @@ mod tests {
                 "{bad}"
             );
         }
+        for bad in ["1001", "-1", "\"15\"", "1.5"] {
+            assert_eq!(
+                err(&format!(r#","run":{{"minDiskGB":{bad}}}"#)),
+                "config: run.minDiskGB must be a whole number 0-1000",
+                "{bad}"
+            );
+        }
+        assert_eq!(err(r#","run":{"minDiskGB":0}"#), "");
         assert_eq!(
             err(r#","queue":{"waitMinutes":2000}"#),
             "config: queue.waitMinutes must be 0-1440"

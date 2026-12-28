@@ -96,6 +96,9 @@ const HEALTH_KEYS_JQ: &str = r##"
               elif $k == "sleepDisabled" then [(head("\($w.name): \(if id then "tidur" else "sleep" end)")),
                  (if id then "Setelan macOS menahan tidur (SleepDisabled 1)" else "A macOS setting keeps this Mac awake (SleepDisabled 1)" end),
                  (if id then "Matikan di \($w.name): sudo pmset -a disablesleep 0" else "Turn it off on \($w.name): sudo pmset -a disablesleep 0" end)]
+              elif $k == "clean" then [(head("\($w.name): \(if id then "pembersihan" else "cleanup" end)")),
+                 (if id then "Pembersihan otomatis gagal" else "The automatic cleanup failed" end),
+                 (if id then "Lihat sebabnya: sidekick clean check \($w.name)" else "See why: sidekick clean check \($w.name)" end)]
               else [(head("\($w.name): \($k)"))] end
               ) | join("\u001e"))
         else empty end"##;

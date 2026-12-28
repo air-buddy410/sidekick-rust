@@ -1197,6 +1197,7 @@ impl Store {
                     "battery" => t("battery"),
                     "rebooted" => t("a restart"),
                     "sleepDisabled" => t("a sleep setting"),
+                    "clean" => t("a failed cleanup"),
                     _ => k.to_string(),
                 }
             };
@@ -3338,6 +3339,13 @@ esac
                 .starts_with("MacBook Air has been at its password screen since ")
         }));
         assert_eq!(look.len(), 4);
+        s.health.get_mut("macbook").unwrap().warn = Some(vec!["clean".into()]);
+        assert!(
+            s.look_at()
+                .iter()
+                .any(|l| l.hint == "A failed cleanup. See Workers.")
+        );
+        s.health = Demo::health();
         // card states and counts
         let ws = s.workers().to_vec();
         assert_eq!(s.card_state(&ws[0]), HCardState::Healthy);

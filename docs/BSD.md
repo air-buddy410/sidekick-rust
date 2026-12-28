@@ -217,7 +217,10 @@ Angka `auto`, `report`, dan `last` di atas contoh bentuk, bukan hasil ukur.
   keluaran layar `mo purge --dry-run` dan `mo clean --dry-run`, bukan dari berkas berformat tetap: keduanya tidak
   muncul di `groups` sampai TRD T-12 lulus (IPD T29).
 - `last`: pembersihan terakhir di mesin itu, null kalau belum pernah. `trigger`: `auto` atau `manual`. `freedBytes` =
-  selisih `diskFreeBytes` sesudah dan sebelum, minimal 0.
+  selisih `diskFreeBytes` sesudah dan sebelum, minimal 0. Sejak 28-12 (U146, U147): `error` (teks, hanya kalau `exit`
+  bukan 0); `autoFailed` (hanya `true`, selain itu tidak ada): ada pembersihan otomatis yang gagal dan sejak itu belum
+  ada yang berhasil; dan, di worker, `work` = `{"removed","bytes","kept"}`: folder kerja yang dibuang, ukurannya, dan
+  yang tinggal (tidak ada kalau pemeriksaannya putus; daftar berkas terbuka tidak terbaca = semua folder di `kept`).
 - `state/clean/<mesin>.json` = satu objek `machines[]`, ditulis utuh lalu `mv`. App membaca berkas ini.
 Sumber angka (temuan penyusun): `mo clean --dry-run` menulis `~/.config/mole/clean-list.txt`, satu path per baris
 dengan ukuran sesudah `#` dan baris penutup `# Items: N` (`mole:bin/clean.sh:49`); pada dry-run 15:39 jumlah baris
@@ -250,12 +253,12 @@ Ukuran yang dibebaskan disimpan di `last.freedBytes` (§7.2), bukan di `jobs.jso
 ### 7.6 Kontrak CLI tambahan
 | Perintah | Keluaran | Kode keluar |
 |---|---|---|
-| `sidekick clean check [host\|<worker>] [--json]` | satu baris per mesin, atau §7.2. Tanpa nama = semua mesin. Tidak menghapus apa pun | 0; 1 ada mesin `no-mole` atau `failed`; 2 nama tak dikenal atau salah pakai |
+| `sidekick clean check [host\|<worker>] [--json]` | satu baris per mesin, atau §7.2; pembersihan terakhir yang gagal tampil dengan sebabnya. Tanpa nama = semua mesin. Tidak menghapus apa pun | 0; 1 ada mesin `no-mole` atau `failed`; 2 nama tak dikenal atau salah pakai |
 | `sidekick clean run [host\|<worker>]` | per mesin: ukuran yang dibebaskan dan sisa disk. Tanpa nama = semua mesin, satu per satu | 0 selesai, termasuk tidak ada yang perlu dibersihkan; 1 gagal; 4 tidak dijalankan karena mesin sibuk atau off; 2 salah pakai |
 | `sidekick clean run --all <mesin>` (R47, usulan) | daftar golongan lapor, lalu meminta nama mesin diketik | seperti `run`; 2 kalau stdin bukan terminal atau nama tidak cocok |
 - Exit 1 pada `run` berarti salah satu: Mole tidak ketemu, blok daftar lindung tidak tertulis, daftar dry-run tidak
   lolos cek §7.2, `mo` keluar bukan 0, atau batas waktu. Pada tiga sebab pertama `mo` tidak dijalankan tanpa
-  `--dry-run`.
+  `--dry-run`. Sejak 28-12 juga: folder kerja worker tidak bisa diperiksa, walau Mole berhasil (U147).
 - `[USUL]` U30: kode 4 baru, supaya `watch` dan bot bisa membedakan coba lagi nanti dari gagal. `claim` tetap 1 untuk
   worker terkunci (§6.6).
 - `doctor` menambah satu baris `mole` per mesin: host dengan perbaikan `brew install mole`, worker dengan perbaikan
@@ -526,6 +529,8 @@ Catatan build: `expiresAt` login Claude dalam milidetik (TRD T-24); nilai di ata
   `thermal.source` `pmset` tingkat Heavy tidak ada, jadi `thermal` masuk `warn[]` saat `level` `warning`.
   Butir baru (PRD K25): `sleepDisabled` (true), selama aktif dan juga saat dipasang di luar Sidekick (sejak 1.3.2 hanya kalau `sleepAuto` false, §10.1). `[USUL]` U79:
   butir ini hanya mengirim Telegram kalau `sleepAuto` false; semua butir lain mengirim seperti biasa.
+  Butir `clean` (U147, 28-12): pembersihan otomatis worker itu gagal dan sejak itu belum ada yang berhasil
+  (`last.autoFailed` di `state/clean/<worker>.json`, §7.2).
 - `health --json` = `{"ts","workers":[…]}`. Berkas ditulis utuh lalu `mv`. App host membaca berkasnya.
 
 ### 9.5 Keluaran `sidekick stats --json`
@@ -798,6 +803,8 @@ jawaban pemilik per butir); kontrak yang berubah karenanya bertanda K32.
 | Kunci | Tipe | Bawaan | Kebutuhan | Status |
 |---|---|---|---|---|
 | `run.vpnMaxMB` | int 0–102400 | 50 | R114 | ambang K31; nama kunci usulan penyusun (diminta K31). `run` lewat jalur `vpn` hanya dikirim kalau ukuran kiriman di bawah nilai ini. 1 MB = 1 048 576 byte. 0 = tanpa batas (perilaku 1.3.4). K32: 0 hanya mematikan batas ukuran; batas waktu kirim 120 dtk (§11.4) tetap berlaku, kecuali PRD Q66 dijawab dengan usulnya. Hanya di config host. Nilai lain ditolak `config set` dengan kode 2 |
+| `run.minDiskGB` | int 0–1000 | 15 | U148 | usulan 27-12, ditinjau lewat PR. Worker dengan sisa disk di bawah nilai ini tidak menerima job; tanpa worker lain, atau yang lain sibuk dan `queue.waitMinutes` 0, `run` keluar 4 dan tercatat `rejected`. 0 = tanpa batas. Hanya di config host |
+
 App 1.3.4 mempertahankan kunci tingkat atas yang tidak ia kenal saat menyimpan Pengaturan (§10.2), jadi `run`
 tidak hilang di mesin yang app-nya belum diperbarui.
 

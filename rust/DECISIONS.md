@@ -628,6 +628,10 @@ Parity target is still the v1.4.5 Swift sources. D2 adds the windowless state an
   (Machines cell)`, `T97 app: · auto mark only when JobRecord.auto is true (History)`, `T97 no other app source
   prints the mark`) because `rust/app/Sources/*.swift` does not exist. `rust/spec` and `rust/tests` (outside
   `tests/compat`) had no old-repo URL to change.
+- **Compat harness and `run.minDiskGB` (2026-12-28, U148)**: the harness's fake workers read this Mac's real `df`, so
+  with less than 15 GB free here the queue section adds 5 FAILs (4 in AC55 and its turn check, 1 in AC58) with
+  `below run.minDiskGB` on stderr. Not a product bug: free disk space, or put a `df` that reports more ahead on PATH.
+  `rust/tests/compat/` stays untouched.
 - **AC14 near local midnight (time-sensitive harness fixture, not a product bug)**: the T14 fixtures take
   `N=$(date +%s)` and stamp done cards within the last two minutes (`t_don` N-60, `oc-done` N-100, `cc-done`
   N-120; `cli.sh:372,401,421-422`). Both the Rust CLI (`day0()` in `src/main.rs`) and bash 1.4.5
