@@ -63,13 +63,16 @@ list=$(parse)
 if [ "$mode" = check ]; then
   sums "$list" | grep -v mismatch; printf 'partial\t%s\n' "$([ $DRC = 0 ] && echo 0 || echo 1)"; exit 0
 fi
-ni=$(awk -F'\t' '$3=="ni"{print $1}' <<< "$list")
-if [ -n "$ni" ]; then
-  block "$@" $ni   # shortcut: splits on spaces in paths; a spaced path stays reported, not protected. Use an array if seen.
+# Temp folders come and go between two dry runs, so newly listed paths join the protected ones, up to 3 times.
+P=(); ni() { awk -F'\t' '$3=="ni"{print $1}' <<< "$list"; }
+for _ in 1 2 3; do
+  [ -n "$(ni)" ] || break
+  while IFS= read -r p; do P+=("$p"); done <<< "$(ni)"
+  block "$@" "${P[@]}"
   dry || fail "second dry run wrote no list (exit $DRC)"
   list=$(parse)
-  ! awk -F'\t' '$3=="ni"' <<< "$list" | grep -q . || fail "paths outside git-ignore still listed after protecting them"
-fi
+done
+[ -z "$(ni)" ] || fail "paths outside git-ignore still listed after protecting them"
 [ $DRC = 0 ] || fail "dry run incomplete (exit $DRC); nothing deleted"
 ! sums "$list" | grep -q mismatch || fail "dry run list and item count differ; nothing deleted"
 sudo -n true 2> /dev/null && fail "a sudo session is active; refusing so Mole stays user-level"
@@ -93,6 +96,46 @@ own=$(tail -n +$((o0 + 1)) "$O" 2>/dev/null | awk -F' REMOVED ' 'NF > 1 && /\(ow
 [ "$own" = 0 ] || fail "Mole owner command removed $own path(s) outside known caches; see $O"
 [ "$un" = 0 ] || fail "Mole removed $un path(s) the dry run did not list; see $O"
 [ $r = 0 ] || fail "mo clean exit $r"
+"####;
+
+/// Run folders a worker no longer needs (R115 keeps the syncExclude names for the next run, so node_modules of closed
+/// projects pile up). Arguments: the syncExclude names. A folder goes when nothing but those names is inside, its last
+/// job ended over 3 days ago (`wclean` dates it), no pid is alive and no file is open. A job can still start after
+/// these checks, so the folder first gets another name (that job makes its own), only entries called exactly like an
+/// argument are removed, and `rmdir` takes the empty folder. Anything else inside may be results that were never
+/// pulled: the folder is counted, never removed, and keeps its new name, because the next job of that project sends to
+/// the old one with `rsync --delete`.
+/// Prints `work <removed> <bytes> <kept>`; exits 1 when folders stayed because the open files could not be listed.
+/// The caller holds the worker's `--exclusive` claim.
+const WORK_SH: &str = r####"set -u
+n=0; b=0; k=0
+cd ~/.sidekick/work 2>/dev/null || { printf 'work\t0\t0\t0\n'; exit 0; }
+W=$(pwd -P)
+# This shell stands in $W, so a list without $W itself is a list lsof could not make: then every folder counts as open
+# and the last line fails. So does a list cut off after 120 s (lsof can hang on a share that went away).
+open=$(perl -e 'alarm shift; exec @ARGV or exit 127' 120 lsof -w -u "$(id -u)" -Fn 2>/dev/null) || open=
+grep -qxF "n$W" <<< "$open" || open=
+keep=(); for x in "$@"; do keep+=(! -name "$x"); done
+for d in * .[!.]*; do
+  [[ $d =~ ^(\+[0-9]+-)?[A-Za-z0-9._-]+$ && $d != *.pid ]] || continue   # a run folder, or one renamed below
+  [ -d "$d" ] && [ ! -L "$d" ] || continue
+  if [ -n "$open" ] && [ -n "$(find "$d" -maxdepth 0 -mtime +3)" ] &&
+    x=$(find "$d" -mindepth 1 -maxdepth 1 ${keep[@]+"${keep[@]}"}) && [ -z "$x" ] &&
+    ! kill -0 "$(cat "$d.pid" 2>/dev/null || echo x)" 2>/dev/null &&
+    ! awk -v p="n$W/$d" '$0 == p || index($0, p "/") == 1 {f = 1} END {exit !f}' <<< "$open"; then
+    case $d in (+*) q=$d ;; (*) q=+$$-$d ;; esac   # `run` never puts a + in a folder name, so no job uses this one
+    if [ "$q" = "$d" ] || mv "$d" "$q"; then
+      s=$(du -sk "$q" | cut -f1)
+      for x in "$@"; do
+        case $x in ('' | . | .. | */*) ;; (*) rm -rf "./$q/$x" ;; esac
+      done
+      if rmdir "$q"; then n=$((n + 1)); b=$((b + s * 1024)); continue; fi
+    fi
+  fi
+  k=$((k + 1))
+done
+printf 'work\t%s\t%s\t%s\n' "$n" "$b" "$k"
+[ -n "$open" ] || [ "$k" = 0 ]
 "####;
 
 struct CleanState {
@@ -217,20 +260,25 @@ fn clean_exec(
             }
         })
         .collect();
-    let mut cmd = if m == "host" {
-        let mut c = Command::new("bash");
-        c.args(["-s", "--", mode]).args(&args);
-        c
-    } else {
-        let _ = i;
-        let conn = conn.expect("worker connection");
-        let mut remote = format!("bash -s -- {mode} ");
-        for a in &args {
+    let _ = i;
+    let conn = (m != "host").then(|| conn.expect("worker connection"));
+    bash_s(CLEAN_SH, &[&[mode.to_string()], &args[..]].concat(), conn)
+}
+
+/// `bash -s` with `script` on stdin, here or on a worker: its stdout and exit code.
+fn bash_s(script: &str, args: &[String], conn: Option<&Conn>) -> (String, i32) {
+    let mut cmd = if let Some(conn) = conn {
+        let mut remote = "bash -s -- ".to_string();
+        for a in args {
             remote.push_str(&crate::sq(a));
             remote.push(' ');
         }
         let mut c = Command::new("ssh");
         c.args(conn.opts()).arg(&conn.host).arg(remote);
+        c
+    } else {
+        let mut c = Command::new("bash");
+        c.args(["-s", "--"]).args(args);
         c
     };
     let mut child = match cmd
@@ -243,7 +291,7 @@ fn clean_exec(
         Err(_) => return (String::new(), 1),
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(CLEAN_SH.as_bytes());
+        let _ = stdin.write_all(script.as_bytes());
     }
     use std::os::unix::process::ExitStatusExt;
     match child.wait_with_output() {
@@ -340,6 +388,14 @@ fn row_text(o: &Map<String, Value>) -> String {
             x => x.to_string(),
         };
         s.push_str(&format!("  error: {t}"));
+    }
+    if let Some(l) = o.get("last")
+        && l["exit"].as_i64().is_some_and(|x| x != 0)
+    {
+        let e = l["error"]
+            .as_str()
+            .map_or_else(|| format!("exit {}", l["exit"]), Into::into);
+        s.push_str(&format!("  last cleanup failed: {e}"));
     }
     s
 }
@@ -479,6 +535,10 @@ pub fn clean(ctx: &Ctx, args: &[String]) -> i32 {
                     continue;
                 }
             };
+            // before Mole, so a Mole that fails does not keep the old run folders
+            let work = conn
+                .as_ref()
+                .map(|c| bash_s(WORK_SH, &ctx.excludes(), Some(c)));
             let (mut out, mut r) = clean_exec(ctx, "run", m, wi, conn.as_ref());
             if out.lines().any(|l| l.starts_with("mole\t-")) {
                 r = 1;
@@ -486,6 +546,13 @@ pub fn clean(ctx: &Ctx, args: &[String]) -> i32 {
             }
             if out.lines().any(|l| l.starts_with("err\t")) {
                 r = 1;
+            }
+            if let Some((_, w)) = &work
+                && *w != 0
+                && r == 0
+            {
+                r = 1;
+                out.push_str(&format!("\nerr\told run folders not checked (exit {w})"));
             }
             let _ = Command::new(&exe)
                 .args(["release", &id, "--exit", &r.to_string()])
@@ -509,6 +576,26 @@ pub fn clean(ctx: &Ctx, args: &[String]) -> i32 {
                 );
                 last.insert("freedBytes".into(), freed_val.clone());
                 last.insert("exit".into(), Value::from(r));
+                if r != 0 {
+                    last.insert(
+                        "error".into(),
+                        o.get("error").cloned().unwrap_or(Value::Null),
+                    );
+                    // a failure by hand does not clear the warning of an automatic one; only a cleanup that works does
+                    if st.auto || o["last"]["autoFailed"] == true {
+                        last.insert("autoFailed".into(), Value::Bool(true));
+                    }
+                }
+                let n: Vec<Value> = work
+                    .iter()
+                    .flat_map(|(w, _)| w.trim().split('\t').skip(1).map(num_value))
+                    .collect();
+                if let [removed, bytes, kept] = &n[..] {
+                    last.insert(
+                        "work".into(),
+                        serde_json::json!({"removed": removed, "bytes": bytes, "kept": kept}),
+                    );
+                }
                 o.insert("last".into(), Value::Object(last));
             }
             clean_save(ctx, m, &obj);

@@ -79,6 +79,7 @@ In the host config unless noted. The full reference is in `docs/BSD.md`.
 | `quota.keychain` | false | read the Claude Code login from the Keychain; `quota --keychain` turns it on |
 | `quota.claudeConfigDir` | not set | absolute path of a Claude Code config folder other than `~/.claude` |
 | `run.vpnMaxMB` | 50 | 1.3.5, host: `run` over a worker's vpn path sends only under this many MB (after `syncExclude`) and stops a send after 120 s; else another worker or the host (`vpn-large`, `vpn-slow`). 0 = no size or time limit. 0-102400 |
+| `run.minDiskGB` | 15 | host: a worker with less than this many GB free gets no job; another worker takes it, else `run` exits 4 and nothing runs. 0 = no limit. 0-1000 |
 | `worker.keepAwake` | false | worker config: keep awake on power while the app runs |
 | `worker.disableSleep` | true | worker config: `awake` holds sleep off while the switch is on (needs `awake rule`; without it only a warning). false = off. On by default since 1.3.1: tested on one MacBook Air (macOS 27.2), switch off/on and quit/reopen; the below-20% battery guard is not tested yet. From 1.3.5 only on power; on battery it holds only while a job runs (`job`), otherwise `on-battery`. The app writes the user's choice either way; no key = the default |
 | `update.auto` | true | 1.3.3, any Mac: check for a new release at most once a day (`watch` on the host, the app otherwise). Installs nothing |

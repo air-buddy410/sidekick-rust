@@ -3,6 +3,16 @@
 What changed in each Sidekick release. Requirement and test identifiers (U, AC, T) point into `docs/`.
 Earlier releases are on the [Releases](https://github.com/air-buddy410/sidekick/releases) page.
 
+## Unreleased
+
+- **Memory**: the main window no longer grows while it is open. Every draw gets a new container, and copies that
+  arrive while the Mac is busy cost one draw, of the newest (`rust/app/tools/memory.sh`).
+- **Cleanup on workers**: paths with spaces and temp folders born during the dry run are protected; old run folders
+  that hold only `syncExclude` names are removed after 3 days; a failed automatic cleanup shows as a warning on the
+  worker until one works.
+- **Full disk**: a worker with less than `run.minDiskGB` (15) GB free gets no job; `run` exits 4 when no other worker
+  has room.
+
 ## 1.4.7 — 2026-12-23
 
 - **Claude work on the board**: the `claude-code` source reads Claude Code sessions from every Claude Code config

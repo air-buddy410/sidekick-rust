@@ -189,6 +189,11 @@ fn hjson(ctx: &Ctx, name: &str, st: &str, out: &str, prev: Option<&Value>, now: 
     if sleep_disabled && !sleep_auto {
         warn.push("sleepDisabled".into());
     }
+    // an automatic cleanup nobody watched; the next one that works (auto or by hand) clears it
+    let clean = crate::node::json_file(&ctx.st.join("clean").join(format!("{name}.json")));
+    if clean.is_some_and(|c| c["last"]["autoFailed"] == true) {
+        warn.push("clean".into());
+    }
     let pboot = prev
         .and_then(|p| p.get("bootAt"))
         .and_then(Value::as_str)

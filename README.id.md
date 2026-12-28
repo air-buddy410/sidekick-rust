@@ -256,6 +256,9 @@ job-nya di worker, menarik yang sudah ada, lalu mengosongkan folder kerja kecual
 sedang tidak terjangkau dibersihkan begitu menjawab lagi. Di jalur VPN share tidak di-mount, jadi `doctor` hanya
 memberi peringatan.
 
+Worker dengan sisa disk di bawah `run.minDiskGB` (bawaan 15) GB tidak menerima job: worker lain yang mengambil, atau
+`run` memberi tahu lalu keluar dengan kode 4 tanpa menjalankan apa pun. `run.minDiskGB: 0` mematikan batas ini.
+
 ### Membuka app yang tidak dinotarisasi
 
 Sidekick proyek open source pribadi, jadi build-nya ditandatangani ad hoc dan tidak dinotarisasi. Salinan yang kamu bangun sendiri terbuka biasa.

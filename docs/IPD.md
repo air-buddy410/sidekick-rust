@@ -995,3 +995,25 @@ retensi/atribusi interval dan jalur web worker yang diperjelas audit harus dihit
 
 ### Rilis dan jalan mundur v1.4.5
 - Sama dengan v1.4.4: `Info.plist` 1.4.5 build 26, `VERSION` 1.4.5, tag `v1.4.5`. Jalan mundur `sidekick update back`.
+
+## Belum dirilis (28-12): pembersih worker dan disk penuh (PRD §47)
+| ID | Tugas | Kebutuhan | Status |
+|---|---|---|---|
+| T112 | `CLEAN_SH` (spasi, 3 putaran), `WORK_SH`, butir `clean` di `warn[]`, `run.minDiskGB`, teks app dua bahasa, tes AC123–AC126 | U145–U148 | kode dan tes selesai 28-12; ditinjau lewat PR |
+| T113 | `ui::fresh`, `put_next`, `rust/app/tools/memory.sh` (AC127) | U149 | kode selesai 28-12; ditinjau lewat PR |
+
+### Pengujian
+- 28-12: dijalankan pada `23888fb`, 9 dari 11 tes `rust/tests/clean.rs` dan kedua tes disk di `rust/tests/run.rs`
+  gagal; di cabang ini semuanya lulus. Dua yang lulus di `23888fb`
+  (`a_sync_exclude_pattern_or_path_removes_nothing`, `a_slot_used_today_stays_however_old_the_project_is`) menjaga
+  penghapusan folder, yang belum ada di sana; keduanya gagal pada versi awal cabang ini.
+- 28-12, `cli.sh` dan spec dibandingkan dengan `23888fb` di Mac yang sama: tidak ada FAIL baru. Jumlahnya bergantung
+  pada Mac: 8 FAIL di satu Mac (daftar `rust/DECISIONS.md`), 16 di Mac lain, ditambah kasus spec
+  `c1-quota-worker-excluded`; semuanya juga gagal di `23888fb` di Mac itu. `v14.sh`: 3 FAIL, sama dengan daftar
+  `rust/DECISIONS.md`. Kalau sisa disk Mac di bawah 15 GB, `cli.sh` menambah 5 FAIL di bagian antrean (U148 membaca
+  `df` asli).
+- 28-12, AC127: `memory.sh` gagal di `23888fb` dan lulus dengan T113. Uji papan aktif 3 jam: 82 MB di awal, 131 MB di
+  menit 120, 105 MB di akhir. Naik di dua jam pertama dan berhenti di jam ketiga; lebih lama dari itu belum diuji.
+
+### Rilis dan jalan mundur
+- Nomor versi belum dinaikkan. Jalan mundur `sidekick update back`; `run.minDiskGB: 0` mematikan batas disk saja.

@@ -4479,6 +4479,16 @@
         }
       }
     },
+    "Rejected · worker disk almost full": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ditolak · disk worker hampir penuh"
+          }
+        }
+      }
+    },
     "Release": {
       "localizations": {
         "id": {
@@ -4776,6 +4786,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Cari label, perintah, atau folder"
+          }
+        }
+      }
+    },
+    "See why in Terminal: sidekick clean check %@": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lihat sebabnya di Terminal: sidekick clean check %@"
           }
         }
       }
@@ -5588,6 +5608,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Login Claude Code di Mac ini ada di Keychain. macOS bertanya sekali; Sidekick hanya membaca kuota."
+          }
+        }
+      }
+    },
+    "The automatic cleanup failed": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pembersihan otomatis gagal"
           }
         }
       }
@@ -6513,6 +6543,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Jawabanmu"
+          }
+        }
+      }
+    },
+    "a failed cleanup": {
+      "localizations": {
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "pembersihan yang gagal"
           }
         }
       }

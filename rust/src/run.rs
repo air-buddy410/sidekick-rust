@@ -495,9 +495,41 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
         }
     };
     let on_vpn = |p: &Pick| p.conn.as_ref().is_some_and(|c| c.path == "vpn");
+    let min_gb: u64 = ctx
+        .conf
+        .get("run.minDiskGB")
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(15);
+    // A worker whose disk fills up breaks every job on it. Some(GB free) = under the limit; unreadable = send as before.
+    let disk_low = |p: &Pick| {
+        let c = p.conn.as_ref().filter(|_| min_gb != 0)?;
+        let kb: u64 = c
+            .out("df -k ~ | awk 'NR==2{print $4}'")
+            .trim()
+            .parse()
+            .ok()?;
+        (kb < min_gb * 1_048_576).then_some(kb / 1_048_576)
+    };
+    let reject_low = |name: &str, gb: u64| -> ! {
+        ctx.rec(&format!(
+            "{{\"id\":{},\"event\":\"end\",\"ts\":{},\"cmd\":{},\"dir\":{},\"machine\":null,\"exit\":4,\"durationMs\":0,\"status\":\"rejected\"}}",
+            js(&job),
+            js(&iso(now_s())),
+            js(&cmdline),
+            js(&src)
+        ));
+        die(
+            4,
+            &format!("{name} has {gb} GB free, below run.minDiskGB ({min_gb} GB); not run"),
+        )
+    };
+    let mut low: Option<(String, u64)> = None;
     // K32 U106 (Q60, Q64): a vpn worker the folder is too big for leaves the candidates; pick again from the others.
+    // So does a worker with a nearly full disk.
     while let Some(i) = p.idx {
-        if !(on_vpn(&p) && size.big(ctx, &src, &ex)) {
+        if let Some(gb) = disk_low(&p) {
+            low = Some((ctx.name(i).to_string(), gb));
+        } else if !(on_vpn(&p) && size.big(ctx, &src, &ex)) {
             break;
         }
         ctx.unlock(&p.slot, me());
@@ -519,8 +551,18 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
         }
         let left = p.cands.iter().any(|x| !skip.contains(x));
         if p.idx.is_none() && !skip.is_empty() && (p.why == "all-off" || !left) {
+            if let Some((name, gb)) = &low {
+                reject_low(name, *gb);
+            }
             p.why = "vpn-large".into();
         }
+    }
+    // no queue, one worker too full and the others busy: rejected, as when every worker is too full
+    if p.why == "all-busy"
+        && ctx.qmin() == 0
+        && let Some((name, gb)) = &low
+    {
+        reject_low(name, *gb);
     }
     // K36 Q72: an automatic job never takes the host while a worker is up: queue 0 = exit 4, too big for vpn = exit 1.
     const VPN_BIG: &str = "too big to send over vpn (run.vpnMaxMB), not run";
@@ -552,6 +594,12 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
                     why: p.pwhy.clone(),
                     ..p
                 };
+                // shortcut: a disk that filled up while waiting rejects the job without trying the other workers;
+                // pick again here if owners run several workers.
+                if let Some(gb) = disk_low(&p) {
+                    ctx.unlock(&p.slot, me());
+                    reject_low(ctx.name(i), gb);
+                }
                 if on_vpn(&p) && size.big(ctx, &src, &ex) {
                     // its path changed while waiting
                     ctx.unlock(&p.slot, me());
@@ -570,6 +618,9 @@ pub fn run(ctx: &Ctx, args: &[String]) -> i32 {
                 exit(4);
             }
             Err((_, at)) => {
+                if let Some((name, gb)) = &low {
+                    reject_low(name, *gb); // still up, only too full
+                }
                 // R86: every worker it waited for went off -> the host, as v1.2
                 (qat, t0) = (Some(at), now_ms());
                 (p.idx, p.why) = (None, "all-off".into());

@@ -1856,3 +1856,31 @@ tetap di TRD/BSD, bukan keputusan pemilik.
 - AC122 (U144): fixture `cli/tests/cli.sh` — `brew cleanup (owner command: 15.3MB)` lolos, `$CH/Documents
   (owner command: rogue)` tetap exit 1.
 - Jejak: TRD §19.14, IPD T111.
+
+## 47. Belum dirilis (28-12): pembersih worker dan disk penuh
+- Sumber: pemakaian 1.4.7 pada 27-12. Status: usulan maintainer, ditinjau lewat PR.
+- Masalah: pembersihan otomatis di worker gagal tanpa ada yang tahu, salinan proyek lama di `~/.sidekick/work`
+  tidak pernah dibuang, dan job tetap dikirim ke worker yang disknya hampir penuh.
+- U145 (wajib): path berisi spasi dilindungi utuh. Path yang baru muncul di antara dua uji kering ikut dilindungi,
+  paling banyak 3 kali; sesudah itu `clean run` tetap berhenti tanpa menghapus.
+- U146 (wajib): `clean run <worker>` membuang folder kerja yang isinya hanya nama `syncExclude`, yang job terakhirnya
+  selesai lebih dari 3 hari lalu, tanpa pid hidup dan tanpa berkas terbuka. Hanya nama itu yang dihapus, dibaca
+  harfiah dan bukan sebagai pola. Isi lain, juga yang baru masuk selagi folder dibersihkan, bisa jadi hasil yang belum
+  tertarik: tidak dihapus, hanya dihitung. Folder yang kemasukan isi selagi dibersihkan tinggal di nama yang tidak
+  dipakai job, jadi job berikutnya dari proyek yang sama tidak menghapusnya. Daftar berkas terbuka tidak terbaca =
+  tidak ada folder yang dihapus dan pembersihan gagal (U147).
+- U147 (wajib): pembersihan otomatis yang gagal menjadi peringatan kesehatan worker sampai satu pembersihan berhasil;
+  kegagalan berikutnya, otomatis atau dengan tangan, tidak menghilangkannya. Folder kerja yang tidak bisa diperiksa
+  juga berarti gagal, termasuk kalau daftar berkas terbuka tidak terbaca; worker tanpa folder kerja tidak gagal karena
+  itu. Sebabnya terlihat lewat `clean check`, yang tidak menghapus apa pun.
+- U148 (usulan): `run` tidak mengirim job ke worker dengan sisa disk di bawah `run.minDiskGB` (bawaan 15,
+  0 = mati). Worker lain yang cukup mengambilnya; kalau tidak ada, job ditolak dengan kode 4 dan tidak pindah ke host.
+  Begitu juga kalau worker lain itu sibuk dan antrean mati (`queue.waitMinutes` 0).
+- U149 (wajib): memori app tidak terus tumbuh selama jendela utama terbuka. Terukur 12 GB di satu worker
+  dengan 1.4.7. AC127: `rust/app/tools/memory.sh` lulus, dan uji papan aktif minimal 2 jam datar.
+- Di luar lingkup: daftar cache yang diizinkan, ambang `clean.thresholdGB`, folder kerja berisi hasil.
+- AC123 (U145), AC124 (U146), AC125 (U147): `rust/tests/clean.rs`. AC126 (U148):
+  `a_worker_with_a_full_disk_gets_no_job` dan `a_full_disk_and_a_busy_worker_without_a_queue_reject_the_job` di
+  `rust/tests/run.rs`.
+- Jejak: TRD §19.15–§19.16, BSD §7.2, §9.4, §11.2, AFD §10, DBD §27, IPD T112–T113. U149 tidak mengubah data, alur,
+  atau rupa.

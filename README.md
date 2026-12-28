@@ -253,6 +253,9 @@ on the host (`vpn-large`, `vpn-slow`). `run.vpnMaxMB: 0` turns off both limits. 
 the worker, pulls what is there, and empties the work folder except the `syncExclude` names; a worker that is away
 then is cleaned the next time it answers. On the VPN path the share is not mounted, so `doctor` only warns about it.
 
+A worker with less than `run.minDiskGB` (default 15) GB free gets no job: another worker takes it, or `run` says so and
+exits 4 without running anything. `run.minDiskGB: 0` turns the limit off.
+
 ### Opening an app that is not notarized
 
 Sidekick is a personal open-source project, so builds are signed ad hoc and not notarized. A copy you built yourself opens normally. A copy downloaded

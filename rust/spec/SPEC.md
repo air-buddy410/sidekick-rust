@@ -76,7 +76,8 @@ state and output, so the app and the existing harness keep working. The user run
   `SIDEKICK_MO_PATHS`, `SIDEKICK_VIA` / `SIDEKICK_ACTOR` (actions.jsonl), `CODEX_HOME`, `XDG_DATA_HOME`.
 - Files: `config.json` (`version`, `role` host|worker, `dataRoot`, `workers[]` with `name`, `lan`,
   `cable`, `vpn`, `tags`, `maxJobs` 1-8 (default 2), `kind`; `queue.waitMinutes` (default 60, 0 = no
-  queue), `run.vpnMaxMB` (default 50, 0 = no limit), `syncExclude` (default `node_modules`, `.DS_Store`),
+  queue), `run.vpnMaxMB` (default 50, 0 = no limit), `run.minDiskGB` (default 15, 0 = no limit),
+  `syncExclude` (default `node_modules`, `.DS_Store`),
   `pollSeconds`, `forwardPorts`, `share.url`, `tools.exclude`, `tools.versions[]`, `files[]`,
   `web.port`, `auto.patterns[]`, `auto.projects{}`, `update.auto`, `update.syncWorkers`),
   `config.json.bak`/`config.json.baru` during `config set`, `~/.ssh/config` (find-vpn, with `.bak-sidekick`),
@@ -119,7 +120,9 @@ state and output, so the app and the existing harness keep working. The user run
   `~/.sidekick/work/<name>-<md5 8>[-<slot>]`, results pulled back with `rsync -a -u`, the copy cleaned
   except `syncExclude`) or on the host (`fallback: true`); one line on stderr says why it is on the host.
   Exit 3 outside `dataRoot` or not writable (recorded `rejected`), 4 after waiting `queue.waitMinutes`
-  (recorded `expired`, run nowhere), 130 when stopped by INT/TERM/HUP (recorded `interrupted`).
+  (recorded `expired`, run nowhere) or when every worker that is up has less than `run.minDiskGB` free, or
+  one has and the others are busy with `queue.waitMinutes` 0 (recorded `rejected`, run nowhere), 130 when
+  stopped by INT/TERM/HUP (recorded `interrupted`).
 - `claim`: the job id on stdout. `release`: nothing. `switch`: `<worker>: on|off`.
 - `check`: one line per worker, `<name> on <path>` | `<name> off manual` | `<name> off unreachable <since>`
   | `<name> off locked <since>`; exit 0 when one is on, 1 otherwise.
@@ -173,10 +176,12 @@ state and output, so the app and the existing harness keep working. The user run
   file `{ts, sources}`), or text lines `<machine> <source> <state>[ (<error>)]` with window/credits lines,
   or `<machine> <state> no CLI logged in`; `state/quota.json` and worker file mode 600.
 - `clean`: `state/clean/<machine>.json` `{name, state, mole, diskFreeBytes, below, checkedAt, partial,
-  auto{bytes, items}, report{bytes, items, groups}, error, last{ts, trigger, freedBytes, exit}}`; `check`
-  prints per machine `state  mole [version]  free N GB [cleanable …] [kept …] [partial] [error: …]` or the
+  auto{bytes, items}, report{bytes, items, groups}, error, last{ts, trigger, freedBytes, exit,
+  error (failed only), autoFailed (true from a failed `--auto` cleanup until one works, else absent),
+  work{removed, bytes, kept} (workers: old run folders)}}`; `check` prints per machine `state  mole [version]
+  free N GB [cleanable …] [kept …] [partial] [error: …] [last cleanup failed: …]` or the
   `{ts, thresholdGB, machines[]}` JSON; `run` prints `<machine>: freed X GB, Y GB free` (exit 4 when busy/off,
-  1 when failed, 0 ok).
+  1 when failed or a worker's old run folders could not be checked, 0 ok).
 - `telegram`: `set` saves the token and prints the bot username hint; `link` writes `telegram.chatId` and
   prints `linked chat <id>`; `test` sends one message (no output); `set` exit 2 on a malformed/rejected
   token, `link`/`test` exit 1 when no token/chat/message.

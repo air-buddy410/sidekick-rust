@@ -4,7 +4,7 @@
 use crate::canvas::{Chip, Flip, Root, accent_fill};
 use crate::panel::{fix_button, release_confirm, services, topology};
 use crate::ui::{
-    Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, animate, clear, color, digits, font, frame,
+    Act, Cx, Surface, UI, Ui, WINDOW_BASE, Wt, animate, color, digits, font, frame, fresh,
     key_equivalent, mark_failures_seen, mono, mtm, ns, perform, put, reduce_motion, runs,
     symbol_tinted,
 };
@@ -354,11 +354,10 @@ fn layout(u: &mut Ui) {
         let b = wn.root.bounds().size;
         let (w, h) = (b.width, b.height);
         wn.size.set((w, h));
-        clear(&wn.bg);
         frame(&wn.bg, 0.0, 0.0, w, h);
-        put(&wn.bg, &cx.boxed(cx.th.canvas, 0.0), 0.0, 0.0, w, h);
-        clear(&wn.side);
-        sidebar(&mut cx, &wn.side, h, u.page);
+        let bg = fresh(&wn.bg, w, h);
+        put(&bg, &cx.boxed(cx.th.canvas, 0.0), 0.0, 0.0, w, h);
+        sidebar(&mut cx, &fresh(&wn.side, SIDE, h), h, u.page);
         let open = wn.side_open.get();
         let sw = if open { SIDE } else { 0.0 };
         let dw = w - sw;
@@ -378,9 +377,9 @@ fn layout(u: &mut Ui) {
             u.refresh_note.as_deref(),
         );
         wn.scroll.setBackgroundColor(&color(cx.th.canvas));
-        clear(&wn.foot);
+        let foot = fresh(&wn.foot, dw, foot_h);
         if foot_h > 0.0 {
-            crate::screens::footer(&mut cx, &wn.foot, dw, u);
+            crate::screens::footer(&mut cx, &foot, dw, u);
         }
         // the field being typed in stays on the page, so its editor (cursor, IME) survives
         let fields = u.fields.borrow().clone();
@@ -399,36 +398,44 @@ fn layout(u: &mut Ui) {
             (Some(a), Some(b)) if a != b => crate::ui::capture(&wn.doc),
             _ => None,
         };
-        for s in wn.doc.subviews().iter() {
-            let keep = crate::ui::is_fading(&s)
-                || editing.as_deref().is_some_and(|e| {
-                    let e: &NSView = e;
-                    std::ptr::eq(e, &*s)
-                });
-            if !keep {
-                s.removeFromSuperview();
+        let last_page = wn.doc.subviews().firstObject();
+        let doc: Retained<NSView> = match (&last_page, editing.as_deref()) {
+            // shortcut: a field loses its editor when it changes superview, so renders while one is
+            // typed in refill the same container and pile up (see `fresh`); the first render after
+            // the editor ends frees it. Redraw only what changed if typing sessions get long.
+            (Some(p), Some(e)) => {
+                let e: &NSView = e;
+                for s in p.subviews().iter() {
+                    if !crate::ui::is_fading(&s) && !std::ptr::eq(e, &*s) {
+                        s.removeFromSuperview();
+                    }
+                }
+                p.clone()
             }
-        }
+            _ => Retained::into_super(fresh(&wn.doc, dw, body_h)),
+        };
         let ch = match u.page {
-            Page::Overview => overview(&mut cx, &wn.doc, dw, u.w_releasing.as_deref()),
-            Page::History => history(&mut cx, &wn.doc, dw, u.filter, u.sel.as_deref()),
+            Page::Overview => overview(&mut cx, &doc, dw, u.w_releasing.as_deref()),
+            Page::History => history(&mut cx, &doc, dw, u.filter, u.sel.as_deref()),
             Page::Board => crate::pages::board(
                 &mut cx,
-                &wn.doc,
+                &doc,
                 dw,
                 u.all_done,
                 u.stale,
                 u.w_releasing.as_deref(),
             ),
-            Page::Quota => crate::pages::quota(&mut cx, &wn.doc, dw),
-            Page::Workers => crate::pages::workers(&mut cx, &wn.doc, dw),
-            Page::Tools => crate::screens::tools(&mut cx, &wn.doc, dw, &u.forms.tools),
-            Page::Settings => crate::screens::settings(&mut cx, &wn.doc, dw, &u.forms),
-            Page::Setup => crate::screens::setup(&mut cx, &wn.doc, dw, &u.forms),
+            Page::Quota => crate::pages::quota(&mut cx, &doc, dw),
+            Page::Workers => crate::pages::workers(&mut cx, &doc, dw),
+            Page::Tools => crate::screens::tools(&mut cx, &doc, dw, &u.forms.tools),
+            Page::Settings => crate::screens::settings(&mut cx, &doc, dw, &u.forms),
+            Page::Setup => crate::screens::setup(&mut cx, &doc, dw, &u.forms),
         };
-        frame(&wn.doc, 0.0, 0.0, dw, ch.max(body_h));
-        crate::ui::keep_fading(&wn.doc, None);
-        crate::ui::fade_out(&wn.doc, old);
+        for v in [&*wn.doc as &NSView, &doc] {
+            frame(v, 0.0, 0.0, dw, ch.max(body_h));
+        }
+        crate::ui::keep_fading(&doc, last_page.as_deref());
+        crate::ui::fade_out(&doc, old);
         // fields this render did not place leave the page and the cache
         for (k, (f, _)) in &fields {
             if !cx.used.contains(k) {
@@ -441,9 +448,11 @@ fn layout(u: &mut Ui) {
         // S20 over the main window (Window.swift `.sheet`)
         let attached = wn.win.attachedSheet().is_some();
         if u.update_sheet {
-            clear(&wn.sheet_doc);
-            let sh = crate::update::sheet(&mut cx, &wn.sheet_doc);
-            frame(&wn.sheet_doc, 0.0, 0.0, crate::update::WIDTH, sh);
+            let doc = fresh(&wn.sheet_doc, crate::update::WIDTH, 0.0);
+            let sh = crate::update::sheet(&mut cx, &doc);
+            for v in [&wn.sheet_doc, &doc] {
+                frame(v, 0.0, 0.0, crate::update::WIDTH, sh);
+            }
             wn.sheet
                 .setContentSize(NSSize::new(crate::update::WIDTH, sh));
             if !attached {
@@ -1385,6 +1394,7 @@ fn detail(cx: &mut Cx, doc: &NSView, x: f64, y: f64, w: f64, r: &JobRecord) -> f
         Outcome::Failed => tf("Failed · exit %lld", &[&r.exit.unwrap_or(1)]),
         Outcome::Interrupted => t("Interrupted"),
         Outcome::PullFailed => t("Results not pulled"),
+        Outcome::Rejected if r.exit == Some(4) => t("Rejected · worker disk almost full"),
         Outcome::Rejected => t("Rejected · folder outside the data root"),
         Outcome::Expired => t("Expired · not run"),
     };

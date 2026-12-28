@@ -898,3 +898,8 @@ di folder review bersama (di luar repo); QR di 5 PNG siap terbaca Vision.
   ("1 sub-agent", "8 sub-agents"). Ikut dibacakan VoiceOver lewat label kartu yang sudah ada.
 - 1.4.4: label yang sama dipakai di kartu Kanban, omp, dan Orca; tidak ada rupa baru.
 - Status: pilihan maintainer 15-12, belum ditinjau desainer.
+
+## 27. Peringatan pembersihan gagal dan job ditolak (U147, U148; 28-12)
+- Tidak ada rupa baru. Butir kesehatan `clean` memakai baris peringatan yang sama dengan butir lain, simbol
+  `trash.slash`, dan teks perbaikan berisi perintah. Riwayat memakai baris Ditolak yang ada dengan alasan berbeda.
+- Status: pilihan maintainer 28-12, belum ditinjau desainer.

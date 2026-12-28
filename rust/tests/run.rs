@@ -3,6 +3,7 @@
 //! a reader that goes away stops the job) and the v1.4 `--auto` rules that need a live worker.
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,6 +30,15 @@ impl Home {
         if !worker {
             fs::write(t.join("home/state/switch/w1"), "off\nmanual\n").unwrap();
         }
+        // the worker's free disk: `.dfk` in its home, else plenty, so no test depends on this Mac's disk
+        fs::create_dir_all(t.join("bin")).unwrap();
+        let df = t.join("bin/df");
+        fs::write(
+            &df,
+            "#!/bin/sh\nprintf 'h\\nd 0 0 %s\\n' \"$(cat \"$HOME/.dfk\" 2>/dev/null || echo 99999999)\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&df, fs::Permissions::from_mode(0o755)).unwrap();
         Home(t)
     }
 
@@ -41,7 +51,12 @@ impl Home {
             .env("FAKE_ROOT", self.0.join("remote"))
             .env(
                 "PATH",
-                format!("{}:{}", fake.display(), std::env::var("PATH").unwrap()),
+                format!(
+                    "{}:{}:{}",
+                    self.0.join("bin").display(),
+                    fake.display(),
+                    std::env::var("PATH").unwrap()
+                ),
             )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -255,4 +270,101 @@ fn auto_never_takes_the_host_while_a_worker_is_up() {
             .any(|l| l.contains("\"event\":\"start\"") && l.contains("touch ran")),
         "{j}"
     );
+}
+
+/// run.minDiskGB (default 15): a worker with less free gets no job, and the job does not move to the host either;
+/// another worker with room takes it. 0 = no limit; an unreadable number = sent as before.
+#[test]
+fn a_worker_with_a_full_disk_gets_no_job() {
+    let h = Home::new("disk", true);
+    let conf = |run: &str| {
+        fs::write(
+            h.0.join("home/config.json"),
+            format!(
+                r#"{{"version":1,"role":"host","dataRoot":"{}","queue":{{"waitMinutes":0}}{run},"workers":[{{"name":"w1","lan":"w1"}},{{"name":"w2","lan":"w2"}}]}}"#,
+                h.0.join("data").display()
+            ),
+        )
+        .unwrap();
+    };
+    let free = |w: &str, kb: &str| {
+        fs::create_dir_all(h.0.join("remote").join(w)).unwrap();
+        fs::write(h.0.join("remote").join(w).join(".dfk"), kb).unwrap();
+    };
+    let run = |on: &[&str]| {
+        let o = h
+            .sk(&[&["run"], on, &["true"]].concat())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let nine_gb = "9437184";
+    conf("");
+    free("w1", nine_gb);
+    let (rc, err) = run(&["--on", "w1"]);
+    assert_eq!(
+        (rc, err.as_str()),
+        (
+            Some(4),
+            "sidekick: w1 has 9 GB free, below run.minDiskGB (15 GB); not run\n"
+        )
+    );
+    assert!(h.started_on().is_empty());
+    assert!(!h.0.join("remote/w1/.sidekick/work").exists(), "sent");
+    let j = fs::read_to_string(h.0.join("home/state/jobs.jsonl")).unwrap();
+    assert!(
+        j.contains(r#""exit":4,"durationMs":0,"status":"rejected""#),
+        "{j}"
+    );
+
+    assert_eq!(run(&[]).0, Some(0));
+    assert_eq!(h.started_on(), ["w2"]);
+    free("w2", nine_gb);
+    assert_eq!(run(&[]).0, Some(4), "both full");
+
+    conf(r#","run":{"minDiskGB":0}"#);
+    assert_eq!(run(&["--on", "w1"]).0, Some(0));
+    conf("");
+    free("w1", "x");
+    assert_eq!(run(&["--on", "w1"]).0, Some(0));
+    assert_eq!(h.started_on(), ["w2", "w1", "w1"]);
+}
+
+/// Without a queue, one worker too full and the other busy reject the job as well: the host does not take it.
+#[test]
+fn a_full_disk_and_a_busy_worker_without_a_queue_reject_the_job() {
+    let h = Home::new("disk-busy", true);
+    fs::write(
+        h.0.join("home/config.json"),
+        format!(
+            r#"{{"version":1,"role":"host","dataRoot":"{}","queue":{{"waitMinutes":0}},"workers":[{{"name":"w1","lan":"w1","maxJobs":1}},{{"name":"w2","lan":"w2","maxJobs":1}}]}}"#,
+            h.0.join("data").display()
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(h.0.join("remote/w1")).unwrap();
+    fs::write(h.0.join("remote/w1/.dfk"), "9437184").unwrap();
+    let pid = std::process::id().to_string();
+    let mut claim = h.sk(&["claim", "w2", "--label", "hold", "--pid", &pid]);
+    assert!(claim.status().unwrap().success());
+    let before = h.started_on();
+    for args in [
+        &["run", "touch", "ran"][..],
+        &["run", "--auto", "touch", "ran"],
+    ] {
+        let o = h.sk(args).stderr(Stdio::piped()).output().unwrap();
+        assert_eq!(
+            (o.status.code(), &*String::from_utf8_lossy(&o.stderr)),
+            (
+                Some(4),
+                "sidekick: w1 has 9 GB free, below run.minDiskGB (15 GB); not run\n"
+            )
+        );
+    }
+    assert_eq!(h.started_on(), before, "a job started");
+    assert!(!h.0.join("data/proj/ran").exists());
 }

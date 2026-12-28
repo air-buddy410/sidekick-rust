@@ -659,10 +659,11 @@ impl Ctx {
     // ---- the worker's run folder (U98) ----
 
     /// Cleans a worker's run folder as a finished job does (syncExclude names stay) and drops its pid file.
+    /// `touch`: rsync -a dated the folder like its source, and `clean run` goes by when its last job ended.
     /// Fails only when the worker did not answer.
     pub fn wclean(&self, c: &Conn, rp: &str) -> bool {
         c.ok(&format!(
-            "cd ~/{rp} 2>/dev/null && find . -mindepth 1 -maxdepth 1{} -exec rm -rf {{}} + ; cd; rmdir ~/{rp} 2>/dev/null; rm -f ~/{rp}.pid; true",
+            "cd ~/{rp} 2>/dev/null && {{ find . -mindepth 1 -maxdepth 1{} -exec rm -rf {{}} + ; touch .; }}; cd; rmdir ~/{rp} 2>/dev/null; rm -f ~/{rp}.pid; true",
             self.keep()
         ))
     }

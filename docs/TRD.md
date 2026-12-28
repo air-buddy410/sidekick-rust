@@ -2429,3 +2429,41 @@ Ini bukan uji dua Mac, pengukuran latensi, build rilis, atau review desain.
   path, jadi tidak bisa dibandingkan dengan daftar cache mana pun. Daftar izin path tidak berubah.
 - Tes AC122: baris `brew cleanup (owner command: 15.3MB)` di `extra` lolos (exit 0); `$CH/Documents
   (owner command: rogue)` tetap exit 1 "outside known caches".
+
+### 19.15 Pembersih worker dan disk penuh (U145–U148; 28-12, belum dirilis)
+- U145, `CLEAN_SH`: daftar `ni` masuk ke array bash baris demi baris, bukan dipecah di spasi, dan bertambah di tiap
+  putaran (paling banyak 3 uji kering ulang).
+- U146, `WORK_SH`: jalan lewat ssh sebelum Mole, di bawah klaim `--exclusive` yang sama, jadi Mole yang gagal tidak
+  menahan pembuangan. Job yang tercatat di `running.json` memegang slot, jadi klaim itu gagal (exit 4) dan tidak ada
+  folder yang dihapus. `lsof` dibatasi 120 dtk; daftar yang tidak memuat folder kerja sendiri dianggap gagal: semua
+  folder dihitung `kept`, baris `work` tetap dicetak, dan skrip keluar 1 kecuali `kept` 0. Nama di luar
+  `[A-Za-z0-9._-]` (kecuali awalan `+<pid>-` di bawah) dan symlink dilewati. Hanya di worker.
+  - Menghapus: job bisa mulai sesudah semua syarat diperiksa, jadi folder dulu diganti namanya menjadi
+    `+<pid>-<nama>` (atomik; job baru membuat folder baru). `run` mengganti `+` di nama proyek dengan `_`, jadi tidak
+    ada job yang memakai nama itu. Lalu tiap nama `syncExclude` dihapus secara harfiah (kosong, `.`, `..`, dan yang
+    memuat `/` dilewati), dan `rmdir` membuang folder yang sudah kosong. `rmdir` gagal = ada isi lain: folder tetap
+    bernama `+…`, dihitung `kept`, dan diperiksa lagi oleh pembersihan berikutnya tanpa diganti namanya lagi.
+    Nama lama tidak dikembalikan, karena job berikutnya mengirim ke nama itu dengan `rsync --delete` dan isinya akan
+    terhapus.
+  - Umur: `rsync -a` memberi folder kerja tanggal folder sumber, jadi `wclean` menjalankan `touch .` di akhir tiap job.
+- U147: `clean()` menulis `last.autoFailed` `true` kalau pembersihan ini gagal dan (`--auto` atau `last` sebelumnya
+  sudah memilikinya); pembersihan yang berhasil tidak menulisnya. `hjson` memasukkan `clean` ke `warn[]` dari field itu
+  saja. Pesan Telegram memakai jalur `watch` yang sudah ada untuk kunci peringatan baru. `WORK_SH` yang keluar bukan 0
+  (ssh putus, atau daftar `lsof` gagal selagi ada folder kerja) dengan Mole yang berhasil = exit 1,
+  `old run folders not checked (exit <n>)`; kalau Mole juga gagal, galat Mole yang tampil. `clean check` menambah
+  `last cleanup failed: <sebab>`.
+- U148, `run`: `df -k ~` dibaca sesudah worker dipilih dan sekali lagi sesudah antrean. Angka yang tidak terbaca =
+  job dikirim seperti sebelumnya. Satu worker penuh, yang lain sibuk, dan `queue.waitMinutes` 0 = ditolak, juga dengan
+  `--auto`. Batasan: disk yang penuh selama antre langsung menolak job tanpa mencoba worker lain.
+- Tes: `rust/tests/compat` tidak diubah. Tiruan tambahan (`mo` dengan `~/.fm/next`, `df` dengan `~/.dfk`, `lsof`, `du`,
+  `ssh`) ditulis `clean.rs` dan `run.rs` di folder sementara mereka sendiri.
+
+### 19.16 Memori jendela utama (U149; 28-12, belum dirilis)
+- Sebab 1: di macOS 27 sebuah view menyimpan `NSKeyValueDependency` untuk tiap subview yang pernah ia punya sampai view
+  itu sendiri dibebaskan. Halaman, sidebar, dan kaki jendela diisi ulang di view yang hidup selama jendela ada.
+  Perbaikan: `ui::fresh` memberi satu wadah baru per gambar, dan wadah lama pergi bersama catatannya.
+- Sebab 2: satu poll menerbitkan sekitar 6 salinan data dan tiap salinan digambar. Di Mac yang sibuk gambar lebih lambat
+  daripada data masuk, antrean utama menumpuk (sampai 24), dan halaman lama baru dibebaskan sesudah antrean kosong.
+  Perbaikan: `put_next` menyimpan salinan terbaru saja, dan tiap gambar punya `autoreleasepool` sendiri.
+- Batasan: selama satu kolom sedang diketik, wadah yang sama dipakai ulang supaya kursor dan IME bertahan. Catatannya
+  menumpuk sampai gambar pertama sesudah selesai mengetik.

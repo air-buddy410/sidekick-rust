@@ -113,6 +113,9 @@ app menitipkan permintaan ke `watch` seperti A9; dari terminal perintahnya jalan
 sejak percobaan terakhir → mesin diam (worker on dan tidak terkunci; host tanpa job berjalan dan beban di bawah batas)
 → A10 tanpa konfirmasi, di latar, berlabel `sidekick: clean`. Telegram hanya bila gagal atau membebaskan ≥ `notifyGB`.
 Satu syarat tidak terpenuhi: tidak terjadi apa-apa, dicoba lagi siklus berikut. `clean.auto` mati: A11 tidak jalan.
+Gagal di worker (U147): kartu kesehatan worker menampilkan "Pembersihan otomatis gagal" dan perintah untuk melihat
+sebabnya tanpa menghapus apa pun (`sidekick clean check <worker>`), sampai satu pembersihan berhasil. Pembersihan
+dengan tangan yang juga gagal tidak menghilangkannya.
 
 **A12 Sudah bersih, masih di bawah ambang.** Satu pesan Telegram dan satu notifikasi macOS: sisa disk, berapa yang
 dibebaskan, dan ukuran golongan lapor. Tidak diulang selama keadaannya sama (kunci `<mesin>:disk` di
@@ -581,6 +584,7 @@ Kondisi tambahan:
 | Job tiba sesaat sebelum lid ditutup di baterai | job terputus (`interrupted`) kalau lid ditutup sebelum siklus berikut di worker | ulangi job; batasan TRD §18.6 |
 | Folder terlalu besar untuk vpn | Terminal: satu baris dengan ukuran dan ambang; job jalan di host; Riwayat bertanda fallback | naikkan `run.vpnMaxMB`, kecilkan kiriman lewat `syncExclude`, atau tunggu worker kembali ke LAN |
 | Ukuran kiriman tidak terbaca | Terminal: satu baris; job jalan di host | periksa folder dan `syncExclude` |
+| Disk worker hampir penuh (U148), dan tidak ada worker lain atau yang lain sibuk tanpa antrean | Terminal: satu baris dengan sisa disk dan ambang; job tidak jalan di mana pun; Riwayat "Ditolak · disk worker hampir penuh" | kosongkan disk worker (`sidekick clean run <worker>`), atau ubah `run.minDiskGB` |
 | Run terputus selagi job jalan, worker terjangkau | hasil sebagian kembali ke host (PRD Q65); tidak ada folder tertinggal (K32, Q61: nama di `syncExclude` boleh tersisa); Riwayat `interrupted` | ulangi job |
 | Kirim gagal, worker tak terjangkau | folder dihapus pada kontak berikut, tanpa pesan; job jalan di host | otomatis |
 | Hasil belum tertarik | seperti sekarang: pesan menyebut letak folder di worker | tarik dengan tangan; run berikut dari folder yang sama di slot itu menimpanya |
